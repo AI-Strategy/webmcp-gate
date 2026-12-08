@@ -2112,7 +2112,8 @@ mod tests {
         ));
         assert!(default_js.contains("if (signal && signal.aborted)"));
         assert!(
-            default_js.contains("throw signal.reason ?? new DOMException('Aborted', 'AbortError');")
+            default_js
+                .contains("throw signal.reason ?? new DOMException('Aborted', 'AbortError');")
         );
         assert!(default_js.contains("globalThis.__WEBMCP_UI_SYNC__"));
         assert!(default_js.contains("requestAnimationFrame"));
@@ -2136,7 +2137,9 @@ mod tests {
         assert!(settled_js.contains("return { registered, failed };"));
         assert!(!settled_js.contains("controller.abort();"));
         assert!(settled_js.contains("exposedTo: EXPOSED_TO"));
-        assert!(settled_js.contains("document.modelContext.waitForToolsUntil(registrationPromise)"));
+        assert!(
+            settled_js.contains("document.modelContext.waitForToolsUntil(registrationPromise)")
+        );
 
         Ok(())
     }
@@ -2349,9 +2352,10 @@ mod tests {
         );
 
         // Serde round-trip check.
-        let roundtrip: CrossOriginDelegationKit =
-            serde_json::from_str(&serde_json::to_string(&kit).expect("serialize kit"))
-                .expect("deserialize kit");
+        let serialized =
+            serde_json::to_string(&kit).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let roundtrip: CrossOriginDelegationKit = serde_json::from_str(&serialized)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         assert_eq!(roundtrip, kit);
 
         // Reject asymmetric iframe src_url origin != provider_origin.

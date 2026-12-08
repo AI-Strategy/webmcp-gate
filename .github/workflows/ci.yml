@@ -25,10 +25,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (rustfmt + clippy)
+      - name: Install Rust toolchain (rustfmt + clippy + wasm32 targets)
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-wasip1, wasm32-unknown-unknown
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -41,11 +42,22 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy across all targets (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy across workspace & all targets (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Rust unit, integration, E2E & security regression tests
-        run: cargo test --all-targets
+      - name: Run Rust unit, integration, E2E & security regression tests across workspace
+        run: cargo test --workspace --all-targets
+
+      - name: Verify wasm32 edge verifier targets (wasip1 & unknown-unknown)
+        run: |
+          cargo check -p webmcp-gate-wasm --target wasm32-wasip1
+          cargo check -p webmcp-gate-wasm --target wasm32-unknown-unknown
+
+      - name: Run offline Gemini + Chrome 160 WebMCP A2A negotiator demo
+        run: cargo run --example gemini_a2a_negotiator_demo
+
+      - name: Verify zero-bloat crates.io package file list
+        run: cargo package --list --allow-dirty
 
       - name: Validate Antigravity plugin JSON & descriptor-pinned Node launcher
         shell: bash
@@ -66,7 +78,7 @@ jobs:
       - name: Build release binary & run deterministic CLI smoke gates
         shell: bash
         run: |
-          cargo build --release
+          cargo build --release -p webmcp-gate
           BIN="target/release/webmcp-gate"
           if [ "${{ runner.os }}" = "Windows" ]; then
             BIN="target/release/webmcp-gate.exe"

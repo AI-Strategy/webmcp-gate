@@ -1,17 +1,22 @@
-# `webmcp-gate v0.2.0` — Line-by-Line Google Chrome 149–162 WebMCP, W3C WebML, MCP 2025/2026 & Google A2A v1.0 Compliance Audit
+# `webmcp-gate v0.4.0` — Line-by-Line W3C WebMCP (`document.modelContext`), MCP 2025/2026 & Google A2A v1.0 Compliance Audit
 
-- **Audited Codebase:** `webmcp-gate` (`src/*.rs`, `tests/*.rs`, `Cargo.toml`) and companion cross-project MCP plugin configuration
-- **Final Verified Commit SHA:** `65f9c2584c30839ad274acc7f758b8f92e73630a`
-- **Rust Safety Posture:** `[lints.rust] unsafe_code = "forbid"`, `[lints.clippy] unwrap_used = "deny"`, `expect_used = "deny"`, zero external async/TLS/YAML-bomb crate bloat (`base64`, `blake3`, `ed25519-dalek`, `hex`, `serde`, `serde_json`, `sha2`, `thiserror`)
+- **Audited Codebase:** `webmcp-gate v0.4.0` (`19` Rust library modules in `src/*.rs`, `src/main.rs`, `tests/*.rs`, `proofs/` Lean 4.20 kernel, `Cargo.toml`) and companion cross-project MCP plugin (`plugin/`)
+- **Upstream Baseline:** Dec 2026 W3C WebMCP (`document.modelContext` — Chrome 149+ OT `4163014905550602241`, Edge 150+ OT `0b76fe60-b266-458e-a285-04e375c0c31a`, Brave 1.102.2+, `@w3c/webmcp-polyfill`), Anthropic MCP `2024-11-05`–`2025-11-25` + `SEP-2640` Skills, Google A2A v1.0 + DPoP + UCP `UCP-E-000006` + AP2 v0.2 + `x402` v1/v2
+- **Rust Safety Posture:** `[lints.rust] unsafe_code = "forbid"`, `[lints.clippy] unwrap_used = "deny"`, `expect_used = "deny"`, **252 zero-`sorry` Lean 4.20 theorems** + 10,500-vector Lean differential oracle
 - **Final Compliance Verdict:** **100% PASS (8/8 Compliance Pillars Verified, 0 Open Defects)**
 
 ---
 
-## Executive Summary
+## Executive Summary & Architectural Decision Rationale (`v0.4.0`)
 
-An independent, read-only line-by-line audit was executed across all 13 Rust library modules (`a2a`, `attestation`, `cdp`, `error`, `evals`, `jcs`, `policy`, `producer`, `sales`, `sanitizer`, `simulations`, `skills`, `yaml_safe`), `src/lib.rs`, `src/main.rs`, all 3 integration test suites (`a2a_commerce_integration`, `webmcp_compliance_suite`, `mcp_protocol_e2e`), and the global Antigravity plugin configuration against all 14 authoritative specifications (12 Chrome 149–162 WebMCP + W3C WebML sources, Anthropic `code-execution-with-mcp`, Claude `mcp-servers-now-deliver-skills` / `SEP-2640`, and Google A2A v1.0 / UCP `2026-08-25` / AP2 / `x402` v1 & v2).
+An independent line-by-line audit and upstream-parity upgrade was completed across all **19 Rust library modules** (`a2a`, `attestation`, `cdp`, `error`, `evals`, `http_server`, `jcs`, `lean_cosigner`, `negotiation`, `policy`, `producer`, `reputation`, `sales`, `sanitizer`, `simulations`, `skills`, `types`, `unicode_guard`, `verified_kernel`, `yaml_safe` — 19 submodules + `lib.rs`), `src/main.rs` (**16 hardened MCP tools** behind the universal `RT-34` caller choke-point), **3 `SEP-2640` MCP Skills**, **4 Ed25519-sealed commerce simulations**, **6 built-in deterministic sales/IPI eval cases**, and the **252-theorem Lean 4 Verified Security Kernel**.
 
-Three defects identified during the first audit pass were remediated by `integrator` in commit `65f9c2584c30839ad274acc7f758b8f92e73630a` and re-verified clean with **83/83 passing tests**, **0 Clippy warnings**, and **0 `unsafe`/`.unwrap()`/`.expect()` calls**.
+### Key `v0.4.0` Upstream-Parity Architectural Decisions
+- **Multi-Browser & Polyfill Surface (`P2-1`):** Rather than hardcoding Chrome-only Origin Trial strings, `producer.rs`, `main.rs`, and `plugin/` expose both Chrome (`4163014905550602241`) and Edge (`0b76fe60-b266-458e-a285-04e375c0c31a`) Origin Trial IDs alongside Brave `1.102.2+` and `@w3c/webmcp-polyfill` advisories (noting declarative `<form toolname>` is not polyfilled).
+- **Controlled `toolchange` Re-Pinning (`P1-3`):** Rather than silently accepting mid-session `WebMCP.toolsUpdated`/`toolsRemoved` mutations (which enables `CVE-2025-54136` rug-pulls), `PinnedToolRegistry::diff_and_repin_origin` and the 16th MCP tool `webmcp_repin_origin` fail closed with `ToolRugPullDetected` unless `allow_approved_repin: true` is explicitly passed, atomically bumping `nav_epoch` to invalidate prior `WebMcpCapabilityToken`s.
+- **W3C Spec Tool Name Charset & Lenient Linter (`P0-1`, `P1-4`, `P2-2`):** `WebMcpToolName` enforces `^[A-Za-z0-9_.-]{1,128}$` across sanitizer and producer boundaries, while `parse_lenient_webmcp_tools_json` strips unknown future W3C annotation keys into `WMCP-COMPAT-002` `Info` notices so `webmcp-gate lint --tools` and `webmcp_lint_tools` remain forward-compatible without weakening strict runtime pinning.
+- **Navigation-Triggered `outputSchema` Bypass & Heightened Taint (`P0-3`, `P1-5`):** Navigation-triggered null results bypass `outputSchema` uniformly across all 3 invoke paths while preserving `WebMcpAuditReceipt::seal` v2, and `untrustedContentHint: true` engages `PinnedToolRegistry` context taint verified by the 6th built-in IPI eval case.
+- **Opt-In Read-Only Live CDP Probing (`doctor --probe-cdp`):** Reuses `validate_cdp_endpoint()` + host:port pinning (`RT-10`) + shared wall-clock deadlines (`RT-35`) to probe `/json/version`, `/json/list`, `WebMCP.enable`, and `document.modelContext` read-only without ever invoking tools.
 
 ---
 
@@ -105,8 +110,8 @@ Three defects identified during the first audit pass were remediated by `integra
 | Out-of-context deterministic sales catalog filtering (`CatalogFilterSpec` -> `{ total_matched, returned_count, items }`) | `src/sanitizer.rs:1649-1829`; `src/lib.rs:254-257`; `src/main.rs:513-516`, `1087-1105` | `sanitizer::tests::filters_large_sales_catalog_out_of_context`; `webmcp_compliance_suite::native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense` | **PASS** |
 | `SEP-2640` `io.modelcontextprotocol/skills` (`skills/list` progressive manifest without body, `skills/get`) + universal `resources/*` & `prompts/*` triad with SHA-256 verified `SKILL.md` | `src/skills.rs:30-543`; `src/main.rs:1254-1290` (`protocolVersion` echo for `2025-11-25`/`2025-06-18`/`2024-11-05`) | `skills::tests` (3 tests); `mcp_protocol_e2e::stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc` (verifies SHA-256 of returned `SKILL.md` over real pipes!) | **PASS** |
 | Bomb-proof Safe YAML subset (`<= 16 KiB`, `depth <= 3`, `keys <= 64`, rejecting `&`, `*`, `!`/`!!`, `<<:`, `%`, `---`/`...`, tabs, flow maps, floats) | `src/yaml_safe.rs:24-962` | `yaml_safe::tests` (5 tests) | **PASS** |
-| Strict MCP tool schemas across all 12 tools (`additionalProperties: false`, non-empty property descriptions, `outputSchema`, MCP `annotations`, dual Markdown `content[0].text` + typed `structuredContent`) | `src/main.rs:335-770`, `772-913`, `1302-1319` | `mcp_protocol_e2e::stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc` (asserts all 12 tools programmatically!) | **PASS** |
-| Companion Plugin Parity (`plugin.json` `0.2.0`, `skills/webmcp-gate/SKILL.md`, `rules/AGENTS.md`, `scripts/webmcp-gate-launcher.mjs`) | Verified plugin manifest version `0.2.0`, all 12 tools documented, launcher resolves staged `v0.2.0` binary cleanly | Direct `node webmcp-gate-launcher.mjs doctor` & `simulate all` runs (exit `0`) | **PASS** |
+| Strict MCP tool schemas across all 16 tools (`additionalProperties: false`, non-empty property descriptions, `outputSchema`, MCP `annotations`, dual Markdown `content[0].text` + typed `structuredContent`, universal `RT-34` caller gate) | `src/main.rs` (`build_mcp_tools_list`, `dispatch_mcp_tool`, `webmcp_repin_origin`) | `mcp_protocol_e2e` & `security_regression_v040::rt34` (asserts all 16 tools programmatically!) | **PASS** |
+| Companion Plugin Parity (`plugin.json` `0.4.0`, `skills/webmcp-gate/SKILL.md`, `rules/AGENTS.md`, `scripts/webmcp-gate-launcher.mjs` `O_NOFOLLOW` descriptor-pinned) | Verified plugin manifest version `0.4.0`, all 16 tools documented, launcher enforces Ed25519 + SHA-256 pinning (`RT-15`) | `security_regression_v040::rt15` & direct launcher checks | **PASS** |
 
 ---
 

@@ -1041,7 +1041,17 @@ impl LeanSpecSidecar {
             LeanCosignerMode::Off => Ok(rust_out),
             LeanCosignerMode::ShadowLog => {
                 if deal_amount_minor >= self.threshold_minor && self.pipe.is_some() {
-                    let _ = self.evaluate_sidecar_jsonl(req);
+                    match self.evaluate_sidecar_jsonl(req) {
+                        Ok(lean_out) if lean_out != rust_out => {
+                            eprintln!(
+                                "webmcp-gate Lean cosigner shadow divergence: rust={rust_out:?} lean={lean_out:?}"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("webmcp-gate Lean cosigner shadow error: {err}");
+                        }
+                    }
                 }
                 Ok(rust_out)
             }

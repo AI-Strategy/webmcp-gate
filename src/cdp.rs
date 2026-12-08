@@ -1187,13 +1187,13 @@ fn read_chunked_http_body_until(
         })?;
         if chunk_len == 0 {
             let mut trailer = [0u8; 2];
-            let _ = read_exact_stream_until(
+            read_exact_stream_until(
                 stream,
                 preread,
                 &mut trailer,
                 deadline,
                 "HTTP chunk trailer",
-            );
+            )?;
             break;
         }
         if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
@@ -2780,6 +2780,7 @@ impl LoopbackCdpClient {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn resolve_authoritative_frame_origins(
         &mut self,
     ) -> Result<(String, Option<String>, BTreeMap<String, FrameOriginEntry>), WebMcpGateError> {
@@ -2970,12 +2971,17 @@ impl LoopbackCdpClient {
 
             let now = Instant::now();
             if now >= deadline {
-                let _ = self.send_cdp_command(
+                let cancel_note = match self.send_cdp_command(
                     "WebMCP.cancelInvocation",
                     json!({ "invocationId": invocation_id }),
-                );
+                ) {
+                    Ok(_) => format!("invocation '{invocation_id}' canceled"),
+                    Err(cancel_err) => {
+                        format!("invocation '{invocation_id}' cancel failed: {cancel_err}")
+                    }
+                };
                 return Err(WebMcpGateError::CdpTransport(format!(
-                    "WebMCP.invokeTool timed out after {abort_timeout_ms}ms (invocation '{invocation_id}' canceled)"
+                    "WebMCP.invokeTool timed out after {abort_timeout_ms}ms ({cancel_note})"
                 )));
             }
 
@@ -2999,12 +3005,17 @@ impl LoopbackCdpClient {
                         || msg.to_ascii_lowercase().contains("wall-clock deadline")
                         || msg.contains("10060") =>
                 {
-                    let _ = self.send_cdp_command(
+                    let cancel_note = match self.send_cdp_command(
                         "WebMCP.cancelInvocation",
                         json!({ "invocationId": invocation_id }),
-                    );
+                    ) {
+                        Ok(_) => format!("invocation '{invocation_id}' canceled"),
+                        Err(cancel_err) => {
+                            format!("invocation '{invocation_id}' cancel failed: {cancel_err}")
+                        }
+                    };
                     return Err(WebMcpGateError::CdpTransport(format!(
-                        "WebMCP.invokeTool timed out after {abort_timeout_ms}ms (invocation '{invocation_id}' canceled)"
+                        "WebMCP.invokeTool timed out after {abort_timeout_ms}ms ({cancel_note})"
                     )));
                 }
                 Err(other) => return Err(other),
@@ -3016,10 +3027,25 @@ impl LoopbackCdpClient {
         params: &Value,
         origin: &str,
     ) -> Result<CdpToolExecutionResult, WebMcpGateError> {
-        let status = params
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("Completed");
+        let status = match params.get("status") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(WebMcpGateError::CdpTransport(
+                    "WebMCP.toolResponded 'status' must be a string".to_string(),
+                ));
+            }
+            None if params.get("output").is_some() && params.get("errorText").is_none() => {
+                // Synchronous `WebMCP.invokeTool` responses may return `{ "output": ... }` without
+                // a separate `status` field. Missing both `status` and `output` (or carrying
+                // `errorText` without `status`) fails closed.
+                "Completed"
+            }
+            None => {
+                return Err(WebMcpGateError::CdpTransport(
+                    "WebMCP.toolResponded missing required 'status' field".to_string(),
+                ));
+            }
+        };
         match status {
             "Completed" => {
                 let raw_out = params.get("output");
@@ -6102,7 +6128,10 @@ mod tests {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
                 let mut probe = [0_u8; 1];
                 if let Ok(n) = sock.read(&mut probe) {
-                    assert_eq!(n, 0, "client must not send WebMCP.invokeTool after {method_owned}");
+                    assert_eq!(
+                        n, 0,
+                        "client must not send WebMCP.invokeTool after {method_owned}"
+                    );
                 }
                 Ok(())
             });
@@ -6136,9 +6165,20 @@ mod tests {
             }
             .with_computed_schema_digest()?;
 
-            let err = client2
-                .execute_webmcp_tool(&pinned_tool, &json!({"q": "gpu"}), &policy, 1_500)
-                .expect_err("buffered toolsRemoved/toolsUpdated must fail closed before invokeTool");
+            let err = match client2.execute_webmcp_tool(
+                &pinned_tool,
+                &json!({"q": "gpu"}),
+                &policy,
+                1_500,
+            ) {
+                Err(err) => err,
+                Ok(_) => {
+                    return Err(WebMcpGateError::CdpTransport(
+                        "buffered toolsRemoved/toolsUpdated must fail closed before invokeTool"
+                            .to_string(),
+                    ));
+                }
+            };
             assert!(
                 matches!(err, WebMcpGateError::ToolRugPullDetected { .. }),
                 "expected ToolRugPullDetected, got {err:?}"
@@ -6382,6 +6422,40 @@ mod tests {
         handle_b
             .join()
             .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cdp_tool_responded_rejects_missing_or_non_string_status() -> Result<(), WebMcpGateError>
+    {
+        // Empty payload without status or output must fail closed (not default to Completed).
+        assert!(
+            LoopbackCdpClient::parse_cdp_tool_responded(&json!({}), "https://store.example.com")
+                .is_err()
+        );
+        // Non-string status must fail closed.
+        assert!(
+            LoopbackCdpClient::parse_cdp_tool_responded(
+                &json!({ "status": 200, "output": { "ok": true } }),
+                "https://store.example.com",
+            )
+            .is_err()
+        );
+        // Error text without explicit status must fail closed.
+        assert!(
+            LoopbackCdpClient::parse_cdp_tool_responded(
+                &json!({ "errorText": "boom", "output": { "partial": true } }),
+                "https://store.example.com",
+            )
+            .is_err()
+        );
+        // Synchronous direct output payload (without status or errorText) remains supported.
+        let ok_res = LoopbackCdpClient::parse_cdp_tool_responded(
+            &json!({ "output": { "ok": true } }),
+            "https://store.example.com",
+        )?;
+        assert!(!ok_res.navigation_triggered);
+        assert_eq!(ok_res.result, json!({ "ok": true }));
         Ok(())
     }
 }

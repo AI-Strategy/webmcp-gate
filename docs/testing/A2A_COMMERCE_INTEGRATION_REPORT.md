@@ -1,9 +1,9 @@
-# Visual Agent-to-Agent (A2A) Commerce & AI Solution Integration Report (`webmcp-gate v0.2.0`)
+# Visual Agent-to-Agent (A2A) Commerce & AI Solution Integration Report (`webmcp-gate v0.4.0`)
 
-- **Report Version:** `v2.0`
-- **Date:** `2026-12-07`
-- **Target Binary:** `webmcp-gate v0.2.0` (pure-Rust `#![forbid(unsafe_code)]`; see [`docs/testing/TEST_LOG_v2.0.md`](./TEST_LOG_v2.0.md) for final test matrix & release binary SHA-256)
-- **Standards Covered:** Chrome 149–162 WebMCP (`document.modelContext`, Origin Trial `4163014905550602241`), Anthropic MCP `2025-11-25` + `SEP-2640` MCP Skills, Google A2A Protocol `v1.0`, UCP `2026-08-25` (`UCP-E-000006` AP2 Mandate SecurityLock), AP2 Cryptographic Mandate Triplet (`Intent -> Cart -> Payment`), `x402` v1/v2 CAIP-2 M2M Settlement, RFC 8785 UTF-16 JCS, and RFC 7515 Appendix F Detached Ed25519 JWS.
+- **Report Version:** `v4.0`
+- **Date:** `2026-12-08`
+- **Target Binary:** `webmcp-gate v0.4.0` (pure-Rust `#![forbid(unsafe_code)]`, **19 library modules**, **16 MCP tools**, **3 SEP-2640 skills**, **4 commerce simulations**, **6 built-in eval cases**, **252 zero-`sorry` Lean 4.20 theorems**; see [`docs/testing/TEST_LOG_v4.0.md`](./TEST_LOG_v4.0.md) for verified test receipts)
+- **Standards Covered:** W3C WebMCP (`document.modelContext` — Chrome 149+ OT `4163014905550602241`, Edge 150+ OT `0b76fe60-b266-458e-a285-04e375c0c31a`, Brave 1.102.2+, `@w3c/webmcp-polyfill`), Anthropic MCP `2024-11-05`–`2025-11-25` + `SEP-2640` MCP Skills, Google A2A Protocol `v1.0` + RFC 9449 DPoP, UCP `2026-08-25` (`UCP-E-000006` AP2 Mandate SecurityLock), AP2 v0.2 Cryptographic Mandate Triplet (`Intent -> Cart -> Payment`), `x402` v1/v2 CAIP-2 M2M Settlement, RFC 8785 UTF-16 JCS, and RFC 7515 Appendix F Detached Ed25519 JWS.
 
 ---
 
@@ -21,26 +21,26 @@
 
 ## 2. Full AI Solution Integration Topology (`flowchart TB`)
 
-The diagram below shows how any AI host or enterprise orchestrator (Antigravity, Claude Code, Google ADK, or custom multi-agent meshes) integrates with `webmcp-gate v0.2.0` across both the **Browser WebMCP ("In-Store Expert")** rail and the **Google A2A v1.0 / UCP / AP2 ("Call Center & Cryptographic Settlement")** rail.
+The diagram below shows how any AI host or enterprise orchestrator (Antigravity, Claude Code, Google ADK, or custom multi-agent meshes) integrates with `webmcp-gate v0.4.0` across both the **Browser WebMCP ("In-Store Expert")** rail and the **Google A2A v1.0 / UCP / AP2 ("Call Center & Cryptographic Settlement")** rail.
 
 ```mermaid
 flowchart TB
     subgraph HOST["AI Solution Host & Orchestrator"]
-        AGY["Antigravity / Claude Code (MCP 2025-11-25 + SEP-2640 Skills)"]
+        AGY["Antigravity / Claude Code (MCP 2025-11-25 + 3 SEP-2640 Skills)"]
         ADK["Google ADK / Enterprise Multi-Agent Mesh (A2A v1.0 Buyer Agent)"]
     end
 
-    subgraph GATE["webmcp-gate v0.2.0 (Pure-Rust Zero-Trust Boundary)"]
-        MCP["Stdio MCP Server (12 Tools + skills/* + resources/* + prompts/*)"]
-        PIN["PinnedToolRegistry (Progressive Search + JCS BLAKE3 Digest Pin)"]
-        SAN["Zero-Raw-Secret Sanitizer (Compact-JSON Scrub + Unicode/Markdown/Spotlighting + CatalogFilterSpec)"]
-        CDP["Loopback CDP Client (127.0.0.1 / [::1] + Native WebMCP Domain + Runtime Fallback)"]
-        A2A["Google A2A v1.0 Engine (AgentCard + UCP-E-000006 SecurityLock + 8-State Task Store)"]
-        AP2["AP2 & x402 Sales Gate (Intent -> Cart -> Payment + IdempotencyLedger + WORM Ed25519)"]
+    subgraph GATE["webmcp-gate v0.4.0 (19-Module Pure-Rust Gate + 252 Lean 4 Theorems)"]
+        MCP["Stdio MCP Server (16 Tools incl. webmcp_repin_origin + skills/* + resources/* + prompts/*)"]
+        PIN["PinnedToolRegistry (Progressive Search + 8-Field JCS BLAKE3 Pin + nav_epoch + Taint)"]
+        SAN["Zero-Raw-Secret Sanitizer (Parse-First AST Scrub + UTS #39 + CSPRNG Nonce Spotlighting + CatalogFilterSpec)"]
+        CDP["Loopback CDP Client (127.0.0.1 / [::1] + Isolated World + Native WebMCP Domain + --probe-cdp)"]
+        A2A["Google A2A v1.0 Engine (AgentCard + DPoP + UCP-E-000006 SecurityLock + 8-State Task Store)"]
+        AP2["AP2 v0.2, Behavioral-DP Negotiation & Dinic KYA Gate (Intent -> Cart -> Payment + Merkle-WORM)"]
     end
 
-    subgraph BROWSER["Chrome 149-162 Live Browser Tab (Ambient Session)"]
-        WMCP["document.modelContext (Origin Trial 4163014905550602241 + Permissions-Policy)"]
+    subgraph BROWSER["W3C WebMCP Browser Tab (Chrome 149+ OT / Edge 150+ OT / Brave 1.102.2+ / Polyfill)"]
+        WMCP["document.modelContext (Chrome & Edge Origin Trials + Permissions-Policy)"]
         FORM["Declarative HITL Form (Omits toolautosubmit -> :tool-form-active)"]
     end
 
@@ -73,7 +73,7 @@ flowchart TB
 
 ## 3. Reusable Commerce Simulations — Interactive Flows & Verified Receipts
 
-All three built-in simulations were executed directly against the staged `v0.2.0` release binary (`webmcp-gate simulate all`, exit code `0`) and verified alongside `webmcp-gate lint` and `webmcp-gate eval`.
+All **4** built-in simulations (`b2b-rfp`, `hnp-restock`, `adversarial-defense`, `negotiated-reputation-trade`) are executed via `webmcp-gate simulate all` (exit code `0`) alongside `webmcp-gate lint` and the **6-case** `webmcp-gate eval` suite (including the 6th indirect prompt injection untrusted-review checkout-halt case). Historical `v0.2.0` 3-scenario baseline hashes are preserved below; current `v0.4.0` 4/4 scenario receipts (`17/17` steps, domain-isolated `webmcp-simulation-receipt+jws`) are recorded in [`docs/testing/TEST_LOG_v4.0.md`](./TEST_LOG_v4.0.md).
 
 ### 3.1 Live Verified Execution Metrics (`webmcp-gate simulate all` / `lint` / `eval`)
 

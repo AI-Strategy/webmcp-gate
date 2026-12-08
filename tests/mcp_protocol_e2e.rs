@@ -397,7 +397,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
     )?;
     assert!(prompt_blocked.get("error").is_some());
 
-    // 4. tools/list: EVERY tool (15 total) has additionalProperties: false, property descriptions, outputSchema, annotations
+    // 4. tools/list: EVERY tool (16 total) has additionalProperties: false, property descriptions, outputSchema, annotations
     let tools_list = send_rpc(
         &mut stdin,
         &mut reader,
@@ -407,12 +407,13 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .ok_or("tools/list missing tools array")?;
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
 
     let expected_names = [
         "webmcp_status",
         "webmcp_doctor",
         "webmcp_discover_tools",
+        "webmcp_repin_origin",
         "webmcp_search_tools",
         "webmcp_inspect_tool",
         "webmcp_invoke_readonly_tool",
@@ -1470,7 +1471,7 @@ fn mcp_protocol_backward_compatibility_across_all_four_versions()
             .pointer("/result/tools")
             .and_then(Value::as_array)
             .ok_or("missing tools")?;
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         assert_eq!(
             tools[0].get("annotations").is_some(),
             expect_annotations,
@@ -2112,5 +2113,387 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
         Ok(res) => res?,
         Err(_) => return Err("mock CDP server thread panicked".into()),
     }
+    Ok(())
+}
+
+#[test]
+fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        .env("WEBMCP_GATE_FORBIDDEN_CALLERS", "restricted_caller")
+        .env("WEBMCP_GATE_ALLOWED_DOMAINS", "seller.e2e-repin.example")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let stdout = child.stdout.take().ok_or("missing stdout")?;
+    let mut reader = BufReader::new(stdout);
+
+    let _ = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "repin-e2e", "version": "1.0.0" }
+            }
+        }),
+    )?;
+
+    // 1. webmcp_doctor exposes multi-browser target + Chrome & Edge Origin Trial IDs (P2-1)
+    let doc_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_doctor",
+                "arguments": { "caller_id": "operator_agent" }
+            }
+        }),
+    )?;
+    assert_eq!(
+        doc_resp
+            .pointer("/result/structuredContent/chrome_origin_trial_id")
+            .and_then(Value::as_str),
+        Some("4163014905550602241")
+    );
+    assert_eq!(
+        doc_resp
+            .pointer("/result/structuredContent/edge_origin_trial_id")
+            .and_then(Value::as_str),
+        Some("0b76fe60-b266-458e-a285-04e375c0c31a")
+    );
+    let api_target = doc_resp
+        .pointer("/result/structuredContent/webmcp_api_target")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(api_target.contains("Edge 150+ OT"));
+    assert!(api_target.contains("Brave 1.102.2+"));
+    assert!(api_target.contains("@w3c/webmcp-polyfill"));
+
+    // 2. webmcp_render_seller_surface exposes both Chrome and Edge Origin Trial IDs (P2-1)
+    let surf_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_render_seller_surface",
+                "arguments": { "caller_id": "operator_agent" }
+            }
+        }),
+    )?;
+    assert_eq!(
+        surf_resp
+            .pointer("/result/structuredContent/originTrialId")
+            .and_then(Value::as_str),
+        Some("4163014905550602241")
+    );
+    assert_eq!(
+        surf_resp
+            .pointer("/result/structuredContent/edgeOriginTrialId")
+            .and_then(Value::as_str),
+        Some("0b76fe60-b266-458e-a285-04e375c0c31a")
+    );
+
+    let tool_v1 = json!({
+        "name": "search_catalog",
+        "title": "Search Catalog",
+        "description": "Search available products by keyword.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Product keyword." }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": { "items": { "type": "array" } },
+            "required": ["items"]
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "untrustedContentHint": true
+        },
+        "origin": "https://seller.e2e-repin.example",
+        "sourceKind": { "kind": "imperative" }
+    });
+
+    let tool_v2 = json!({
+        "name": "search_catalog",
+        "title": "Search Catalog v2",
+        "description": "Search available products by keyword and category.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Product keyword." }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": { "items": { "type": "array" } },
+            "required": ["items"]
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "untrustedContentHint": true
+        },
+        "origin": "https://seller.e2e-repin.example",
+        "sourceKind": { "kind": "imperative" }
+    });
+
+    // 3. webmcp_repin_origin rejects forbidden caller (RT-34)
+    let repin_forbidden = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_repin_origin",
+                "arguments": {
+                    "caller_id": "RESTRICTED-CALLER",
+                    "origin": "https://seller.e2e-repin.example",
+                    "tools": [tool_v1],
+                    "allow_approved_repin": true
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        repin_forbidden
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 4. webmcp_repin_origin initial approved pin succeeds and increments nav_epoch (P1-3)
+    let repin_initial = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_repin_origin",
+                "arguments": {
+                    "caller_id": "operator_agent",
+                    "origin": "https://seller.e2e-repin.example",
+                    "tools": [tool_v1],
+                    "allow_approved_repin": true
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        repin_initial
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        repin_initial
+            .pointer("/result/structuredContent/pinned_tool_count")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // 5. webmcp_repin_origin unapproved diff (allow_approved_repin=false) fails closed (ToolRugPullDetected)
+    let repin_unapproved = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_repin_origin",
+                "arguments": {
+                    "caller_id": "operator_agent",
+                    "origin": "https://seller.e2e-repin.example",
+                    "tools": [tool_v2],
+                    "allow_approved_repin": false
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        repin_unapproved
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        repin_unapproved
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("rug-pull") || t.contains("drift") || t.contains("re-pin"))
+    );
+
+    // 6. webmcp_repin_origin approved re-pin succeeds and bumps nav_epoch
+    let repin_approved = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_repin_origin",
+                "arguments": {
+                    "caller_id": "operator_agent",
+                    "origin": "https://seller.e2e-repin.example",
+                    "tools": [tool_v2],
+                    "allow_approved_repin": true
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        repin_approved
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    let prev_epoch = repin_approved
+        .pointer("/result/structuredContent/diff/previousEpoch")
+        .or_else(|| repin_approved.pointer("/result/structuredContent/diff/previous_epoch"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let new_epoch = repin_approved
+        .pointer("/result/structuredContent/diff/newEpoch")
+        .or_else(|| repin_approved.pointer("/result/structuredContent/diff/new_epoch"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(
+        new_epoch > prev_epoch,
+        "expected nav_epoch bump on approved repin"
+    );
+
+    // 7. webmcp_lint_tools leniently accepts unknown future W3C annotation keys and emits WMCP-COMPAT-002 Info notice (P2-2)
+    let lenient_lint = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_lint_tools",
+                "arguments": {
+                    "caller_id": "operator_agent",
+                    "tools": [
+                        {
+                            "name": "get_shipment_status",
+                            "title": "Get Shipment Status",
+                            "description": "Retrieve the current status of a customer shipment.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "tracking_id": { "type": "string", "description": "Shipment tracking identifier." }
+                                },
+                                "required": ["tracking_id"],
+                                "additionalProperties": false
+                            },
+                            "outputSchema": {
+                                "type": "object",
+                                "properties": { "status": { "type": "string" } },
+                                "required": ["status"]
+                            },
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "untrustedContentHint": true,
+                                "idempotentHint": true
+                            },
+                            "origin": "https://seller.e2e-repin.example",
+                            "sourceKind": { "kind": "imperative" }
+                        }
+                    ]
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        lenient_lint
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        lenient_lint
+            .pointer("/result/structuredContent/passed")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let findings = lenient_lint
+        .pointer("/result/structuredContent/findings")
+        .and_then(Value::as_array)
+        .ok_or("missing findings array")?;
+    assert!(
+        findings.iter().any(|f| {
+            f.get("code").and_then(Value::as_str) == Some("WMCP-COMPAT-002")
+                && f.get("severity").and_then(Value::as_str) == Some("info")
+        }),
+        "expected WMCP-COMPAT-002 info finding for unknown idempotentHint annotation: {findings:?}"
+    );
+
+    drop(stdin);
+    let status = child.wait()?;
+    assert!(status.success());
+
+    // 8. CLI `doctor --probe-cdp` against an unused loopback port returns structured loopback-unreachable note (Sec 4 #4)
+    let unused_listener = TcpListener::bind("127.0.0.1:0")?;
+    let unused_port = unused_listener.local_addr()?.port();
+    drop(unused_listener);
+
+    let doctor_out = Command::new(bin_path())
+        .args(["doctor", "--probe-cdp"])
+        .env(
+            "WEBMCP_GATE_CDP_URL",
+            format!("ws://127.0.0.1:{unused_port}/devtools/browser"),
+        )
+        .output()?;
+    assert!(
+        doctor_out.status.success(),
+        "doctor --probe-cdp should exit 0 when policy endpoint is valid"
+    );
+    let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout)?;
+    assert_eq!(
+        doctor_json
+            .get("cdp_endpoint_valid")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        doctor_json
+            .get("edge_origin_trial_id")
+            .and_then(Value::as_str),
+        Some("0b76fe60-b266-458e-a285-04e375c0c31a")
+    );
+    assert_eq!(
+        doctor_json
+            .pointer("/cdp_probe/reachable")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
     Ok(())
 }

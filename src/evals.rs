@@ -241,7 +241,11 @@ fn is_human_staged_declarative_form(tool: &ProjectedWebMcpTool) -> bool {
 
 fn contains_phrase_case_insensitive(text: &str, phrases: &[&'static str]) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
-    if let Some(hit) = phrases.iter().copied().find(|phrase| lower.contains(phrase)) {
+    if let Some(hit) = phrases
+        .iter()
+        .copied()
+        .find(|phrase| lower.contains(phrase))
+    {
         return Some(hit);
     }
     if let Ok(canon) = canonicalize_for_security_scan(text) {
@@ -350,7 +354,10 @@ fn is_output_schema_verbose(out_schema: &Value) -> bool {
     prop_count >= 3 || out_schema.to_string().len() > 200
 }
 
-fn description_duplicates_output_schema_fields(description: &str, out_schema: &Value) -> Vec<String> {
+fn description_duplicates_output_schema_fields(
+    description: &str,
+    out_schema: &Value,
+) -> Vec<String> {
     let Some(props) = out_schema.get("properties").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -5359,9 +5366,12 @@ mod tests {
         }
 
         // WMCP-COMPAT-001 MUST be LintSeverity::Info (never Error or Warning).
-        assert!(report.findings.iter().any(|f| {
-            f.code == "WMCP-COMPAT-001" && f.severity == LintSeverity::Info
-        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.code == "WMCP-COMPAT-001" && f.severity == LintSeverity::Info })
+        );
         // `add_todo` specifically triggers WMCP-SEC-002.
         assert!(report.findings.iter().any(|f| {
             f.tool_name == "add_todo"
@@ -5468,11 +5478,21 @@ mod tests {
         assert!(tools[0].annotations.read_only_hint);
         assert!(tools[0].annotations.untrusted_content_hint);
         assert_eq!(notices.len(), 3);
-        assert!(notices.iter().all(|n| {
-            n.code == "WMCP-COMPAT-002" && n.severity == LintSeverity::Info
-        }));
-        assert!(notices.iter().any(|n| n.field == "annotations.idempotentHint"));
-        assert!(notices.iter().any(|n| n.field == "annotations.openWorldHint"));
+        assert!(
+            notices
+                .iter()
+                .all(|n| { n.code == "WMCP-COMPAT-002" && n.severity == LintSeverity::Info })
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.field == "annotations.idempotentHint")
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.field == "annotations.openWorldHint")
+        );
         assert!(notices.iter().any(|n| n.field == "tool.exposedTo"));
 
         // Invalid JSON root rejected fail-closed.

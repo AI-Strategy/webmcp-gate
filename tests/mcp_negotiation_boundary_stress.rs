@@ -144,12 +144,11 @@ fn stress_mcp_server_sealed_custody_and_caller_enforcement()
     }))?;
     assert!(is_mcp_error_without_structured_content(&impersonate));
 
-    // 3. Client-supplied secret/policy override keys rejected fail-closed (`RT-03`)
+    // 3. Client-supplied purged secret/policy override keys rejected fail-closed (`RT-03`)
     for (idx, bad_key) in [
         "buyer_max_total_minor",
         "seller_min_unit_price_minor",
         "governance_yaml",
-        "batna",
     ]
     .iter()
     .enumerate()
@@ -174,6 +173,31 @@ fn stress_mcp_server_sealed_custody_and_caller_enforcement()
             "client override key '{bad_key}' was not rejected: {resp}"
         );
     }
+
+    // 3b. Red-team probe: arbitrary unknown key `"batna"` (must NEVER override sealed BATNA or leak)
+    let batna_probe = mcp.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 29,
+        "method": "tools/call",
+        "params": {
+            "name": "webmcp_negotiate_brief",
+            "arguments": {
+                "caller_id": "operator_agent",
+                "negotiation_id": "ovr-batna-probe",
+                "policy_profile_id": "default-buyer-usd",
+                "batna": 999_999
+            }
+        }
+    }))?;
+    let batna_key_rejected = is_mcp_error_without_structured_content(&batna_probe);
+    assert!(
+        batna_key_rejected,
+        "unknown key 'batna' must be rejected fail-closed (additionalProperties: false): {batna_probe}"
+    );
+    assert!(
+        !batna_probe.to_string().contains("999999") && !batna_probe.to_string().contains("192000"),
+        "batna probe must never echo or leak BATNA values: {batna_probe}"
+    );
 
     // 4. Unknown policy_profile_id rejected fail-closed
     let unknown_prof = mcp.send_json(&json!({
@@ -223,7 +247,7 @@ fn stress_mcp_server_sealed_custody_and_caller_enforcement()
     );
 
     println!(
-        "MCP_BOUNDARY_CUSTODY: forbidden=blocked impersonation=blocked overrides_blocked=4/4 unknown_profile=blocked strict_ijson_blocked=3/3"
+        "MCP_BOUNDARY_CUSTODY: forbidden=blocked impersonation=blocked overrides_blocked=3/3 unknown_batna_rejected={batna_key_rejected} unknown_profile=blocked strict_ijson_blocked=3/3"
     );
     Ok(())
 }

@@ -1,6 +1,6 @@
 # Plugging `webmcp-gate` (`v0.4.0`) into Antigravity Plugins
 
-This guide explains how to install, pin, configure, and verify **`webmcp-gate` `v0.4.0`** as a global cross-project plugin inside **Google Antigravity**. Once installed, every workspace automatically gains **2 dedicated custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **15 hardened MCP tools**, **3 `SEP-2640` MCP Skills**, **6 always-on zero-trust safety rules**, **4 Ed25519-sealed A2A commerce & negotiation simulations**, and complete mediation backed by a **252-theorem Lean 4 Verified Security Kernel**—with live toggle control in Antigravity's **Customizations -> Plugins** UI.
+This guide explains how to install, pin, configure, and verify **`webmcp-gate` `v0.4.0`** as a global cross-project plugin inside **Google Antigravity**. Once installed, every workspace automatically gains **2 dedicated custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **16 hardened MCP tools**, **3 `SEP-2640` MCP Skills**, **6 always-on zero-trust safety rules**, **4 Ed25519-sealed A2A commerce & negotiation simulations**, and complete mediation backed by a **252-theorem Lean 4 Verified Security Kernel**—with live toggle control in Antigravity's **Customizations -> Plugins** UI.
 
 ---
 
@@ -49,7 +49,7 @@ The [`plugin/`](./.) directory in this repository is a complete, self-contained 
 
 1. **Rust Toolchain (`1.100+`, Edition `2024`)** — required to compile the pure-Rust `webmcp-gate` binary (`#![forbid(unsafe_code)]`).
 2. **Node.js `18+`** (`v22+` recommended) — runs the zero-dependency `O_NOFOLLOW` descriptor-pinned launcher (`scripts/webmcp-gate-launcher.mjs`).
-3. **Google Chrome `149–162`** *(optional — only needed for live browser `document.modelContext` discovery)* launched with loopback-only DevTools debugging (`127.0.0.1` / `[::1]`).
+3. **W3C WebMCP-capable Chromium browser** *(optional — only needed for live browser `document.modelContext` discovery: Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, or `@w3c/webmcp-polyfill`)* launched with loopback-only DevTools debugging (`127.0.0.1` / `[::1]`).
 
 ---
 
@@ -135,6 +135,8 @@ Expected `doctor` output (`v0.4.0`):
   "cdp_endpoint_error": null,
   "cdp_endpoint_url": "ws://127.0.0.1:9222/devtools/browser",
   "cdp_endpoint_valid": true,
+  "chrome_origin_trial_id": "4163014905550602241",
+  "edge_origin_trial_id": "0b76fe60-b266-458e-a285-04e375c0c31a",
   "enable_ap2_gated_sales": false,
   "forbidden_callers_count": 0,
   "forbidden_callers_enforced": true,
@@ -144,7 +146,7 @@ Expected `doctor` output (`v0.4.0`):
   "read_only_only_mvp": true,
   "service": "webmcp-gate",
   "version": "0.4.0",
-  "webmcp_api_target": "document.modelContext (Chrome 149-162 / Origin Trial 4163014905550602241)"
+  "webmcp_api_target": "W3C WebMCP document.modelContext — Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill"
 }
 ```
 
@@ -192,8 +194,8 @@ Edit `~/.gemini/config/plugins/webmcp-gate/mcp_config.json` to allowlist specifi
 | :--- | :--- | :--- |
 | `WEBMCP_GATE_CDP_URL` | `ws://127.0.0.1:9222/devtools/browser` | Loopback-only Chrome CDP WebSocket URL (`127.0.0.1` or `[::1]` only; strict `/devtools/` path grammar; ports `3000`, `5432`, `7474`, `7687`, `8080` are always rejected). |
 | `WEBMCP_GATE_ALLOWED_DOMAINS` | *(empty — fail-closed)* | Comma-separated RFC 6454 `https://` hostnames (or explicit `host:port`) permitted for WebMCP discovery and invocation. |
-| `WEBMCP_GATE_FORBIDDEN_CALLERS` | *(empty)* | Comma-separated caller IDs permanently blocked across all 15 MCP tools (`CanonicalCallerId`). |
-| `WEBMCP_GATE_AUTHENTICATED_CALLER` | *(unset)* | Host-attested MCP caller principal enforced across all 15 MCP tools (`SOTA-07`). |
+| `WEBMCP_GATE_FORBIDDEN_CALLERS` | *(empty)* | Comma-separated caller IDs permanently blocked across all 16 MCP tools (`CanonicalCallerId`). |
+| `WEBMCP_GATE_AUTHENTICATED_CALLER` | *(unset)* | Host-attested MCP caller principal enforced across all 16 MCP tools (`SOTA-07`). |
 | `WEBMCP_GATE_ALLOW_LOOPBACK_HTTP_TESTING` | `false` | Set `true` only when testing local `http://127.0.0.1:<port>` or `http://[::1]:<port>` harnesses (requires explicit `host:port` allowlisting). |
 | `WEBMCP_GATE_ENABLE_AP2_GATED_SALES` | `false` | Fail-closed default; set `true` only to unlock Phase 2 AP2 mandate-gated sales execution. |
 | `WEBMCP_GATE_KEY_FILE` / `WEBMCP_GATE_NEGOTIATION_PROFILES_FILE` | *(CSPRNG / built-in USD)* | Path to operator 32-byte Ed25519 master seed (`Zeroizing`) and server-sealed `SealedNegotiationProfile` JSON file (`RT-03`). |
@@ -201,7 +203,7 @@ Edit `~/.gemini/config/plugins/webmcp-gate/mcp_config.json` to allowlist specifi
 | `WEBMCP_GATE_PINNED_BINARY_PATH` + `WEBMCP_GATE_EXPECTED_SHA256` | `${PLUGIN_ROOT}/bin/...` | Optional explicit absolute binary override paired with mandatory 64-hex SHA-256 digest (`WEBMCP_GATE_BIN` is retired per `RT-15`). |
 | `WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM` + `WEBMCP_GATE_REQUIRE_MANIFEST_SIGNATURE` | *(manifest / `0`)* | Ed25519 public key PEM and strict signature enforcement flag for `bin/webmcp-gate-manifest.json`. |
 
-### 2. Launching Chrome 149–162 for Loopback-Only WebMCP
+### 2. Launching a W3C WebMCP Browser (Chrome 149+ OT / Edge 150+ OT / Brave 1.102.2+) for Loopback-Only CDP
 
 Never expose Chrome remote debugging to `0.0.0.0`. Always bind strictly to loopback `127.0.0.1`:
 
@@ -237,12 +239,12 @@ google-chrome \
 - **`webmcp-negotiator`** ([`agents/webmcp-negotiator.md`](./agents/webmcp-negotiator.md)) — Two-Brain zero-knowledge B2B commercial negotiation strategist constrained at every turn by gate-verified `webmcp_reputation_evaluate`, server-sealed `webmcp_negotiate_brief` (`policy_profile_id` -> `RedactedNegotiationView`), stateful `webmcp_negotiate_validate_move` (GAAP margin + gross-list DoA + Behavioral-DP anti-oracle + UTS #39 DLP), and split-key AP2 settlement.
 - **`webmcp-sales-auditor`** ([`agents/webmcp-sales-auditor.md`](./agents/webmcp-sales-auditor.md)) — Independent zero-trust compliance & receipt verifier auditing `webmcp_doctor`, `webmcp_lint_tools`, pinned-only `webmcp_invoke_readonly_tool` rug-pull checks, `webmcp_run_sales_eval`, gate-verified `webmcp_reputation_evaluate`, and all 4 Ed25519-sealed commerce simulations.
 
-### 15 Hardened MCP Tools (`tools/list`)
+### 16 Hardened MCP Tools (`tools/list`)
 
 | Domain | MCP Tools (`v0.4.0`) |
 | :--- | :--- |
-| **Diagnostics & Policy** | `webmcp_status`, `webmcp_doctor` |
-| **Progressive Isolated-World WebMCP Consumer** | `webmcp_discover_tools`, `webmcp_search_tools`, `webmcp_inspect_tool`, `webmcp_invoke_readonly_tool` *(pinned-only; legacy `"tool"` removed)* |
+| **Diagnostics & Policy** | `webmcp_status`, `webmcp_doctor` *(supports CLI `--probe-cdp`)* |
+| **Progressive Isolated-World WebMCP Consumer** | `webmcp_discover_tools`, `webmcp_repin_origin` *(controlled `toolchange` diff/re-pin)*, `webmcp_search_tools`, `webmcp_inspect_tool`, `webmcp_invoke_readonly_tool` *(pinned-only; legacy `"tool"` removed)* |
 | **Static Linting & Deterministic Evals** | `webmcp_lint_tools`, `webmcp_run_sales_eval` |
 | **Seller Surface & Authenticated Google A2A v1.0** | `webmcp_render_seller_surface`, `webmcp_agent_card`, `webmcp_a2a_rpc` *(DPoP / `x402` / AP2 witness-gated)* |
 | **Server-Sealed Behavioral-DP Negotiation (`v0.4.0`)** | `webmcp_negotiate_brief` *(`policy_profile_id`)*, `webmcp_negotiate_validate_move` *(`policy_profile_id`, stateful session)* |

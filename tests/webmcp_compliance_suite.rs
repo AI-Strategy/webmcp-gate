@@ -884,10 +884,11 @@ fn golden_googlechromelabs_webmcp_tools_get_order_status_conformance() -> Result
     );
     validate_projected_tool(&compliant_tool, &policy)?;
 
-    let out_schema = tools[0]
-        .output_schema
-        .as_ref()
-        .expect("get_order_status outputSchema must be present");
+    let out_schema = tools[0].output_schema.as_ref().ok_or_else(|| {
+        webmcp_gate::error::WebMcpGateError::InvalidJson(
+            "get_order_status outputSchema must be present".to_string(),
+        )
+    })?;
     validate_value_against_output_schema(
         "get_order_status",
         out_schema,
@@ -1121,9 +1122,12 @@ fn golden_framework_surfaces_react_angular_vue_conformance() -> Result<(), WebMc
             report.findings
         );
         if framework == "vue" {
-            assert!(report.findings.iter().any(|f| {
-                f.code == "WMCP-COMPAT-001" && f.severity == LintSeverity::Info
-            }));
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| { f.code == "WMCP-COMPAT-001" && f.severity == LintSeverity::Info })
+            );
         }
 
         for t in &tools {

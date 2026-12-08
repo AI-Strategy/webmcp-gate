@@ -477,14 +477,25 @@ impl LoopbackHttpServer {
             {
                 break;
             }
-            let Ok(mut stream) = incoming else {
-                continue;
+            let mut stream = match incoming {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("webmcp-gate loopback HTTP accept error: {err}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
             };
             served = served.saturating_add(1);
-            let _ =
-                stream.set_read_timeout(Some(Duration::from_millis(self.config.read_timeout_ms)));
-            let _ =
-                stream.set_write_timeout(Some(Duration::from_millis(self.config.write_timeout_ms)));
+            if let Err(err) =
+                stream.set_read_timeout(Some(Duration::from_millis(self.config.read_timeout_ms)))
+            {
+                eprintln!("webmcp-gate loopback HTTP set_read_timeout error: {err}");
+            }
+            if let Err(err) =
+                stream.set_write_timeout(Some(Duration::from_millis(self.config.write_timeout_ms)))
+            {
+                eprintln!("webmcp-gate loopback HTTP set_write_timeout error: {err}");
+            }
 
             let response = match read_bounded_http_request(
                 &mut stream,
@@ -502,8 +513,11 @@ impl LoopbackHttpServer {
                 Err(err) => http_error_response(&err, None),
             };
 
-            let _ = write_http_response(&mut stream, &response);
-            let _ = stream.flush();
+            if let Err(err) = write_http_response(&mut stream, &response) {
+                eprintln!("webmcp-gate loopback HTTP write response error: {err}");
+            } else if let Err(err) = stream.flush() {
+                eprintln!("webmcp-gate loopback HTTP flush error: {err}");
+            }
 
             if let Some(limit) = self.config.max_requests
                 && served >= limit

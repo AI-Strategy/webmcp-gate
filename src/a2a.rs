@@ -3048,26 +3048,52 @@ fn issue_and_store_x402_challenge(
     directives: &Value,
     endpoint_url: &str,
     now_unix: u64,
-) -> X402Challenge {
+) -> Result<X402Challenge, WebMcpGateError> {
+    let payee_address = str_field(directives, &["payeeAddress", "payee_address"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WebMcpGateError::A2aProtocolError(
+                "x402 challenge requires explicit non-empty 'payeeAddress'".to_string(),
+            )
+        })?
+        .to_string();
+    let amount_minor = directives
+        .get("amountMinor")
+        .or_else(|| directives.get("amount_minor"))
+        .and_then(Value::as_u64)
+        .filter(|&amt| amt > 0)
+        .ok_or_else(|| {
+            WebMcpGateError::A2aProtocolError(
+                "x402 challenge requires explicit positive integer 'amountMinor'".to_string(),
+            )
+        })?;
+    let asset_symbol = str_field(directives, &["currency", "asset"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WebMcpGateError::A2aProtocolError(
+                "x402 challenge requires explicit non-empty 'currency' or 'asset'".to_string(),
+            )
+        })?
+        .to_string();
+    let caip2_network = str_field(directives, &["caip2Network", "caip2_network"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WebMcpGateError::A2aProtocolError(
+                "x402 challenge requires explicit non-empty 'caip2Network'".to_string(),
+            )
+        })?
+        .to_string();
     let challenge = X402Challenge {
         version: X402ProtocolVersion::V2,
         challenge_id: mint_csprng_hex128("x402", store.next_seq),
         resource_uri: endpoint_url.to_string(),
-        payee_address: str_field(directives, &["payeeAddress", "payee_address"])
-            .unwrap_or("0x1111222233334444555566667777888899990000")
-            .to_string(),
-        amount_minor: directives
-            .get("amountMinor")
-            .or_else(|| directives.get("amount_minor"))
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .max(1),
-        asset_symbol: str_field(directives, &["currency", "asset"])
-            .unwrap_or("USDC")
-            .to_string(),
-        caip2_network: str_field(directives, &["caip2Network", "caip2_network"])
-            .unwrap_or("eip155:8453")
-            .to_string(),
+        payee_address,
+        amount_minor,
+        asset_symbol,
+        caip2_network,
         checkout_hash_sha256: str_field(
             directives,
             &["checkoutHashSha256", "checkout_hash_sha256"],
@@ -3076,10 +3102,11 @@ fn issue_and_store_x402_challenge(
         expires_at_unix: now_unix.saturating_add(900),
         nonce: mint_csprng_hex128("nonce", store.next_seq),
     };
+    challenge.validate(now_unix)?;
     store
         .issued_x402_challenges
         .insert(task.id.clone(), challenge.clone(), now_unix);
-    challenge
+    Ok(challenge)
 }
 
 fn try_resolve_inline_dpop_caller(
@@ -3524,7 +3551,7 @@ fn apply_working_step_with_context(
                 directives,
                 &endpoint_url,
                 ctx.now_unix,
-            );
+            )?;
             let serialized_chal = serde_json::to_value(&chal)
                 .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
             ("x402", serialized_chal)
@@ -4038,11 +4065,39 @@ fn apply_working_step_without_context(
         }
         let scheme = if needs_x402 { "x402" } else { "dpop" };
         let challenge_payload = if needs_x402 {
+            let caip2_network = str_field(directives, &["caip2Network", "caip2_network"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WebMcpGateError::A2aProtocolError(
+                        "x402 challenge requires explicit non-empty 'caip2Network'".to_string(),
+                    )
+                })?;
+            let asset = str_field(directives, &["currency", "asset"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WebMcpGateError::A2aProtocolError(
+                        "x402 challenge requires explicit non-empty 'currency' or 'asset'"
+                            .to_string(),
+                    )
+                })?;
+            let amount_minor = directives
+                .get("amountMinor")
+                .or_else(|| directives.get("amount_minor"))
+                .and_then(Value::as_u64)
+                .filter(|&amt| amt > 0)
+                .ok_or_else(|| {
+                    WebMcpGateError::A2aProtocolError(
+                        "x402 challenge requires explicit positive integer 'amountMinor'"
+                            .to_string(),
+                    )
+                })?;
             json!({
                 "header": "PAYMENT-REQUIRED",
-                "caip2Network": str_field(directives, &["caip2Network", "caip2_network"]).unwrap_or("eip155:8453"),
-                "asset": str_field(directives, &["currency", "asset"]).unwrap_or("USDC"),
-                "amountMinor": directives.get("amountMinor").or_else(|| directives.get("amount_minor")).and_then(Value::as_u64).unwrap_or(100),
+                "caip2Network": caip2_network,
+                "asset": asset,
+                "amountMinor": amount_minor,
             })
         } else {
             json!({
@@ -5659,6 +5714,7 @@ mod tests {
                                 "action": "sales.catalog.search",
                                 "requireX402": true,
                                 "caip2Network": "eip155:8453",
+                                "currency": "USDC",
                                 "amountMinor": 250
                             }
                         }
@@ -7051,6 +7107,9 @@ mod tests {
                                 "data": {
                                     "action": "sales.catalog.search",
                                     "requireX402": true,
+                                    "payeeAddress": "0x1111222233334444555566667777888899990000",
+                                    "currency": "USDC",
+                                    "caip2Network": "eip155:8453",
                                     "amountMinor": 300
                                 }
                             }]
@@ -7445,5 +7504,89 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn x402_challenge_fails_closed_when_required_payment_directives_missing() {
+        let mut store = A2aTaskStore::new();
+        let task = A2aTask {
+            id: "task-x402-missing".to_string(),
+            context_id: "ctx-x402-missing".to_string(),
+            status: TaskStatus {
+                state: TaskState::Submitted,
+                message: None,
+                timestamp: None,
+            },
+            history: Vec::new(),
+            artifacts: Vec::new(),
+            state_transitions: Vec::new(),
+            metadata: None,
+            owner_company_id: None,
+            owner_caller_id: None,
+            security_locked: false,
+            ap2_mandate_active: false,
+            mid_chain_failure_taints: Vec::new(),
+        };
+
+        // Missing payeeAddress must fail closed rather than substituting a dummy address.
+        let missing_payee = json!({
+            "requireX402": true,
+            "amountMinor": 300,
+            "currency": "USDC",
+            "caip2Network": "eip155:8453"
+        });
+        assert!(
+            issue_and_store_x402_challenge(
+                &mut store,
+                &task,
+                &missing_payee,
+                "https://seller.example.com/a2a/v1/rpc",
+                1_750_000_000,
+            )
+            .is_err()
+        );
+
+        // Missing or zero amountMinor must fail closed rather than substituting 100.
+        let zero_amount = json!({
+            "requireX402": true,
+            "payeeAddress": "0x1111222233334444555566667777888899990000",
+            "amountMinor": 0,
+            "currency": "USDC",
+            "caip2Network": "eip155:8453"
+        });
+        assert!(
+            issue_and_store_x402_challenge(
+                &mut store,
+                &task,
+                &zero_amount,
+                "https://seller.example.com/a2a/v1/rpc",
+                1_750_000_000,
+            )
+            .is_err()
+        );
+
+        // Stateless handle_a2a_jsonrpc path must also fail closed on missing currency/amountMinor.
+        let resp = handle_a2a_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{
+                            "kind": "data",
+                            "data": {
+                                "action": "sales.catalog.search",
+                                "requireX402": true,
+                                "caip2Network": "eip155:8453"
+                            }
+                        }]
+                    }
+                }
+            }),
+            &mut store,
+        );
+        assert!(resp.get("error").is_some());
     }
 }

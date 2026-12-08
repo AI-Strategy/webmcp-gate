@@ -12,10 +12,10 @@
 //!   object parameter on `webmcp_invoke_readonly_tool` is removed so every live CDP execution must
 //!   pass `(origin, tool_name, expected_schema_jcs_blake3)` through `PinnedToolRegistry` and
 //!   live pre-invocation rug-pull re-verification.
-//! - **Universal 15-Tool Caller Choke-Point, Host-Attested Principal & `4 MiB` Stdio Framing (`RT-34`, `RT-35`, `RT-41`, `SOTA-07`):**
+//! - **Universal 16-Tool Caller Choke-Point, Host-Attested Principal & `4 MiB` Stdio Framing (`RT-34`, `RT-35`, `RT-41`, `SOTA-07`):**
 //!   Fails closed on non-UTF-8 or malformed `WEBMCP_GATE_FORBIDDEN_CALLERS` /
 //!   `WEBMCP_GATE_AUTHENTICATED_CALLER` `OsString` tokens, enforces [`WebMcpGatePolicy::validate_caller`]
-//!   at the single top choke-point of `dispatch_mcp_tool` across all 15 MCP tools (binding host
+//!   at the single top choke-point of `dispatch_mcp_tool` across all 16 MCP tools (binding host
 //!   `caller_id` and rejecting impersonation mismatches when `WEBMCP_GATE_AUTHENTICATED_CALLER` is
 //!   set, and requiring a valid non-forbidden `caller_id` across every tool whenever
 //!   `forbidden_callers` is non-empty), bounds stdio JSON-RPC framing at `4 MiB` via
@@ -25,8 +25,8 @@
 //! Subcommands:
 //! - `mcp` — Run stdio JSON-RPC 2.0 MCP server (progressive disclosure, SEP-2640 skills, A2A RPC, negotiation arbiter, reputation gate)
 //! - `serve [--bind 127.0.0.1:9440] [--max-requests N]` — Run loopback-only HTTP/A2A/SSE/MCP server mode
-//! - `doctor` — Verify loopback CDP policy, forbidden ports, allowlist, and guardrails
-//! - `lint [--tools <file>]` — Static WebMCP sales & security surface audit
+//! - `doctor [--probe-cdp]` — Verify loopback CDP policy, forbidden ports, allowlist, and optional live read-only CDP browser probe
+//! - `lint [--tools <file>]` — Static WebMCP sales & security surface audit (lenient W3C annotation parsing)
 //! - `eval [--evals <file>]` — Deterministic A2A sales trajectory & defense eval suite
 //! - `agent-card` — Emit normative Google A2A v1.0 Seller `AgentCard` JSON
 //! - `simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>` — Run reusable A2A commerce simulations
@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,16 +48,19 @@ use webmcp_gate::attestation::{
     CheckpointedMerkleWormLog, Ed25519Identity, IdentityCustodyProvider, JwsArtifactTyp,
     base64url_encode,
 };
+use webmcp_gate::cdp::probe_loopback_cdp_browser;
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
-    canonical_a2a_seller_tool_surface, lint_webmcp_tool_surface, parse_chrome_evals_json,
-    run_builtin_a2a_sales_eval_suite,
+    WebMcpLintIssue, canonical_a2a_seller_tool_surface, lint_webmcp_tool_surface,
+    parse_chrome_evals_json, parse_lenient_webmcp_tools_json, run_builtin_a2a_sales_eval_suite,
 };
 use webmcp_gate::http_server::{
     DEFAULT_HTTP_BIND_ADDR, DpopHeaderBundle, HttpServerConfig, LoopbackHttpBackend,
     LoopbackHttpServer, authorize_and_snapshot_a2a_task_sse, dispatch_a2a_http_rpc,
 };
-use webmcp_gate::jcs::{MAX_JCS_DEPTH, parse_strict_ijson, validate_strict_ijson_value};
+use webmcp_gate::jcs::{
+    MAX_JCS_DEPTH, jcs_blake3_hex, parse_strict_ijson, validate_strict_ijson_value,
+};
 use webmcp_gate::lean_cosigner::LeanSpecSidecar;
 use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, GeminiAdvisorMove, MultiAttributeUtilityModel,
@@ -69,7 +73,7 @@ use webmcp_gate::policy::{
 };
 use webmcp_gate::producer::{
     OriginTrialDeliveryMode, SellerDeclarativeFormSpec, SellerFieldInputKind, SellerFormFieldSpec,
-    WEBMCP_CHROME_ORIGIN_TRIAL_ID, build_seller_webmcp_http_headers,
+    WEBMCP_CHROME_ORIGIN_TRIAL_ID, WEBMCP_EDGE_ORIGIN_TRIAL_ID, build_seller_webmcp_http_headers,
     render_first_party_origin_trial_meta_tags_html, render_seller_declarative_sales_form_html,
     render_seller_imperative_sales_bundle_js, render_third_party_origin_trial_loader_js,
 };
@@ -131,10 +135,21 @@ const PURGED_MCP_REPUTATION_OVERRIDE_KEYS: &[&str] = &[
     "owner_epoch",
 ];
 
+const PURGED_MCP_REPIN_OVERRIDE_KEYS: &[&str] = &[
+    "policy",
+    "allowed_https_domains",
+    "read_only_only_mvp",
+    "untrusted_content_hint",
+    "untrusted_spotlighting_mode",
+    "forbidden_callers",
+    "bypass_rug_pull_guard",
+];
+
 const KNOWN_MCP_TOOLS: &[&str] = &[
     "webmcp_status",
     "webmcp_doctor",
     "webmcp_discover_tools",
+    "webmcp_repin_origin",
     "webmcp_search_tools",
     "webmcp_inspect_tool",
     "webmcp_invoke_readonly_tool",
@@ -683,7 +698,7 @@ fn load_policy_from_env() -> Result<WebMcpGatePolicy, WebMcpGateError> {
 
 fn print_usage() {
     println!(
-        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (Chrome 160 WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor                                      Verify loopback CDP policy, forbidden ports, and allowlist configuration\n  lint [--tools <file>]                       Audit a WebMCP tool surface (defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  --help                                      Print this help message"
+        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (W3C WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor [--probe-cdp]                        Verify loopback CDP policy, forbidden ports, allowlist, and optional read-only live CDP probe\n  lint [--tools <file>]                       Audit a WebMCP tool surface (lenient W3C annotation parsing; defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  --help                                      Print this help message"
     );
 }
 
@@ -696,7 +711,9 @@ fn build_status_payload(
     json!({
         "service": "webmcp-gate",
         "version": env!("CARGO_PKG_VERSION"),
-        "webmcp_api_target": "document.modelContext (Chrome 149-162 / Origin Trial 4163014905550602241)",
+        "webmcp_api_target": "W3C WebMCP document.modelContext — Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill",
+        "chrome_origin_trial_id": WEBMCP_CHROME_ORIGIN_TRIAL_ID,
+        "edge_origin_trial_id": WEBMCP_EDGE_ORIGIN_TRIAL_ID,
         "a2a_protocol_version": A2A_PROTOCOL_VERSION_V1,
         "a2a_agent_card_path": WELL_KNOWN_AGENT_CARD_PATH,
         "read_only_only_mvp": policy.read_only_only_mvp,
@@ -722,7 +739,20 @@ fn print_pretty_json(val: &Value) {
     }
 }
 
-fn run_doctor() -> i32 {
+fn run_doctor(args: &[String]) -> i32 {
+    let mut probe_cdp = false;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                return 0;
+            }
+            "--probe-cdp" => {
+                probe_cdp = true;
+            }
+            _ => {}
+        }
+    }
     let policy = match load_policy_from_env() {
         Ok(p) => p,
         Err(e) => {
@@ -730,7 +760,25 @@ fn run_doctor() -> i32 {
             return 1;
         }
     };
-    let report = build_status_payload(&policy, 0, 0);
+    let mut report = build_status_payload(&policy, 0, 0);
+    if probe_cdp && let Some(obj) = report.as_object_mut() {
+        let probe_val =
+            match probe_loopback_cdp_browser(&policy.cdp_endpoint_url, Duration::from_secs(3)) {
+                Ok(probe_report) => serde_json::to_value(&probe_report).unwrap_or_else(|e| {
+                    json!({
+                        "reachable": false,
+                        "endpoint": policy.cdp_endpoint_url,
+                        "note": format!("failed to serialize cdp_probe report: {e}")
+                    })
+                }),
+                Err(err) => json!({
+                    "reachable": false,
+                    "endpoint": policy.cdp_endpoint_url,
+                    "note": format!("loopback CDP endpoint unreachable or rejected: {err}")
+                }),
+            };
+        obj.insert("cdp_probe".to_string(), probe_val);
+    }
     print_pretty_json(&report);
     if report
         .get("cdp_endpoint_valid")
@@ -743,22 +791,12 @@ fn run_doctor() -> i32 {
     }
 }
 
-fn load_tools_from_file(path: &str) -> Result<Vec<ProjectedWebMcpTool>, WebMcpGateError> {
+fn load_tools_from_file(
+    path: &str,
+) -> Result<(Vec<ProjectedWebMcpTool>, Vec<WebMcpLintIssue>), WebMcpGateError> {
     let raw = fs::read_to_string(path)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to read '{path}': {e}")))?;
-    let val: Value = parse_strict_ijson(&raw, MAX_JCS_DEPTH)
-        .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid JSON in '{path}': {e}")))?;
-    let tools_val = if val.is_array() {
-        val
-    } else if let Some(arr) = val.get("tools") {
-        arr.clone()
-    } else {
-        return Err(WebMcpGateError::InvalidJson(
-            "tools file must be a JSON array or an object with a 'tools' array".to_string(),
-        ));
-    };
-    serde_json::from_value(tools_val)
-        .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to parse WebMCP tools: {e}")))
+    parse_lenient_webmcp_tools_json(&raw)
 }
 
 fn run_lint_cli(args: &[String]) -> i32 {
@@ -786,9 +824,9 @@ fn run_lint_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let tools = match tools_path {
+    let (tools, parse_notices) = match tools_path {
         Some(path) => match load_tools_from_file(path) {
-            Ok(t) => t,
+            Ok(pair) => pair,
             Err(e) => {
                 print_pretty_json(&json!({ "passed": false, "error": e.to_string() }));
                 return 1;
@@ -798,11 +836,19 @@ fn run_lint_cli(args: &[String]) -> i32 {
             policy
                 .allowed_https_domains
                 .insert("seller.webmcp-gate.example".to_string());
-            canonical_a2a_seller_tool_surface(DEFAULT_SELLER_ORIGIN)
+            (
+                canonical_a2a_seller_tool_surface(DEFAULT_SELLER_ORIGIN),
+                Vec::new(),
+            )
         }
     };
 
-    let report = lint_webmcp_tool_surface(&tools, &policy);
+    let mut report = lint_webmcp_tool_surface(&tools, &policy);
+    if !parse_notices.is_empty() {
+        report.findings.extend(parse_notices);
+        report.report_blake3_hex = jcs_blake3_hex(&report.findings)
+            .unwrap_or_else(|_| blake3::hash(b"lint").to_hex().to_string());
+    }
     if let Ok(val) = serde_json::to_value(&report) {
         print_pretty_json(&val);
     }
@@ -969,7 +1015,7 @@ fn build_mcp_tools_list() -> Value {
             },
             {
                 "name": "webmcp_doctor",
-                "description": "Validate loopback CDP endpoint safety, forbidden host ports, and Chrome 149-162 document.modelContext guardrails.",
+                "description": "Validate loopback CDP endpoint safety, forbidden host ports, and W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) guardrails.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1000,7 +1046,7 @@ fn build_mcp_tools_list() -> Value {
             },
             {
                 "name": "webmcp_discover_tools",
-                "description": "Discover Chrome 160 WebMCP tools on the active loopback CDP tab, validate schemas, and pin RFC 8785 JCS BLAKE3 digests in session memory.",
+                "description": "Discover W3C WebMCP document.modelContext tools (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) on the active loopback CDP tab, validate schemas, and pin RFC 8785 JCS BLAKE3 digests in session memory.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1030,6 +1076,49 @@ fn build_mcp_tools_list() -> Value {
                     "destructiveHint": false,
                     "idempotentHint": true,
                     "openWorldHint": true
+                }
+            },
+            {
+                "name": "webmcp_repin_origin",
+                "description": "Diff a newly observed W3C WebMCP tool surface for an allowlisted origin against the session PinnedToolRegistry and optionally re-pin atomically with a navigation epoch bump (failing closed with ToolRugPullDetected unless allow_approved_repin is explicitly true).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
+                        "origin": {
+                            "type": "string",
+                            "description": "Canonical HTTPS origin whose pinned WebMCP tool surface is being diffed or re-pinned."
+                        },
+                        "tools": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "Observed ProjectedWebMcpTool array for the target origin."
+                        },
+                        "allow_approved_repin": {
+                            "type": "boolean",
+                            "description": "When true, atomically replaces the origin's pinned tools and increments nav_epoch (invalidating prior capability tokens); when false (default), any added/removed/modified tool fails closed with ToolRugPullDetected."
+                        }
+                    },
+                    "required": ["caller_id", "origin", "tools"],
+                    "additionalProperties": false
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "diff": { "type": "object", "description": "ToolSurfaceDiff detailing origin, added/removed/modified tool names, previous_epoch, and new_epoch." },
+                        "pinned_tool_count": { "type": "integer", "description": "Total tools pinned in the session registry after diff/re-pin." }
+                    },
+                    "required": ["diff", "pinned_tool_count"]
+                },
+                "annotations": {
+                    "title": "Diff & Controlled Re-Pin WebMCP Origin",
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": false,
+                    "openWorldHint": false
                 }
             },
             {
@@ -1165,7 +1254,7 @@ fn build_mcp_tools_list() -> Value {
             },
             {
                 "name": "webmcp_lint_tools",
-                "description": "Run static Chrome 149-162 WebMCP security, budget (30/500/150/1500), overlap, and A2A sales readiness linter over provided tools or the canonical seller surface.",
+                "description": "Run static W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) security, budget (30/500/150/1500), overlap, and A2A sales readiness linter with lenient future annotation parsing.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1380,7 +1469,7 @@ fn build_mcp_tools_list() -> Value {
             },
             {
                 "name": "webmcp_render_seller_surface",
-                "description": "Render spec-compliant Chrome 149-162 WebMCP Seller producer artifacts: Origin Trial 4163014905550602241 headers/meta or 3P external loader JS, Permissions-Policy, declarative HITL <form toolname>, and imperative waitForToolsUntil JS.",
+                "description": "Render spec-compliant W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) Seller producer artifacts: Chrome/Edge Origin Trial headers/meta or 3P external loader JS, Permissions-Policy, declarative HITL <form toolname>, and imperative waitForToolsUntil JS.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1394,7 +1483,7 @@ fn build_mcp_tools_list() -> Value {
                         },
                         "origin_trial_token": {
                             "type": "string",
-                            "description": "Optional Chrome WebMCP Origin Trial 4163014905550602241 base64 token."
+                            "description": "Optional Chrome (4163014905550602241) or Edge (0b76fe60-b266-458e-a285-04e375c0c31a) WebMCP Origin Trial base64 token."
                         },
                         "third_party_widget": {
                             "type": "boolean",
@@ -1416,11 +1505,12 @@ fn build_mcp_tools_list() -> Value {
                     "type": "object",
                     "properties": {
                         "originTrialId": { "type": "string", "description": "Chrome WebMCP Origin Trial ID (4163014905550602241)." },
+                        "edgeOriginTrialId": { "type": "string", "description": "Microsoft Edge WebMCP Origin Trial ID (0b76fe60-b266-458e-a285-04e375c0c31a)." },
                         "httpHeaders": { "type": "array", "description": "Validated HTTP response headers (Origin-Trial for 1P + Permissions-Policy)." },
                         "declarativeFormHtml": { "type": "string", "description": "XSS-escaped declarative <form toolname> HTML with HITL CSS and SubmitEvent wiring." },
-                        "imperativeBundleJs": { "type": "string", "description": "Chrome 160 document.modelContext.waitForToolsUntil imperative registration bundle." }
+                        "imperativeBundleJs": { "type": "string", "description": "W3C WebMCP document.modelContext.waitForToolsUntil imperative registration bundle." }
                     },
-                    "required": ["originTrialId", "httpHeaders", "declarativeFormHtml", "imperativeBundleJs"]
+                    "required": ["originTrialId", "edgeOriginTrialId", "httpHeaders", "declarativeFormHtml", "imperativeBundleJs"]
                 },
                 "annotations": {
                     "title": "Render Seller WebMCP Producer Surface",
@@ -1650,7 +1740,7 @@ fn render_tool_markdown_summary(tool_name: &str, data: &Value) -> String {
             let version = data
                 .get("version")
                 .and_then(Value::as_str)
-                .unwrap_or("0.2.0");
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
             let pinned = data
                 .get("pinned_tool_count")
                 .and_then(Value::as_u64)
@@ -1674,6 +1764,37 @@ fn render_tool_markdown_summary(tool_name: &str, data: &Value) -> String {
                 .unwrap_or("");
             format!(
                 "### Discovered & Pinned WebMCP Tools\n- **Pinned Count:** `{count}`\n- **Audit Receipt (`blake3`):** `{receipt}`"
+            )
+        }
+        "webmcp_repin_origin" => {
+            let origin = data
+                .pointer("/diff/origin")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let added = data
+                .pointer("/diff/added")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let removed = data
+                .pointer("/diff/removed")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let modified = data
+                .pointer("/diff/modified")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let prev_epoch = data
+                .pointer("/diff/previous_epoch")
+                .or_else(|| data.pointer("/diff/previousEpoch"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let new_epoch = data
+                .pointer("/diff/new_epoch")
+                .or_else(|| data.pointer("/diff/newEpoch"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!(
+                "### Controlled WebMCP Origin Re-Pin (`{origin}`)\n- **Diff:** `+{added}` added, `-{removed}` removed, `~{modified}` modified\n- **Navigation Epoch:** `{prev_epoch}` -> `{new_epoch}`"
             )
         }
         "webmcp_search_tools" => {
@@ -1776,12 +1897,16 @@ fn render_tool_markdown_summary(tool_name: &str, data: &Value) -> String {
             )
         }
         "webmcp_render_seller_surface" => {
-            let ot_id = data
+            let chrome_ot_id = data
                 .get("originTrialId")
                 .and_then(Value::as_str)
                 .unwrap_or(WEBMCP_CHROME_ORIGIN_TRIAL_ID);
+            let edge_ot_id = data
+                .get("edgeOriginTrialId")
+                .and_then(Value::as_str)
+                .unwrap_or(WEBMCP_EDGE_ORIGIN_TRIAL_ID);
             format!(
-                "### Rendered Seller WebMCP Producer Surface\n- **Origin Trial ID:** `{ot_id}`\n- **Artifacts:** HTTP headers, declarative HITL `<form toolname>`, and Chrome 160 imperative `waitForToolsUntil` JS bundle."
+                "### Rendered Seller WebMCP Producer Surface\n- **Chrome Origin Trial ID:** `{chrome_ot_id}` | **Edge Origin Trial ID:** `{edge_ot_id}`\n- **Artifacts:** HTTP headers, declarative HITL `<form toolname>`, and W3C WebMCP imperative `waitForToolsUntil` JS bundle."
             )
         }
         "webmcp_negotiate_brief" => {
@@ -1934,6 +2059,7 @@ fn handle_render_seller_surface(args: &Value) -> Result<Value, WebMcpGateError> 
     Ok(json!({
         "origin": origin,
         "originTrialId": WEBMCP_CHROME_ORIGIN_TRIAL_ID,
+        "edgeOriginTrialId": WEBMCP_EDGE_ORIGIN_TRIAL_ID,
         "httpHeaders": http_headers,
         "firstPartyOriginTrialMetaHtml": ot_meta_html,
         "thirdPartyOriginTrialLoaderJs": ot_3p_loader_js,
@@ -2150,6 +2276,47 @@ fn verify_and_record_counterparty_proposal(
     Ok(cp)
 }
 
+const ALLOWED_MCP_NEGOTIATE_BRIEF_KEYS: &[&str] = &[
+    "caller_id",
+    "negotiation_id",
+    "policy_profile_id",
+    "role",
+    "agent_id",
+    "sku",
+    "counterparty_proposal",
+    "counterparty_rationale",
+    "now_unix",
+];
+
+const ALLOWED_MCP_NEGOTIATE_VALIDATE_MOVE_KEYS: &[&str] = &[
+    "caller_id",
+    "negotiation_id",
+    "policy_profile_id",
+    "role",
+    "agent_id",
+    "sku",
+    "counterparty_proposal",
+    "advisor_move",
+    "now_unix",
+];
+
+fn reject_unknown_tool_keys(
+    args: &Value,
+    allowed_keys: &[&str],
+    tool_name: &str,
+) -> Result<(), WebMcpGateError> {
+    if let Some(obj) = args.as_object() {
+        for key in obj.keys() {
+            if !allowed_keys.contains(&key.as_str()) {
+                return Err(WebMcpGateError::InvalidJson(format!(
+                    "unknown argument key '{key}' rejected on '{tool_name}' (additionalProperties: false)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_negotiate_brief(
     args: &Value,
     policy: &WebMcpGatePolicy,
@@ -2158,6 +2325,11 @@ fn handle_negotiate_brief(
     reject_purged_override_keys(
         args,
         PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS,
+        "webmcp_negotiate_brief",
+    )?;
+    reject_unknown_tool_keys(
+        args,
+        ALLOWED_MCP_NEGOTIATE_BRIEF_KEYS,
         "webmcp_negotiate_brief",
     )?;
     let _ = validate_optional_mcp_caller(args, policy)?;
@@ -2284,6 +2456,11 @@ fn handle_negotiate_validate_move(
     reject_purged_override_keys(
         args,
         PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS,
+        "webmcp_negotiate_validate_move",
+    )?;
+    reject_unknown_tool_keys(
+        args,
+        ALLOWED_MCP_NEGOTIATE_VALIDATE_MOVE_KEYS,
         "webmcp_negotiate_validate_move",
     )?;
     let _ = validate_optional_mcp_caller(args, policy)?;
@@ -2633,7 +2810,7 @@ fn dispatch_mcp_tool(
         )));
     }
 
-    // RT-34 & SOTA-07: Single top choke-point enforced across ALL 15 MCP tools!
+    // RT-34 & SOTA-07: Single top choke-point enforced across ALL 16 MCP tools!
     let effective_caller = enforce_universal_mcp_caller_gate(args, policy, session)?;
 
     match tool_name {
@@ -2655,6 +2832,43 @@ fn dispatch_mcp_tool(
                         "audit_receipt": receipt
                     })
                 })
+        }
+        "webmcp_repin_origin" => {
+            reject_purged_override_keys(
+                args,
+                PURGED_MCP_REPIN_OVERRIDE_KEYS,
+                "webmcp_repin_origin",
+            )?;
+            let caller = effective_caller.as_deref().ok_or_else(|| {
+                WebMcpGateError::InvalidJson("missing required 'caller_id'".to_string())
+            })?;
+            policy.validate_caller(caller)?;
+            let origin = args
+                .get("origin")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    WebMcpGateError::InvalidJson("missing required 'origin'".to_string())
+                })?;
+            let tools_val = args.get("tools").ok_or_else(|| {
+                WebMcpGateError::InvalidJson("missing required 'tools' array".to_string())
+            })?;
+            let tools: Vec<ProjectedWebMcpTool> = serde_json::from_value(tools_val.clone())
+                .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid tools array: {e}")))?;
+            let allow_approved_repin = args
+                .get("allow_approved_repin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let diff = session.registry.diff_and_repin_origin(
+                origin,
+                &tools,
+                policy,
+                allow_approved_repin,
+            )?;
+            Ok(json!({
+                "diff": diff,
+                "pinned_tool_count": session.registry.len()
+            }))
         }
         "webmcp_search_tools" => {
             let query = args.get("query").and_then(Value::as_str);
@@ -2771,10 +2985,11 @@ fn dispatch_mcp_tool(
         }
         "webmcp_lint_tools" => {
             let mut lint_policy = policy.clone();
-            let tools = if let Some(tools_val) = args.get("tools") {
-                serde_json::from_value::<Vec<ProjectedWebMcpTool>>(tools_val.clone()).map_err(
-                    |e| WebMcpGateError::InvalidJson(format!("invalid tools array: {e}")),
-                )?
+            let (tools, parse_notices) = if let Some(tools_val) = args.get("tools") {
+                let raw = serde_json::to_string(tools_val).map_err(|e| {
+                    WebMcpGateError::InvalidJson(format!("failed to serialize tools array: {e}"))
+                })?;
+                parse_lenient_webmcp_tools_json(&raw)?
             } else {
                 let origin = args
                     .get("origin")
@@ -2790,9 +3005,14 @@ fn dispatch_mcp_tool(
                         .allowed_https_domains
                         .insert(host.to_ascii_lowercase());
                 }
-                canonical_a2a_seller_tool_surface(origin)
+                (canonical_a2a_seller_tool_surface(origin), Vec::new())
             };
-            let report = lint_webmcp_tool_surface(&tools, &lint_policy);
+            let mut report = lint_webmcp_tool_surface(&tools, &lint_policy);
+            if !parse_notices.is_empty() {
+                report.findings.extend(parse_notices);
+                report.report_blake3_hex = jcs_blake3_hex(&report.findings)
+                    .unwrap_or_else(|_| blake3::hash(b"lint").to_hex().to_string());
+            }
             serde_json::to_value(&report).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))
         }
         "webmcp_run_sales_eval" => {
@@ -3067,8 +3287,19 @@ fn handle_mcp_request(
                 match dispatch_mcp_tool(tool_name, &args, policy, session) {
                     Ok(data) => {
                         let summary_md = render_tool_markdown_summary(tool_name, &data);
-                        let data_json =
-                            serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
+                        let data_json = match serde_json::to_string(&data) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                return Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32603,
+                                        "message": format!("Failed to serialize MCP tool '{tool_name}' response: {err}")
+                                    }
+                                }));
+                            }
+                        };
                         let mut payload = json!({
                             "content": [
                                 { "type": "text", "text": summary_md },
@@ -3226,7 +3457,7 @@ fn read_bounded_jsonrpc_line<R: BufRead>(
     }
 }
 
-fn write_jsonrpc_error_line<W: Write>(stdout: &mut W, code: i32, message: &str) {
+fn write_jsonrpc_error_line<W: Write>(stdout: &mut W, code: i32, message: &str) -> bool {
     let err_resp = json!({
         "jsonrpc": "2.0",
         "id": Value::Null,
@@ -3235,9 +3466,9 @@ fn write_jsonrpc_error_line<W: Write>(stdout: &mut W, code: i32, message: &str) 
             "message": message
         }
     });
-    if let Ok(encoded) = serde_json::to_string(&err_resp) {
-        let _ = writeln!(stdout, "{encoded}");
-        let _ = stdout.flush();
+    match serde_json::to_string(&err_resp) {
+        Ok(encoded) => writeln!(stdout, "{encoded}").is_ok() && stdout.flush().is_ok(),
+        Err(_) => false,
     }
 }
 
@@ -3249,22 +3480,30 @@ fn run_mcp_stdio_with_io<R: BufRead, W: Write>(
 ) -> i32 {
     loop {
         match read_bounded_jsonrpc_line(reader, MAX_MCP_STDIN_LINE_BYTES) {
-            Ok(BoundedJsonRpcLine::Eof) | Err(_) => break,
+            Ok(BoundedJsonRpcLine::Eof) => break,
+            Err(err) => {
+                eprintln!("webmcp-gate MCP stdin read error: {err}");
+                return 1;
+            }
             Ok(BoundedJsonRpcLine::Oversize { observed_bytes }) => {
-                write_jsonrpc_error_line(
+                if !write_jsonrpc_error_line(
                     stdout,
                     -32600,
                     &format!(
                         "MCP JSON-RPC line ({observed_bytes} bytes) exceeds maximum {MAX_MCP_STDIN_LINE_BYTES} bytes"
                     ),
-                );
+                ) {
+                    return 1;
+                }
             }
             Ok(BoundedJsonRpcLine::InvalidUtf8) => {
-                write_jsonrpc_error_line(
+                if !write_jsonrpc_error_line(
                     stdout,
                     -32700,
                     "MCP JSON-RPC line contains invalid UTF-8 bytes",
-                );
+                ) {
+                    return 1;
+                }
             }
             Ok(BoundedJsonRpcLine::Line(line)) => {
                 let trimmed = line.trim();
@@ -3274,27 +3513,38 @@ fn run_mcp_stdio_with_io<R: BufRead, W: Write>(
                 let req = match parse_strict_ijson(trimmed, MAX_JCS_DEPTH) {
                     Ok(v) => v,
                     Err(e) => {
-                        write_jsonrpc_error_line(
+                        if !write_jsonrpc_error_line(
                             stdout,
                             -32700,
                             &format!("Invalid JSON-RPC / RFC 7493 I-JSON payload: {e}"),
-                        );
+                        ) {
+                            return 1;
+                        }
                         continue;
                     }
                 };
                 if !req.is_object() {
-                    write_jsonrpc_error_line(
+                    if !write_jsonrpc_error_line(
                         stdout,
                         -32600,
                         "JSON-RPC request must be a JSON object",
-                    );
+                    ) {
+                        return 1;
+                    }
                     continue;
                 }
-                if let Some(resp) = handle_mcp_request(&req, policy, session)
-                    && let Ok(encoded) = serde_json::to_string(&resp)
-                {
-                    let _ = writeln!(stdout, "{encoded}");
-                    let _ = stdout.flush();
+                if let Some(resp) = handle_mcp_request(&req, policy, session) {
+                    match serde_json::to_string(&resp) {
+                        Ok(encoded) => {
+                            if writeln!(stdout, "{encoded}").is_err() || stdout.flush().is_err() {
+                                return 1;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("webmcp-gate MCP response serialization error: {err}");
+                            return 1;
+                        }
+                    }
                 }
             }
         }
@@ -3488,14 +3738,7 @@ fn main() {
             }
         }
         "serve" => run_serve_cli(rest),
-        "doctor" => {
-            if rest.first().map(String::as_str) == Some("--help") {
-                print_usage();
-                0
-            } else {
-                run_doctor()
-            }
-        }
+        "doctor" => run_doctor(rest),
         "lint" => run_lint_cli(rest),
         "eval" => run_eval_cli(rest),
         "agent-card" => {
@@ -3786,16 +4029,16 @@ mod tests {
     }
 
     #[test]
-    fn rt34_sota07_enforces_universal_caller_gate_across_all_15_mcp_tools_and_host_principal()
+    fn rt34_sota07_enforces_universal_caller_gate_across_all_16_mcp_tools_and_host_principal()
     -> Result<(), WebMcpGateError> {
-        assert_eq!(KNOWN_MCP_TOOLS.len(), 15);
+        assert_eq!(KNOWN_MCP_TOOLS.len(), 16);
 
-        // 1. Every single one of the 15 MCP tool inputSchemas declares `caller_id` with a non-empty description.
+        // 1. Every single one of the 16 MCP tool inputSchemas declares `caller_id` with a non-empty description.
         let list = build_mcp_tools_list();
         let schemas = list["tools"]
             .as_array()
             .ok_or_else(|| WebMcpGateError::InvalidJson("missing tools array".to_string()))?;
-        assert_eq!(schemas.len(), 15);
+        assert_eq!(schemas.len(), 16);
         for tool_name in KNOWN_MCP_TOOLS {
             let entry = schemas
                 .iter()
@@ -4025,6 +4268,52 @@ mod tests {
         })?;
         assert_eq!(compiled.anchor_low_minor, 12_912_720_851_596_686_130);
         assert_eq!(compiled.anchor_high_minor, u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_stdio_loop_returns_nonzero_on_read_or_write_io_error() -> Result<(), WebMcpGateError> {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin broken"))
+            }
+        }
+        impl io::BufRead for FailingReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin broken"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        struct FailingWriter;
+        impl io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout broken"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout broken"))
+            }
+        }
+
+        let policy = WebMcpGatePolicy::default();
+        let mut session = McpSessionState::try_new()?;
+
+        let mut bad_reader = FailingReader;
+        let mut ok_writer = Vec::new();
+        assert_eq!(
+            run_mcp_stdio_with_io(&mut bad_reader, &mut ok_writer, &policy, &mut session),
+            1
+        );
+
+        let mut ok_reader = io::BufReader::new(io::Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec(),
+        ));
+        let mut bad_writer = FailingWriter;
+        assert_eq!(
+            run_mcp_stdio_with_io(&mut ok_reader, &mut bad_writer, &policy, &mut session),
+            1
+        );
         Ok(())
     }
 }

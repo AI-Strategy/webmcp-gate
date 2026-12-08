@@ -53,7 +53,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release -p webmcp-gate --target ${{ matrix.target }}
 
       - name: Stage binary, archive & per-target metadata
         shell: bash

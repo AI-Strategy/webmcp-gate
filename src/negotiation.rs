@@ -905,19 +905,22 @@ fn lookup_extended_policy_config(digest: &str) -> Option<SalesGovernanceExtended
     if digest.len() != 64 {
         return None;
     }
-    extended_policy_config_registry()
-        .read()
-        .ok()
-        .and_then(|guard| guard.get(digest))
+    let guard = match extended_policy_config_registry().read() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.get(digest)
 }
 
 fn store_extended_policy_config(digest: String, cfg: SalesGovernanceExtendedConfig) {
     if cfg == SalesGovernanceExtendedConfig::default() {
         return;
     }
-    if let Ok(mut guard) = extended_policy_config_registry().write() {
-        guard.insert(digest, cfg);
-    }
+    let mut guard = match extended_policy_config_registry().write() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.insert(digest, cfg);
 }
 
 #[derive(Serialize)]
@@ -2697,6 +2700,45 @@ fn text_leaks_margin_bps(canonical: &str, min_margin_bps: u16) -> bool {
     false
 }
 
+fn fold_leetspeak_alpha_tokens(normalized: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(normalized.len());
+    for token in normalized
+        .split_inclusive(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '@' | '$' | '!'))
+    {
+        let word_end = token
+            .rfind(|c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '$' | '!'))
+            .map_or(0, |idx| idx + 1);
+        let (word, tail) = token.split_at(word_end);
+        let has_alpha = word.bytes().any(|b| b.is_ascii_alphabetic());
+        let has_leet = word.bytes().any(|b| {
+            matches!(
+                b,
+                b'0' | b'1' | b'3' | b'4' | b'5' | b'7' | b'@' | b'$' | b'!'
+            )
+        });
+        if has_alpha && has_leet {
+            changed = true;
+            for ch in word.chars() {
+                let mapped = match ch {
+                    '0' => 'o',
+                    '1' | '!' => 'i',
+                    '3' => 'e',
+                    '4' | '@' => 'a',
+                    '5' | '$' => 's',
+                    '7' => 't',
+                    other => other,
+                };
+                out.push(mapped);
+            }
+        } else {
+            out.push_str(word);
+        }
+        out.push_str(tail);
+    }
+    changed.then_some(out)
+}
+
 fn scan_single_canonical_pass_for_leakage(
     field: &str,
     canonical_text: &crate::unicode_guard::CanonicalSecurityText,
@@ -2706,9 +2748,13 @@ fn scan_single_canonical_pass_for_leakage(
     classifier: Option<&dyn SemanticRiskClassifier>,
 ) -> Result<(), WebMcpGateError> {
     let normalized = canonical_text.as_str();
+    let leet_folded = fold_leetspeak_alpha_tokens(normalized);
 
     for phrase in EXPLICIT_RESERVATION_LEAK_PHRASES {
-        if normalized.contains(phrase) || canonical_text.contains_confusable(phrase) {
+        if normalized.contains(phrase)
+            || canonical_text.contains_confusable(phrase)
+            || leet_folded.as_deref().is_some_and(|f| f.contains(phrase))
+        {
             return Err(WebMcpGateError::ReservationLeakageDetected {
                 field: field.to_string(),
                 reason: "matched forbidden reservation-leak phrase".to_string(),
@@ -2776,21 +2822,27 @@ fn scan_single_canonical_pass_for_leakage(
     }
 
     if let Some(clf) = classifier {
-        let assessment = clf.try_assess_text(normalized).map_err(|_| {
-            WebMcpGateError::ReservationLeakageDetected {
-                field: field.to_string(),
-                reason: "semantic risk classifier failed closed during outbound DLP check"
-                    .to_string(),
+        let mut texts_to_score = vec![normalized];
+        if let Some(ref folded) = leet_folded {
+            texts_to_score.push(folded.as_str());
+        }
+        for candidate_text in texts_to_score {
+            let assessment = clf.try_assess_text(candidate_text).map_err(|_| {
+                WebMcpGateError::ReservationLeakageDetected {
+                    field: field.to_string(),
+                    reason: "semantic risk classifier failed closed during outbound DLP check"
+                        .to_string(),
+                }
+            })?;
+            if assessment.reservation_leak_prob_bps >= DEFAULT_RESERVATION_LEAK_BLOCK_BPS {
+                return Err(WebMcpGateError::ReservationLeakageDetected {
+                    field: field.to_string(),
+                    reason: format!(
+                        "semantic risk classifier blocked reservation leakage (prob={} bps >= {DEFAULT_RESERVATION_LEAK_BLOCK_BPS})",
+                        assessment.reservation_leak_prob_bps
+                    ),
+                });
             }
-        })?;
-        if assessment.reservation_leak_prob_bps >= DEFAULT_RESERVATION_LEAK_BLOCK_BPS {
-            return Err(WebMcpGateError::ReservationLeakageDetected {
-                field: field.to_string(),
-                reason: format!(
-                    "semantic risk classifier blocked reservation leakage (prob={} bps >= {DEFAULT_RESERVATION_LEAK_BLOCK_BPS})",
-                    assessment.reservation_leak_prob_bps
-                ),
-            });
         }
     }
 
@@ -4249,9 +4301,24 @@ impl NegotiationArbiter {
             classifier,
         ) {
             Ok(decision) => {
-                session.round_retry_count = 0;
+                // Count EVERY same-round probe (both `Ok` and `Err`) against
+                // `MAX_ADVISOR_RETRIES_PER_ROUND` until `record_proposal` commits the round and
+                // resets `round_retry_count = 0`. Otherwise an adaptive compromised advisor can
+                // binary-search from below using unlimited `Ok` probes on the same round!
                 if matches!(decision, NegotiationDecision::WalkawayBatna { .. }) {
                     session.lifecycle = SessionLifecycle::WalkedAway;
+                    return Ok(decision);
+                }
+                session.round_retry_count = session.round_retry_count.saturating_add(1);
+                if session.round_retry_count > MAX_ADVISOR_RETRIES_PER_ROUND {
+                    session.lifecycle = SessionLifecycle::WalkedAway;
+                    return Ok(NegotiationDecision::WalkawayBatna {
+                        negotiation_id: session.negotiation_id.clone(),
+                        round: session.current_round.saturating_add(1),
+                        reason: PolicyViolationCode::SessionLockedMaxRetries
+                            .as_str()
+                            .to_string(),
+                    });
                 }
                 Ok(decision)
             }

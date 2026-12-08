@@ -14,8 +14,8 @@ use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, DoaApprovalTier, GeminiAdvisorMove,
     GiveGetRule, MultiAttributeUtilityModel, NegotiationAction, NegotiationArbiter,
     NegotiationDecision, NegotiationParameterVector, NegotiationRole, NegotiationSession,
-    PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger, VolumeDiscountTier, compile_accepted_proposal_to_cart_mandate,
-    scan_outbound_for_reservation_leakage,
+    PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger, VolumeDiscountTier,
+    compile_accepted_proposal_to_cart_mandate, scan_outbound_for_reservation_leakage,
 };
 use webmcp_gate::policy::WebMcpGatePolicy;
 use webmcp_gate::reputation::{

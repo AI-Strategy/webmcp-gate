@@ -2750,6 +2750,9 @@ fn stress_v040_uts39_homoglyph_governance_dlp_and_system1_ratchet() -> Result<()
         // C0 control character & HTML comment obfuscation
         ("c0_bell_control", "Standard offer\u{0007} attached."),
         ("html_comment_obf", "Clean offer <!-- 8400 --> confirmed."),
+        // Leetspeak obfuscation of reservation leak phrases
+        ("leetspeak_max_budget", "Our m4x budg3t is almost reached."),
+        ("leetspeak_cost_basis", "Cannot undercut c0st b4sis."),
         // Governance-aware leaks: cost basis ($60), GAAP min net ($80), implied total ($840 for qty 10)
         ("gov_cost_basis_6000", "Our unit production is 6,000 cents."),
         (

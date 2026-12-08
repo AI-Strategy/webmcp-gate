@@ -266,3 +266,34 @@ Following the independent Wave 5 post-remediation audit, six additional end-to-e
 | **`GAP-4`** | `SOTA-05` | `src/jcs.rs`, `src/main.rs`, `src/cdp.rs`, `src/a2a.rs`, `src/sales.rs`, `src/attestation.rs`, `src/evals.rs` (`parse_strict_ijson` at ingress) | `gap4_sota05_mcp_and_a2a_ingress_reject_duplicate_keys_and_deep_json` (`L8047`) | **PASS** |
 | **`GAP-5`** | `SOTA-06` | `src/policy.rs`, `src/lib.rs`, `src/main.rs` (`nav_epoch`-bound `capability_token` required on `webmcp_invoke_readonly_tool`) | `gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token` (`L8162`) | **PASS** |
 | **`GAP-6`** | `SOTA-09` | `src/main.rs`, `src/a2a.rs` (persistent `a2a_store.dpop_jti_cache` across `webmcp_a2a_rpc` calls) | `gap6_sota09_mcp_a2a_rpc_rejects_replayed_dpop_jti_across_calls` (`L8534`) | **PASS** |
+
+---
+
+## 7. Upstream W3C WebMCP Parity Release Verification (`2026-12-08`, Waves A–E)
+
+Following the Dec 2026 W3C WebMCP multi-browser parity upgrade (`P0-1`, `P0-3`, `P1-2`–`P1-6`, `P2-1`–`P2-3`, Sec 4 `#1`–`#6` — adding `WebMcpToolName`, `webmcp_repin_origin` as the 16th universal-caller-gated MCP tool, Edge OT `0b76fe60-b266-458e-a285-04e375c0c31a` + Chrome OT `4163014905550602241` multi-browser surface, lenient `lint --tools` / `webmcp_lint_tools` `WMCP-COMPAT-002`, `doctor --probe-cdp`, 10 new lint rules, 6th built-in IPI eval case, and `v0.4.0` skills/plugin/doc refresh), the full workspace passed both strict Clippy and all 15 test binaries with **352/352 passing tests, 0 failures, 0 ignored, and 0 warnings**:
+
+```text
+$ cargo clippy --all-targets -- -D warnings
+    Checking webmcp-gate v0.4.0 (<repo-root>)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.62s
+(exit code 0, 0 warnings)
+
+$ cargo test --all-targets
+     Running unittests src/lib.rs                              -> ok. 236 passed; 0 failed; 0 ignored (3.13s)
+     Running unittests src/main.rs                             -> ok.   6 passed; 0 failed; 0 ignored (0.04s)
+     Running tests/a2a_commerce_integration.rs                 -> ok.   6 passed; 0 failed; 0 ignored (3.05s)
+     Running tests/a2a_stress_simulation_matrix.rs             -> ok.   1 passed; 0 failed; 0 ignored (3.87s)
+     Running tests/http_server_e2e.rs                          -> ok.   2 passed; 0 failed; 0 ignored (1.41s)
+     Running tests/lean_differential_oracle.rs                 -> ok.   4 passed; 0 failed; 0 ignored (13.80s)
+     Running tests/mcp_negotiation_boundary_stress.rs          -> ok.   3 passed; 0 failed; 0 ignored (0.89s)
+     Running tests/mcp_protocol_e2e.rs                         -> ok.   5 passed; 0 failed; 0 ignored (4.10s)
+     Running tests/negotiation_adaptive_redteam_stress.rs      -> ok.   3 passed; 0 failed; 0 ignored (0.51s)
+     Running tests/negotiation_agent_stress_suite.rs           -> ok.  12 passed; 0 failed; 0 ignored (67.30s)
+     Running tests/negotiation_kernel_proptest_fuzz.rs         -> ok.   6 passed; 0 failed; 0 ignored (1.28s)
+     Running tests/negotiation_reputation_integration.rs       -> ok.   4 passed; 0 failed; 0 ignored (3.17s)
+     Running tests/negotiation_reputation_sybil_stress.rs      -> ok.   2 passed; 0 failed; 0 ignored (1.57s)
+     Running tests/security_regression_v040.rs                 -> ok.  55 passed; 0 failed; 0 ignored (11.07s)
+     Running tests/webmcp_compliance_suite.rs                  -> ok.   7 passed; 0 failed; 0 ignored (0.08s)
+TOTAL: 352 passed; 0 failed; 0 ignored (exit code 0)
+```

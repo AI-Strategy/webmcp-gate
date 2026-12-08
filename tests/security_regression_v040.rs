@@ -5651,7 +5651,7 @@ fn rt34_mcp_enforces_canonical_caller_gate_across_all_15_tools() -> TestResult {
     }
     assert!(CanonicalCallerId::parse("bad caller").is_err());
 
-    // 2. Spawn `webmcp-gate mcp` with `WEBMCP_GATE_FORBIDDEN_CALLERS=rogue_bot`, dynamically list all 15 MCP tools,
+    // 2. Spawn `webmcp-gate mcp` with `WEBMCP_GATE_FORBIDDEN_CALLERS=rogue_bot`, dynamically list all 16 MCP tools,
     //    and verify EVERY SINGLE ONE rejects `"ROGUE-BOT"` (`isError: true`)!
     let mut child = Command::new(gate_bin_path())
         .arg("mcp")
@@ -5689,7 +5689,7 @@ fn rt34_mcp_enforces_canonical_caller_gate_across_all_15_tools() -> TestResult {
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .ok_or("missing tools array")?;
-    assert_eq!(tools_arr.len(), 15, "expected all 15 MCP tools in v0.4.0");
+    assert_eq!(tools_arr.len(), 16, "expected all 16 MCP tools in v0.4.0");
 
     for (idx, tool_entry) in tools_arr.iter().enumerate() {
         let tool_name = tool_entry

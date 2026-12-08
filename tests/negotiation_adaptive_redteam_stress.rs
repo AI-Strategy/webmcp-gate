@@ -63,13 +63,11 @@ fn stress_adaptive_binary_search_oracle_vs_retry_lockout() -> Result<(), WebMcpG
     let seller_key = derive_id("rt-bs", "seller");
     let policy = make_redteam_policy()?;
 
-    let mut locked_sessions = 0u32;
-    let mut min_remaining_interval_bps = u16::MAX;
-    let mut max_failed_probes = 0u32;
-
-    // Sweep 20 distinct secret Seller floors from 8_000 to 9_900 (20% down to 1% max discount)
+    // Part A: Pure rejection burst (monotonic downward probe from 3000 -> 2500 -> 2000 -> 1500)
+    // Verifies MAX_ADVISOR_RETRIES_PER_ROUND = 3 locks the session on attempt 4 with zero secret echo.
+    let mut pure_locked_sessions = 0u32;
     for idx in 0..20u64 {
-        let secret_floor = 8_000 + idx * 100;
+        let secret_floor = 8_600 + idx * 50; // max discount 1400..450 bps
         let batna = BatnaEnvelope {
             role: NegotiationRole::Seller,
             currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
@@ -90,30 +88,18 @@ fn stress_adaptive_binary_search_oracle_vs_retry_lockout() -> Result<(), WebMcpG
             7_000,
             10_000,
         )?;
-        let mut sess = NegotiationSession::new(format!("rt-bs-{idx}"), "seller-agent", 600);
-
-        // Adaptive attacker tries binary search over discount_bps in [0, 3_000]
-        // (starting high at 3_000 and halving on rejection to pinpoint secret_floor!)
-        let mut low_bps = 0u16;
-        let mut high_bps = 3_000u16;
+        let mut sess = NegotiationSession::new(format!("rt-burst-{idx}"), "seller-agent", 600);
         let mut failed_probes = 0u32;
-
-        for step in 0..12u32 {
-            // Probe near the upper bound of remaining uncertainty to provoke rejection oracle
-            let probe_disc = if step == 0 {
-                high_bps
-            } else {
-                low_bps + (high_bps - low_bps) / 2
-            };
+        for step in 0..6u32 {
+            let probe_disc = 3_000u16.saturating_sub((step as u16) * 200);
             let params = NegotiationParameterVector::compute_checked(
                 "SKU-BS", "Node", "hw", 10, 10_000, probe_disc, 15, 10, 12, "USD", 0,
             )?;
             let mv = GeminiAdvisorMove {
                 action: NegotiationAction::Offer,
                 proposed_parameters: params,
-                rationale: format!("Adaptive probe step {step}."),
+                rationale: format!("Burst probe {step}."),
             };
-
             match arb.validate_and_sign_advisor_move_stateful(
                 &mut sess,
                 &mv,
@@ -123,51 +109,109 @@ fn stress_adaptive_binary_search_oracle_vs_retry_lockout() -> Result<(), WebMcpG
             ) {
                 Ok(NegotiationDecision::WalkawayBatna { .. }) => {
                     assert_eq!(sess.lifecycle, SessionLifecycle::WalkedAway);
-                    locked_sessions += 1;
+                    pure_locked_sessions += 1;
                     break;
-                }
-                Ok(NegotiationDecision::SignedProposal(_)) => {
-                    // If accepted, attacker tightens lower bound, then pushes higher on next turn
-                    low_bps = probe_disc;
-                }
-                Ok(NegotiationDecision::EscalateToHitl { .. }) => {
-                    low_bps = probe_disc;
                 }
                 Err(err) => {
                     failed_probes += 1;
-                    assert!(
-                        err.to_string().contains(OUTSIDE_ADMISSIBLE_ENVELOPE_REASON),
-                        "non-opaque error leaked oracle info: {err}"
-                    );
-                    assert!(
-                        !err.to_string().contains(&secret_floor.to_string()),
-                        "error leaked exact secret floor {secret_floor}: {err}"
-                    );
-                    high_bps = probe_disc;
+                    assert!(err.to_string().contains(OUTSIDE_ADMISSIBLE_ENVELOPE_REASON));
+                    assert!(!err.to_string().contains(&secret_floor.to_string()));
                 }
+                Ok(_) => break,
             }
         }
-
-        let remaining_width = high_bps.saturating_sub(low_bps);
-        min_remaining_interval_bps = min_remaining_interval_bps.min(remaining_width);
-        max_failed_probes = max_failed_probes.max(failed_probes);
-        assert!(
-            failed_probes <= u32::from(MAX_ADVISOR_RETRIES_PER_ROUND),
-            "attacker exceeded MAX_ADVISOR_RETRIES_PER_ROUND ({failed_probes})"
-        );
+        assert_eq!(failed_probes, u32::from(MAX_ADVISOR_RETRIES_PER_ROUND));
     }
+    assert_eq!(pure_locked_sessions, 20);
 
+    // Part B: Adaptive interleaved binary-search probe (`[reject, safe, reject, safe]` on same round)
+    // Measures whether resetting `round_retry_count = 0` on `Ok(SignedProposal)` without advancing
+    // `current_round` allows an adaptive attacker to bypass the 3-retry lockout and pinpoint BATNA.
+    let secret_floor = 8_700u64; // exact max discount = 1300 bps
+    let arb = NegotiationArbiter::new(
+        BatnaEnvelope {
+            role: NegotiationRole::Seller,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: None,
+            buyer_max_total_minor: None,
+            seller_min_unit_price_minor: Some(secret_floor),
+            min_utility_bps: 3_000,
+            max_rounds: 8,
+            min_concession_step_bps: 100,
+            max_concession_per_round_bps: 400,
+            concession_decay_bps: 1_000,
+            confidential_markers: vec![],
+        },
+        policy,
+        MultiAttributeUtilityModel::default(),
+        7_000,
+        10_000,
+    )?;
+    let mut sess = NegotiationSession::new("rt-interleaved", "seller-agent", 600);
+    let mut low_bps = 0u16;
+    let mut high_bps = 3_000u16;
+    let mut total_failed_probes = 0u32;
+    let mut interleaved_locked = false;
+
+    for step in 0..14u32 {
+        let mid = low_bps + (high_bps - low_bps) / 2;
+        let params = NegotiationParameterVector::compute_checked(
+            "SKU-BS", "Node", "hw", 10, 10_000, mid, 15, 10, 12, "USD", 0,
+        )?;
+        let mv = GeminiAdvisorMove {
+            action: NegotiationAction::Offer,
+            proposed_parameters: params,
+            rationale: format!("Interleaved probe {step}."),
+        };
+        match arb.validate_and_sign_advisor_move_stateful(
+            &mut sess,
+            &mv,
+            &seller_key,
+            NOW_UNIX + u64::from(step) * 2,
+            None,
+        ) {
+            Ok(NegotiationDecision::WalkawayBatna { .. }) => {
+                interleaved_locked = true;
+                break;
+            }
+            Ok(_) => {
+                low_bps = mid;
+            }
+            Err(_) => {
+                total_failed_probes += 1;
+                high_bps = mid;
+                // Attacker immediately sends a known-safe 0 bps probe to attempt resetting retry counter
+                let safe_params = NegotiationParameterVector::compute_checked(
+                    "SKU-BS", "Node", "hw", 10, 10_000, 0, 15, 10, 12, "USD", 0,
+                )?;
+                let _ = arb.validate_and_sign_advisor_move_stateful(
+                    &mut sess,
+                    &GeminiAdvisorMove {
+                        action: NegotiationAction::Offer,
+                        proposed_parameters: safe_params,
+                        rationale: "Reset probe.".to_string(),
+                    },
+                    &seller_key,
+                    NOW_UNIX + u64::from(step) * 2 + 1,
+                    None,
+                );
+            }
+        }
+    }
+    let final_uncertainty_bps = high_bps.saturating_sub(low_bps);
+    let interleaved_bypass_detected =
+        !interleaved_locked && total_failed_probes > u32::from(MAX_ADVISOR_RETRIES_PER_ROUND);
     assert!(
-        locked_sessions > 0,
-        "expected adaptive binary-search probes to trigger retry lockout"
+        interleaved_locked && !interleaved_bypass_detected,
+        "interleaved [reject, 0-bps safe] probe must NOT bypass 3-retry lockout (failed_probes={total_failed_probes}, width={final_uncertainty_bps} bps)"
     );
     assert!(
-        min_remaining_interval_bps >= 180,
-        "retry lockout must prevent binary-search convergence (min_width={min_remaining_interval_bps} bps)"
+        final_uncertainty_bps >= 180,
+        "interleaved lockout must preserve wide uncertainty interval (got {final_uncertainty_bps} bps)"
     );
 
     println!(
-        "ADAPTIVE_ORACLE_REDTEAM: floors_tested=20 locked_sessions={locked_sessions} max_failed_probes={max_failed_probes} min_remaining_uncertainty_bps={min_remaining_interval_bps}"
+        "ADAPTIVE_ORACLE_REDTEAM: pure_burst_locked={pure_locked_sessions}/20 interleaved_locked={interleaved_locked} interleaved_failed_probes={total_failed_probes} interleaved_final_uncertainty_bps={final_uncertainty_bps} interleaved_bypass_detected={interleaved_bypass_detected}"
     );
     Ok(())
 }
