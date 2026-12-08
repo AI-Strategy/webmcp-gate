@@ -1,137 +1,105 @@
-# Formal Verification Proofs for `webmcp-gate v0.3.0`
+# Formal Verification & Differential Assurance for `webmcp-gate v0.4.0`
 
-This directory contains machine-checked Lean 4 formal proofs for the core integer-arithmetic,
-game-theoretic BATNA, anti-Sybil reputation, business governance, and Google A2A v1.0 /
-UCP (`UCP-E-000006`) state-machine invariants enforced by `webmcp-gate v0.3.0`.
+This directory contains the machine-checked **Lean 4 (`leanprover/lean4:v4.20.0`)** verified
+security reference monitor (`WebMcpKernel`), commercial invariants (`ArbiterInvariants`), and the
+high-speed `--batch-jsonl` executable specification (`webmcp-spec-oracle`) backing
+`webmcp-gate v0.4.0`.
 
-## Design Principles & Architectural Rationale
-
-1. **Zero Floating-Point Nondeterminism**: Every financial calculation across `src/negotiation.rs`,
-   `src/sales.rs`, and `src/reputation.rs` operates strictly on checked unsigned integers
-   (`u16` basis points, `u64`/`u128` minor units), which map directly to Lean 4 `Nat` without
-   IEEE-754 rounding drift.
-2. **Zero External Proof Dependencies**: [`ArbiterInvariants.lean`](./ArbiterInvariants.lean)
-   uses **only** the Lean 4 core standard library (`Init` — zero Mathlib, zero Batteries,
-   zero `sorry`, zero custom axioms). Any standard Lean 4 toolchain (`lean >= 4.8`) can check
-   the entire file directly in milliseconds with a single command.
-3. **1:1 Structural Correspondence with Pure Rust**: Each Lean 4 definition mirrors the exact
-   integer formula or enum transition relation in `src/` so the proofs serve both as an executable
-   specification today and as a drop-in target for Charon + Aeneas MIR extraction and Kani
-   bounded model checking.
+Across **7 pure Lean 4 proof modules** (`Init` only — zero Mathlib, zero external Lake packages,
+zero `sorry`, zero `admit`, zero `partial`/`unsafe`, zero `native_decide`, and zero custom axioms),
+`proofs/` mechanizes **252 kernel-verified theorems** aligned 1-to-1 with `src/verified_kernel.rs`
+and continuously cross-checked via **10,500+ randomized & boundary `proptest` JSONL vectors**
+(`tests/lean_differential_oracle.rs`) and **8 bit-precise Kani CBMC harnesses**.
 
 ---
 
-## Theorem Inventory & 1:1 Rust Code Mapping
+## Architectural Rationale & Defense-in-Depth Assurance Stack
 
-| # | Lean 4 Theorem(s) in `ArbiterInvariants.lean` | Formal Statement | 1:1 Rust Mapping |
-|---|---|---|---|
-| **1** | `gross_margin_floor_ceiling_soundness`<br>`gross_margin_floor_iff`<br>`ceilDiv10000_mul_ge`<br>`ceilDiv10000_minimal` | For all `costBasis`, `minMarginBps ≤ 10000`, `netUnitPrice`: `netUnitPrice ≥ ceilDiv10000 (costBasis * (10000 + minMarginBps))` $\iff$ `netUnitPrice * 10000 ≥ costBasis * (10000 + minMarginBps)`. Ceiling rounding **never** undercuts the gross margin floor and **never** over-rejects valid integer prices. | `src/negotiation.rs`: `GrossMarginFloor::min_allowed_net_unit_price_minor`, `SalesGovernancePolicy::evaluate_proposal_governance` |
-| **2** | `checked_discount_and_total_conservation`<br>`discount_amount_le_list_price`<br>`apply_discount_conservation`<br>`apply_discount_antitone_in_bps`<br>`line_item_monotonicity`<br>`total_conservation_nonneg`<br>`cart_mandate_total_conservation` | For `discountBps ≤ 10000`, `netUnit = listUnit - (listUnit * discountBps) / 10000` satisfies `netUnit ≤ listUnit`, exact conservation `netUnit + discountAmount = listUnit`, `netUnit * qty ≤ listUnit * qty`, monotonic decrease in `discountBps`, and `subtotal + tax ≥ subtotal`. For multi-line `CartMandate`s with `discountMinor ≤ sum(subtotals)`, `total + discountMinor = sum(subtotals) + taxMinor`. | `src/negotiation.rs`: `NegotiationParameterVector::compute_checked`, `verify_checked_math`<br>`src/sales.rs`: `CartMandate::verify_checked_arithmetic` |
-| **3** | `batna_envelope_enforcement`<br>`accepted_trade_implies_nonempty_zopa`<br>`accepted_trade_implies_tax_adjusted_zopa`<br>`empty_zopa_impossibility`<br>`margin_guarded_zopa_soundness` | If buyer Arbiter admits `total ≤ maxTotal` and seller Arbiter admits `netUnit ≥ minUnit`, neither principal's reservation price can ever be violated, and an admitted trade implies a non-empty Zone of Possible Agreement (`minUnit * qty ≤ maxTotal` and `minUnit * qty + tax ≤ maxTotal`). Contrapositively, empty ZOPA makes bilateral admission impossible; combined with Theorem 1, `costBasis * (10000 + minMarginBps) * qty ≤ maxTotal * 10000`. | `src/negotiation.rs`: `BatnaEnvelope`, `NegotiationArbiter::validate_and_sign_advisor_move`, `compile_accepted_proposal_to_cart_mandate` |
-| **4** | `concession_cap_step_nonincreasing`<br>`concession_cap_monotone`<br>`concession_cap_le_base`<br>`round_cap_forces_walkaway`<br>`session_terminates_within_budget`<br>`session_terminates_within_max_rounds`<br>`autonomous_session_reaches_walkaway_at_cap` | Under `decayBps ≤ 10000`, `concessionCapForRound` is monotonically non-increasing across rounds (`cap(r+1) ≤ cap(r)`, `r1 ≤ r2 → cap(r2) ≤ cap(r1)`). When `round ≥ maxRounds`, `evaluateRoundGate` unconditionally yields `walkawayBatna`, and every multi-round session halts (`walkawayBatna` or `escalateToHitl`) in `≤ maxRounds` steps. | `src/negotiation.rs`: `BatnaEnvelope::concession_decay_bps`, `max_concession_for_round_bps`, `NegotiationArbiter` round-cap & deadlock enforcement (`NegotiationDecision::WalkawayBatna`) |
-| **5** | `pairWeight_zero_of_ge_5`<br>`cumPairWeight_monotone`<br>`cumPairWeight_eq_185_of_ge_4`<br>`pairwise_antisybil_boundedness`<br>`sybil_zero_marginal_gain`<br>`pairwise_antisybil_million_trades` | Under the pairwise diminishing weight schedule `(100, 50, 25, 10, 0, 0, ...)`, for **all** `n : Nat` (even `n = 1,000,000` colluding Sybil trades), `cumPairWeight n ≤ 185`, with exact saturation `cumPairWeight n = 185` and zero marginal gain for all `n ≥ 4`. | `src/reputation.rs`: `ReputationLedger` pairwise diminishing weight schedule & `ReputationScoreBreakdown` anti-Sybil dampening |
-| **6** | `a2a_terminal_state_absorbing`<br>`a2a_no_self_transition`<br>`a2a_terminal_state_irreversible`<br>`ucp_security_lock_monotone`<br>`ucp_security_lock_never_downgrades`<br>`ucp_security_lock_trace_irreversible`<br>`ucp_verify_no_downgrade_sound` | In the 8-state Google A2A v1.0 `TaskState` machine, terminal states (`completed`, `failed`, `rejected`, `canceled`) have zero outgoing transitions (`isTerminal s → canTransition s s' = false`) and are multi-step irreversible (`TaskReachable s s' → s' = s`), with zero self-loops. Once `UCP-E-000006` `securityLocked = true`, `nextSecurityLocked` and multi-call traces never downgrade back to `false`, and `verifyNoDowngrade` rejects any call attempting to drop AP2. | `src/a2a.rs`: `TaskState::is_terminal`, `TaskState::can_transition_to`, `NegotiatedExtensions::security_locked`, `NegotiatedExtensions::verify_no_downgrade`, `negotiate_a2a_extensions` |
-| **7** | `doa_non_autonomous_monotone` | Under `SalesGovernancePolicy` / `GovernanceYamlRules` DoA discount thresholds, if a discount `d1` requires escalation (`≠ autonomous`), any larger discount `d2 ≥ d1` can never silently downgrade back to `autonomous`. | `src/yaml_safe.rs`: `GovernanceYamlRules::validate`<br>`src/negotiation.rs`: `SalesGovernancePolicy::evaluate_proposal_governance` (`DoaApprovalTier`) |
-
----
-
-## Running Lean 4 Locally & in CI
-
-### 1. Install Lean 4 via `elan` (One-Time Setup)
-
-**Windows (PowerShell):**
-```powershell
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 -OutFile elan-init.ps1
-.\elan-init.ps1 -y --default-toolchain leanprover/lean4:stable
-```
-
-**macOS / Linux:**
-```bash
-curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:stable
-```
-
-### 2. Kernel-Check `proofs/ArbiterInvariants.lean`
-
-Because `proofs/ArbiterInvariants.lean` has **zero external dependencies** (no `lakefile.lean`
-or Mathlib download required), run Lean's kernel directly:
-
-```bash
-lean proofs/ArbiterInvariants.lean
-```
-
-Expected result:
-- Exit code `0`
-- Zero stdout/stderr warnings (zero `sorry`, zero unproven axioms)
-
-To additionally verify zero `sorry` / custom axioms in CI:
-```bash
-lean -D warningAsError=true proofs/ArbiterInvariants.lean
-```
-
-### 3. Example GitHub Actions CI Job
-
-```yaml
-lean-formal-proofs:
-  runs-on: ubuntu-latest
-  steps:
-    - uses: actions/checkout@v4
-    - name: Install Lean 4 (elan)
-      run: |
-        curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:stable
-        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-    - name: Verify ArbiterInvariants.lean (zero sorry, warnings as errors)
-      run: lean -D warningAsError=true proofs/ArbiterInvariants.lean
-```
+1. **seL4 / Cedar Complete-Mediation Reference Monitor (`src/verified_kernel.rs` <-> `proofs/WebMcpKernel/*.lean`)**:
+   Every side-effecting transition in `webmcp-gate` (live CDP tool execution, untrusted output
+   spotlighting, A2A task completion, AP2 Mandate Triplet settlement, stateful negotiation move
+   signing, split-key bilateral deal compilation, and KYA reputation ledger mutation) requires an
+   unforgeable compile-time capability witness from `verified_kernel::capabilities` whose `_seal: ()`
+   field is constructible solely inside `src/verified_kernel.rs`.
+2. **Zero Proof-Dependency TCB (`leanprover/lean4:v4.20.0`, `Init` Only)**:
+   All 6 `WebMcpKernel` proof modules and `ArbiterInvariants.lean` depend exclusively on Lean 4's
+   built-in `Init` prelude with `-DwarningAsError=true -DautoImplicit=false`. `scripts/verify_zero_axioms.py`
+   performs both a lexical banned-token scan and a fresh `lean --stdin` `#print axioms` audit across
+   every exported theorem to reject `sorryAx` or any non-standard axiom outside
+   `{propext, Quot.sound, Classical.choice}`.
+3. **Cedar-Style 10,500+ Vector Differential Random Testing (`tests/lean_differential_oracle.rs`)**:
+   `lake --dir proofs build` compiles the proved computable Lean 4 decision functions directly into
+   `proofs/.lake/build/bin/webmcp-spec-oracle[.exe]`. During `cargo test`, Rust spawns the
+   SHA-256-verified sidecar (`LeanSpecSidecar::spawn_verified`) in `--batch-jsonl` mode and streams
+   10,500+ `proptest` randomized and boundary JSONL vectors across all domains, asserting 100%
+   bit-for-bit parity on both `Admit { decision_digest_hex, normalized_code }` and
+   `Reject { error_class }`.
+4. **Optional High-Value Runtime Lean 4 Co-Signer (`src/lean_cosigner.rs`, `SOTA-01`)**:
+   In `WEBMCP_GATE_LEAN_COSIGNER_MODE=enforce_high_value`, deals at or above
+   `WEBMCP_GATE_COSIGN_THRESHOLD_MINOR` (default `$10,000.00` / `1,000,000` minor units) are
+   co-evaluated live against the descriptor-pinned `webmcp-spec-oracle --batch-jsonl` sidecar; any
+   verdict divergence, I/O error, or EOF aborts settlement fail-closed.
 
 ---
 
-## Extending Proofs Directly Over Rust MIR: Charon + Aeneas & Kani
+## Mechanized Theorem Inventory (252 Zero-`sorry` Theorems)
 
-`proofs/ArbiterInvariants.lean` establishes the mathematical soundness of the exact integer
-formulas and state machines. To bridge **compiled Rust MIR** directly to these theorems without
-a manual translation gap, `webmcp-gate`'s `#![forbid(unsafe_code)]`, checked-integer arithmetic
-architecture is structured for two complementary Rust verification pipelines:
+| Module | Theorems | Key Mechanized Invariants & Intercepted Classes | 1:1 Rust Counterpart |
+|---|---:|---|---|
+| [`WebMcpKernel/Types.lean`](./WebMcpKernel/Types.lean) | **26** | `KernelErrorClass` lossless wire round-trip; `checkedAddU64` / `checkedSubU64` / `checkedMulU64` / `checkedMulU64ToU128` / `ceilDivU128ToU64` exactness; `u128Anchor70Pct` overflow freedom at `u64::MAX` (`RT-41`); strict fail-closed `canonicalizePrincipalId` whitespace/uppercase rejection (`RT-06`); idempotent separator-quotient `canonicalizeCallerId` (`RT-34`); authoritative `CurrencySpec` decimal separation (`USD=2` vs `USDC=6`, `RT-07`, `RT-19`). | `src/types.rs`, `src/verified_kernel.rs` |
+| [`WebMcpKernel/ToolAndOriginGuard.lean`](./WebMcpKernel/ToolAndOriginGuard.lean) | **29** | RFC 6454 `canonicalizeOrigin` default-port quotient & path/query/forbidden-port rejection (`RT-33`); loopback `validateCdpEndpoint` grammar, CR/LF prohibition & `/json/list` `(host, port)` pinning (`RT-10`); camelCase/PascalCase/stem `tokenizeToolName` (`completeCheckout`, `ACHWireTransfer`, `RT-13`); `imperative_autosubmit_no_tier_downgrade` (`RT-13`); 8-field projection digest + `navEpoch` rug-pull non-bypass (`RT-08`, `RT-12`, `SOTA-06`); cross-origin iframe & opaque-origin rejection (`RT-14`); universal caller denylist (`RT-34`). | `src/policy.rs`, `src/cdp.rs`, `src/verified_kernel.rs` |
+| [`WebMcpKernel/SanitizerOrdering.lean`](./WebMcpKernel/SanitizerOrdering.lean) | **54** | Upfront raw byte cap linear bound (`RT-32`); depth-32 bounded RFC 8259 JSON escape & UTF-16 surrogate decoding (`RT-09`); decode-before-scrub non-resurrection (`ghp\u005f...`, `postgres:\/\/...`, `RT-09`); space-folding HTML comment stripper defeating ASI07/DLP token reassembly (`RT-22`, `RT-27`); Zero-HTML `<`/`>` elimination (`RT-09`, `RT-32`); 128-bit CSPRNG `<untrusted_webmcp_data_{nonce}>` delimiter balance & breakout impossibility (`SOTA-02`); bounded error-channel mediation (`RT-11`). | `src/sanitizer.rs`, `src/unicode_guard.rs`, `src/verified_kernel.rs` |
+| [`WebMcpKernel/MandateAndA2aGate.lean`](./WebMcpKernel/MandateAndA2aGate.lean) | **28** | 18-variant `JwsArtifactTyp` injectivity & `webMcpSimulationReceipt` exclusion (`RT-30`, `RT-45`); PCI-DSS positive instrument token grammar & `< 13` digit / zero-SAD soundness (`RT-20`); `x402` v1/v2 header parity, `resourceUri` binding, `+30s` clock-skew guard & single-use nonce anti-replay (`RT-36`); principal-pinned AP2 Mandate Triplet `kid` equality (`RT-02`), pre-HITL `IntentMandate` ceiling & HITL rail/hash parity (`RT-18`), cumulative HNP anti-smurfing & `total > 0` (`RT-19`), mid-chain failure taint ("Pizza Coupon Guard", `RT-21`), tenant-scoped commit-after-seal idempotency (`RT-37`); absorbing A2A terminal states, tenant/context isolation (`RT-16`), irreversible `UCP-E-000006` `contextSecurityLocks` latch (`RT-17`), `<= 8` pause cap (`RT-35`), and anchored WORM chain verification (`RT-31`). | `src/sales.rs`, `src/a2a.rs`, `src/attestation.rs`, `src/verified_kernel.rs` |
+| [`WebMcpKernel/NegotiationNonInterference.lean`](./WebMcpKernel/NegotiationNonInterference.lean) | **37** | True GAAP gross-margin ceiling `ceil((cost * 10000) / (10000 - m))` soundness, minimality & `cost = 0` guard (`RT-23`); 5-level gross-list DoA 2D monotonicity proving discounts never downgrade HITL approval (`RT-28`, `RT-41`); 1-indexed `(10000 - decayBps)` concession decay (`(1000, 2000, r=2) = 800`, `RT-28`); Goguen-Meseguer `batna_zero_oracle_non_interference` leaking 0 bits of private BATNA (`RT-26`, `SOTA-08`); `<= 3` per-round retry lockout (`RT-26`); `(sku, currencySpec)` session invariance (`RT-07`); conjunctive `AllOf` Give-Get & Seller `<= maxWarranty` (`RT-24`); split-key bilateral single-spend deal compilation (`RT-04`, `RT-25`). | `src/negotiation.rs`, `src/yaml_safe.rs`, `src/verified_kernel.rs` |
+| [`WebMcpKernel/SybilAndSlashing.lean`](./WebMcpKernel/SybilAndSlashing.lean) | **22** | Rule #1 gate-signed production `webMcpAuditReceipt` & cross-company KYA attestor prerequisite (`RT-05`, `RT-45`); quotient `PrincipalId` lookup blocking trailing-space slash evasion (`RT-06`); counterparty `SecurityViolation*` quarantine DoS ban (`RT-29`); anti-reputation-armor `min 100` pre-penalty cap (`RT-29`); Dinic max-flow zero-anchor Sybil bound (`SOTA-12`); unconditional gate security slash zero dominance (`score = 0, quarantined = true`, `RT-29`); dual-signed epoch transfer quarantine block, `kyaTier = .unverified` reset & debt preservation (`RT-29`); zero autonomous discount when quarantined/wash-flagged (`RT-40`). | `src/reputation.rs`, `src/verified_kernel.rs` |
+| [`ArbiterInvariants.lean`](./ArbiterInvariants.lean) | **56** | Reconciled v0.4.0 foundational commercial theorems: GAAP ceiling equivalences, multi-line `CartMandate` conservation, tax-adjusted ZOPA soundness, bilateral single-spend admission, 1-indexed concession-decay termination, pairwise anti-Sybil saturation (`<= 185` across unbounded trades), 8-state A2A terminal irreversibility + persisted `UCP-E-000006` latch, and 4-tier gross-list DoA monotonicity. | `src/negotiation.rs`, `src/sales.rs`, `src/reputation.rs`, `src/a2a.rs` |
+| [`WebMcpKernel.lean`](./WebMcpKernel.lean) & [`WebMcpKernel/OracleMain.lean`](./WebMcpKernel/OracleMain.lean) | *(exe)* | Umbrella kernel export and `--batch-jsonl` differential/co-signer executable (`webmcp-spec-oracle`) with pure FIPS 180-4 SHA-256 `decision_digest_hex` commitment across `health`, `types_probe`, `tool_guard`, `sanitizer`, `mandate_a2a`, `negotiation`, and `reputation`. | `src/lean_cosigner.rs`, `tests/lean_differential_oracle.rs` |
+| **Total** | **252** | **0 `sorry` / `sorryAx`, 0 custom axioms, 100% kernel `#print axioms` audited** | |
 
-### A. Charon + Aeneas (Rust MIR → Pure Functional Lean 4 Extraction)
+---
 
-[Charon](https://github.com/AeneasVerif/charon) extracts Rust MIR into an LLBC AST, and
-[Aeneas](https://github.com/AeneasVerif/aeneas) translates safe, pure Rust functions into
-Lean 4 definitions where the theorems in `proofs/ArbiterInvariants.lean` can be discharged
-directly over the extracted Rust implementations (e.g. `GrossMarginFloor::min_allowed_net_unit_price_minor`,
-`NegotiationParameterVector::compute_checked`, `TaskState::can_transition_to`, and the pairwise
-weight helper in `src/reputation.rs`).
+## Bit-Precise Kani CBMC Harnesses (`src/verified_kernel.rs`)
+
+To complement Lean 4's unbounded inductive proofs with bit-exact SAT/SMT verification over concrete
+Rust machine integers (`u8`, `u16`, `u32`, `u64`, `u128`), `src/verified_kernel.rs` commits **8
+`#[cfg(kani)]` proof harnesses**:
+
+1. `kani_gaap_gross_margin_no_panic_no_undercut` — `u64`/`u128` GAAP ceiling exactness & `cost == 0` guard (`RT-23`).
+2. `kani_gross_doa_4tier_monotonicity_u64` — full 2D monotonicity of `classify_gross_doa_tier` over all `(u16, u64)` inputs (`RT-28`).
+3. `kani_concession_decay_1indexed_u16` — 1-indexed `concession_cap_for_round_1indexed` monotonicity & opening-round identity (`RT-28`).
+4. `kani_cart_checked_math_conservation_u64` — `u128_anchor_70_pct` bound at `u64::MAX` & `compute_calibrated_cart_totals` conservation (`RT-41`).
+5. `kani_hnp_cumulative_budget_no_overflow` — `check_hnp_cumulative_budget` positive-amount & `u64` non-overflow (`RT-19`).
+6. `kani_a2a_terminal_and_ucp_latch_irreversible` — absorbing terminal A2A lifecycle states, mandatory AP2/x402 proof, and irreversible `UCP-E-000006` security latch (`RT-01`, `RT-17`).
+7. `kani_reputation_bounded_armor_and_slash_zero` — `[0, 100]` pre-penalty clamp, zero-flow Sybil cap, and gate-slash zero dominance (`RT-29`, `SOTA-12`).
+8. `kani_principal_and_origin_canonical_idempotence` — `PrincipalId` and `CanonicalCallerId` parse idempotence (`RT-06`, `RT-34`).
+
+---
+
+## Reproducing Locally & in CI
+
+### 1. Build All Lean 4 Proofs & `webmcp-spec-oracle`
+
+`proofs/lean-toolchain` pins `leanprover/lean4:v4.20.0`. With [`elan`](https://github.com/leanprover/elan) installed:
 
 ```bash
-# 1. Extract LLBC from webmcp-gate's Rust MIR via Charon
-charon cargo --preset=aeneas -- --lib
-
-# 2. Translate LLBC into pure Lean 4 modules via Aeneas
-aeneas -backend lean webmcp_gate.llbc -dest proofs/extracted/
-
-# 3. Link proofs/ArbiterInvariants.lean lemmas against proofs/extracted/WebmcpGate.lean
-#    to discharge refinement theorems: extracted_fn == spec_fn
+lake --dir proofs build
+python3 scripts/verify_zero_axioms.py
 ```
 
-### B. Kani Rust Verifier (Symbolic Bit-Vector Bounded Model Checking for `u64`/`u128` Overflow)
-
-While Lean 4's `Nat` proves mathematical soundness over unbounded natural numbers,
-[Kani](https://github.com/model-checking/kani) symbolically verifies that the concrete Rust
-fixed-width `u16`/`u64`/`u128` checked-arithmetic paths (`checked_mul`, `checked_add`,
-`checked_sub`, `u64::try_from`) **never panic** and fail closed with `Err(WebMcpGateError)`
-on every overflow boundary:
+### 2. Run the 10,500+ Vector Differential Oracle & Full Rust Suite
 
 ```bash
-# Install Kani (Linux / macOS / WSL2)
+WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --test lean_differential_oracle -- --nocapture
+WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets
+```
+
+### 3. Run the 8 Kani CBMC Bit-Precise Harnesses (Linux / macOS / WSL2)
+
+```bash
 cargo install --locked kani-verifier
 cargo kani setup
-
-# Run symbolic bit-vector proofs over checked-arithmetic harnesses
-cargo kani --harness verify_gross_margin_floor_no_panic_and_no_undercut
-cargo kani --harness verify_cart_mandate_checked_math_conservation
-cargo kani --harness verify_a2a_terminal_state_absorbing
+cargo kani --lib
 ```
 
-Together, **Lean 4** (unbounded inductive & universal invariants across all `n : Nat` and all
-multi-round traces), **Charon + Aeneas** (MIR-to-Lean refinement), and **Kani** (fixed-width
-`u64`/`u128` overflow & panic-freedom) provide defense-in-depth formal assurance for autonomous
-agentic commerce in `webmcp-gate v0.3.0`.
+Continuous integration enforces all of the above automatically in
+[`.github/workflows/formal-assurance.yml`](../.github/workflows/formal-assurance.yml).

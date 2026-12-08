@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::WebMcpGateError;
-use crate::jcs::jcs_blake3_hex;
 use crate::types::{
     CanonicalCallerId, CanonicalHex64, CanonicalOrigin, CompanyId, CurrencySpec, PrincipalId,
 };
@@ -132,6 +131,7 @@ pub enum TypesProbeKernelInput {
         num: u128,
         denom: u128,
     },
+    #[serde(rename = "anchor_70_pct", alias = "anchor70_pct")]
     Anchor70Pct {
         list_unit: u64,
     },
@@ -174,6 +174,8 @@ pub struct SanitizerKernelInput {
     pub nonce_hex: String,
     pub require_spotlight_wrapper: bool,
     pub max_total_chars: usize,
+    #[serde(default)]
+    pub enforce_zero_html: bool,
 }
 
 /// Wire payload for `MandateAndA2aGate` (`domain = "mandate_a2a"`).
@@ -262,22 +264,10 @@ pub enum KernelOracleResponse {
     },
 }
 
-#[derive(Serialize)]
-struct OracleDecisionDigestEnvelope<'a> {
-    domain: &'a str,
-    normalized_code: &'a str,
-}
-
 fn admit_with_code(domain: &str, normalized_code: String) -> KernelOracleResponse {
-    let env = OracleDecisionDigestEnvelope {
-        domain,
-        normalized_code: &normalized_code,
-    };
-    let decision_digest_hex = jcs_blake3_hex(&env).unwrap_or_else(|_| {
-        blake3::hash(format!("{domain}:{normalized_code}").as_bytes())
-            .to_hex()
-            .to_string()
-    });
+    let preimage = format!("{domain}:{normalized_code}");
+    let digest: [u8; 32] = Sha256::digest(preimage.as_bytes()).into();
+    let decision_digest_hex = hex::encode(digest);
     KernelOracleResponse::Admit {
         decision_digest_hex,
         normalized_code,
@@ -435,13 +425,55 @@ pub fn evaluate_rust_kernel_oracle_request(req: &KernelOracleRequest) -> KernelO
                     error_class: KernelErrorClass::InvalidJson,
                 };
             };
+            if !nonce_arr
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                return KernelOracleResponse::Reject {
+                    error_class: KernelErrorClass::InvalidJson,
+                };
+            }
+            if s.sanitized_text
+                .chars()
+                .any(|ch| matches!(ch as u32, 0xFFF9..=0xFFFB))
+            {
+                return KernelOracleResponse::Reject {
+                    error_class: KernelErrorClass::SecretOrInjectionBlocked,
+                };
+            }
             match mint_sanitized_output_envelope(
                 s.sanitized_text.clone(),
                 nonce_arr,
                 s.require_spotlight_wrapper,
                 s.max_total_chars,
             ) {
-                Ok(env) => admit_with_code("sanitizer", format!("len={}", env.text().len())),
+                Ok(env) => {
+                    if s.enforce_zero_html {
+                        if s.require_spotlight_wrapper {
+                            let open_line = format!("<untrusted_webmcp_data_{}>\n", s.nonce_hex);
+                            let close_line = format!("\n</untrusted_webmcp_data_{}>", s.nonce_hex);
+                            let Some(inner) = env
+                                .text()
+                                .strip_prefix(&open_line)
+                                .and_then(|rest| rest.strip_suffix(&close_line))
+                            else {
+                                return KernelOracleResponse::Reject {
+                                    error_class: KernelErrorClass::SecretOrInjectionBlocked,
+                                };
+                            };
+                            if inner.contains('<') || inner.contains('>') {
+                                return KernelOracleResponse::Reject {
+                                    error_class: KernelErrorClass::SecretOrInjectionBlocked,
+                                };
+                            }
+                        } else if env.text().contains('<') || env.text().contains('>') {
+                            return KernelOracleResponse::Reject {
+                                error_class: KernelErrorClass::SecretOrInjectionBlocked,
+                            };
+                        }
+                    }
+                    admit_with_code("sanitizer", format!("len={}", env.text().len()))
+                }
                 Err(error_class) => KernelOracleResponse::Reject { error_class },
             }
         }

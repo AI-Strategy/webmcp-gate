@@ -1,0 +1,78 @@
+name: Formal Assurance & Differential Verification
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lean4-proofs-and-differential-oracle:
+    name: Lean 4.20 Zero-Axiom Proofs, 10.5k DRT & Security Regression Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Lean 4 (elan leanprover/lean4:v4.20.0)
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
+            | sh -s -- -y --default-toolchain leanprover/lean4:v4.20.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across all targets (-D warnings, zero unwrap/expect)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Validate plugin launcher script syntax
+        run: node --check plugin/scripts/webmcp-gate-launcher.mjs
+
+      - name: Build Lean 4 WebMcpKernel, ArbiterInvariants & webmcp-spec-oracle
+        run: lake --dir proofs build
+
+      - name: Audit zero sorryAx / zero custom axioms across all 252 Lean 4 theorems
+        run: python3 scripts/verify_zero_axioms.py
+
+      - name: Run full Rust + 49-finding RT suite + 10,500-vector Lean 4 differential oracle
+        env:
+          WEBMCP_REQUIRE_LEAN_ORACLE: "1"
+        run: cargo test --all-targets
+
+  kani-cbmc-bit-precise:
+    name: Kani CBMC Bit-Precise Harnesses (verified_kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install and run Kani Rust Verifier across all 8 verified_kernel harnesses
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: --lib
