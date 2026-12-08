@@ -2000,4 +2000,97 @@ theorem compiled_deal_expiry_capped_by_both_proposals
   rw [uint64_toNat_ofNat_of_lt _ hMinLt64]
   exact ⟨hExpLt, Nat.min_le_left _ _, Nat.min_le_right _ _⟩
 
+/-!
+## 10. Zero-Glue Kernel Monitors for `OracleMain` (`RT2-37`, `RT2-38`)
+-/
+
+/-- Pure zero-glue negotiation move monitor mirroring `src/verified_kernel/decisions.rs::decide_negotiation_move`
+    1-to-1 for `OracleMain` execution (`RT2-38`). -/
+def decideNegotiationMoveOracleKernel
+    (currentRound proposalRound maxRounds : UInt32)
+    (listUnit netUnit quantity taxMinor : UInt64)
+    (discountBps initialCapBps decayBps : UInt16)
+    (costMarginOpt : Option (UInt64 × UInt16))
+    (buyerMaxOpt sellerMinOpt : Option UInt64)
+    (doaPolicy : GrossDoaPolicy) : Except KernelErrorClass (UInt32 × KernelDoaTier) := do
+  let _ ← GrossDoaPolicy.validate doaPolicy
+  if currentRound.toNat + 1 ≥ UInt32.size then
+    .error .arithmeticOverflow
+  else
+    let expectedRound := UInt32.ofNat (currentRound.toNat + 1)
+    if proposalRound != expectedRound || proposalRound == 0 || quantity == 0 then
+      .error .invalidTurnOrAccept
+    else if proposalRound.toNat > maxRounds.toNat then
+      .error .outsideAdmissibleEnvelope
+    else
+      let roundCap ← concessionCapForRound1Indexed initialCapBps decayBps proposalRound
+      if discountBps.toNat > roundCap.toNat then
+        .error .outsideAdmissibleEnvelope
+      else
+        let grossDeal ← grossDealMinorChecked listUnit quantity taxMinor
+        let netDeal ← grossDealMinorChecked netUnit quantity taxMinor
+        let _ ←
+          match costMarginOpt with
+          | none => .ok ()
+          | some (costMinor, minMarginBps) => do
+            let minNet ← minAllowedNetUnitPriceGaap costMinor minMarginBps
+            if netUnit.toNat < minNet.toNat then
+              .error .outsideAdmissibleEnvelope
+            else
+              .ok ()
+        let buyerOk :=
+          match buyerMaxOpt with
+          | none => true
+          | some maxTot => netDeal.toNat ≤ maxTot.toNat
+        let sellerOk :=
+          match sellerMinOpt with
+          | none => true
+          | some minUnit => netUnit.toNat ≥ minUnit.toNat
+        if !buyerOk || !sellerOk then
+          .error .outsideAdmissibleEnvelope
+        else
+          let doaTier := classifyProposalDoaGross discountBps grossDeal doaPolicy
+          if doaTier == .rejectedExceedsCap then
+            .error .outsideAdmissibleEnvelope
+          else
+            .ok (proposalRound, doaTier)
+
+/-- Pure calibrated cart total conservation check mirroring `compute_calibrated_cart_totals` 1-to-1. -/
+def computeCalibratedCartTotalsKernel
+    (unitPriceMinor quantity discountMinor taxMinor : UInt64) :
+    Except KernelErrorClass (UInt64 × UInt64 × UInt64) := do
+  let grossSubtotal ← checkedMulU64 unitPriceMinor quantity
+  let netSubtotal ← checkedSubU64 grossSubtotal discountMinor
+  let netTotal ← checkedAddU64 netSubtotal taxMinor
+  .ok (grossSubtotal, netSubtotal, netTotal)
+
+/-- Pure zero-glue bilateral deal compilation monitor mirroring
+    `src/verified_kernel/decisions.rs::decide_bilateral_deal_compilation_checked` 1-to-1 (`RT2-37`, `RT2-38`). -/
+def decideBilateralDealCheckedOracleKernel
+    (acceptedProposalHashHex : String)
+    (offerAndAcceptSigsVerified rolesAreDistinct offerIsOffer acceptIsAccept : Bool)
+    (offerRound acceptRound : UInt32)
+    (parametersEqual : Bool)
+    (unitPriceMinor quantity discountMinor taxMinor : UInt64)
+    (offerExpiresUnix acceptExpiresUnix nowUnix : UInt64)
+    (alreadySpent : Bool) : Except KernelErrorClass String := do
+  if !offerIsOffer || !acceptIsAccept || quantity == 0 then
+    .error .invalidTurnOrAccept
+  else
+    let _ ← computeCalibratedCartTotalsKernel unitPriceMinor quantity discountMinor taxMinor
+    if !offerAndAcceptSigsVerified then
+      .error .invalidSignatureOrTyp
+    else if !rolesAreDistinct || offerRound == 0 || !parametersEqual then
+      .error .invalidTurnOrAccept
+    else if offerRound.toNat + 1 ≥ UInt32.size then
+      .error .arithmeticOverflow
+    else if acceptRound.toNat != offerRound.toNat + 1 then
+      .error .invalidTurnOrAccept
+    else if nowUnix.toNat ≥ offerExpiresUnix.toNat || nowUnix.toNat ≥ acceptExpiresUnix.toNat then
+      .error .outsideAdmissibleEnvelope
+    else if alreadySpent then
+      .error .idempotencyOrReplayConflict
+    else
+      .ok acceptedProposalHashHex
+
 end WebMcpKernel.NegotiationNonInterference

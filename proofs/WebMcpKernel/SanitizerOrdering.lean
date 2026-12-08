@@ -583,7 +583,10 @@ inductive DecodedJsonAst where
   | str (s : String)
   | arr (items : List DecodedJsonAst)
   | obj (fields : List (String × DecodedJsonAst))
-  deriving Repr, Inhabited
+  deriving Inhabited
+
+/-- Total non-opaque `Repr` instance for `DecodedJsonAst` (avoids Lean's `partial` nested-inductive `deriving Repr` opaque stub). -/
+instance : Repr DecodedJsonAst := ⟨fun _ _ => "<DecodedJsonAst>"⟩
 
 mutual
   /-- Structural equality on `DecodedJsonAst`. -/
@@ -2831,5 +2834,293 @@ theorem error_channel_complete_mediation :
        (countErrorClosingDelimiter nonce env.wrappedText == 1)
      | .error _ => false) = true := by
   decide
+
+/-!
+## 11. Anchored `SanitizedOutputEnvelope` & Strict Interior Zero-HTML (`RT2-33`)
+-/
+
+/-- Unicode interlinear annotation anchors (`U+FFF9..=U+FFFB`) blocked by `RT2-33`. -/
+def isInterlinearAnnotationChar (c : Char) : Bool :=
+  let v := c.toNat
+  decide (0xFFF9 ≤ v ∧ v ≤ 0xFFFB)
+
+/-- Predicate checking whether `s` contains any `U+FFF9..=U+FFFB` interlinear annotation anchor. -/
+def containsInterlinearAnnotation (s : String) : Bool :=
+  s.toList.any isInterlinearAnnotationChar
+
+/-- Structural prefix stripper over `List Char`. -/
+def stripPrefixChars : List Char → List Char → Option (List Char)
+  | [], ys => some ys
+  | _ :: _, [] => none
+  | x :: xs, y :: ys =>
+    if x == y then stripPrefixChars xs ys else none
+
+/-- Structural suffix stripper over `List Char`. -/
+def stripSuffixChars (suf xs : List Char) : Option (List Char) :=
+  match stripPrefixChars suf.reverse xs.reverse with
+  | none => none
+  | some revPrefix => some revPrefix.reverse
+
+/-- Splits a character list at the first `'>'` into `(attrs, afterGt)`. -/
+def splitAtFirstGt : List Char → Option (List Char × List Char)
+  | [] => none
+  | c :: rest =>
+    if c == '>' then some ([], rest)
+    else
+      match splitAtFirstGt rest with
+      | none => none
+      | some (attrs, after) => some (c :: attrs, after)
+
+/-- Verified output envelope minted by `mintSanitizedOutputEnvelope` (`RT2-33`). -/
+structure SanitizedOutputEnvelope where
+  text : String
+  nonceHex : String
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure executable kernel monitor mirroring `src/verified_kernel/decisions.rs::mint_sanitized_output_envelope`
+    1-to-1 (`RT2-33`):
+    1. Enforces valid 128-bit lowercase hex `nonceHex`.
+    2. Rejects all invisible/Bidi/control codepoints plus `U+FFF9..=U+FFFB` interlinear annotations.
+    3. Enforces `maxTotalChars` when `maxTotalChars > 0`.
+    4. When `requireSpotlightWrapper = true`, strictly anchors `<untrusted_webmcp_data_{nonceHex}[ attrs]>`
+       at byte 0 and `</untrusted_webmcp_data_{nonceHex}>` at EOF, and enforces strict interior
+       Zero-HTML (zero `'<'` or `'>'` inside the payload body).
+    5. When `requireSpotlightWrapper = false`, rejects any `'<'` or `'>'` anywhere in `text`. -/
+def mintSanitizedOutputEnvelope
+    (text nonceHex : String)
+    (requireSpotlightWrapper : Bool)
+    (maxTotalChars : Nat) : Except KernelErrorClass SanitizedOutputEnvelope :=
+  if !isValidNonceHex128 nonceHex then
+    .error .invalidJson
+  else if containsInvisibleOrControl text || containsInterlinearAnnotation text then
+    .error .secretOrInjectionBlocked
+  else if maxTotalChars > 0 && text.toList.length > maxTotalChars then
+    .error .sanitizerByteCapExceeded
+  else if requireSpotlightWrapper then
+    let openPrefix := ("<untrusted_webmcp_data_" ++ nonceHex).toList
+    let closeTag := ("</untrusted_webmcp_data_" ++ nonceHex ++ ">").toList
+    match stripPrefixChars openPrefix text.toList with
+    | none => .error .secretOrInjectionBlocked
+    | some afterPrefix =>
+      let afterOpenOpt : Option (List Char) :=
+        match afterPrefix with
+        | [] => none
+        | c0 :: rest0 =>
+          if c0 == '>' then some rest0
+          else if c0 == ' ' then
+            match splitAtFirstGt rest0 with
+            | none => none
+            | some (attrs, rest) =>
+              if attrs.any (fun c => c == '<' || c == '\n' || c == '\r') then none
+              else some rest
+          else none
+      match afterOpenOpt with
+      | none => .error .secretOrInjectionBlocked
+      | some afterOpen =>
+        match stripSuffixChars closeTag afterOpen with
+        | none => .error .secretOrInjectionBlocked
+        | some inner =>
+          if inner.any (fun c => c == '<' || c == '>') then
+            .error .secretOrInjectionBlocked
+          else
+            .ok { text := text, nonceHex := nonceHex }
+  else if text.toList.any (fun c => c == '<' || c == '>') then
+    .error .secretOrInjectionBlocked
+  else
+    .ok { text := text, nonceHex := nonceHex }
+
+private theorem stripPrefixChars_sound :
+    ∀ (pfx xs rest : List Char),
+      stripPrefixChars pfx xs = some rest → xs = pfx ++ rest := by
+  intro pfx
+  induction pfx with
+  | nil =>
+    intro xs rest h
+    unfold stripPrefixChars at h
+    injection h with hEq
+  | cons p ps ih =>
+    intro xs rest h
+    cases xs with
+    | nil => cases h
+    | cons x xs' =>
+      unfold stripPrefixChars at h
+      by_cases hEq : (p == x) = true
+      · rw [if_pos hEq] at h
+        have hpx : p = x := eq_of_beq hEq
+        subst hpx
+        have hTail := ih xs' rest h
+        simp [hTail]
+      · rw [if_neg hEq] at h; cases h
+
+private theorem stripSuffixChars_sound (suf xs pre : List Char)
+    (h : stripSuffixChars suf xs = some pre) :
+    xs = pre ++ suf := by
+  unfold stripSuffixChars at h
+  cases hs : stripPrefixChars suf.reverse xs.reverse with
+  | none => rw [hs] at h; cases h
+  | some revPre =>
+    rw [hs] at h
+    injection h with hEq
+    have hRev := stripPrefixChars_sound suf.reverse xs.reverse revPre hs
+    have hRev2 := congrArg List.reverse hRev
+    simp only [List.reverse_reverse, List.reverse_append] at hRev2
+    rw [← hEq]
+    exact hRev2
+
+private theorem splitAtFirstGt_sound :
+    ∀ (xs attrs rest : List Char),
+      splitAtFirstGt xs = some (attrs, rest) → xs = attrs ++ ('>' :: rest) := by
+  intro xs
+  induction xs with
+  | nil => intro attrs rest h; cases h
+  | cons c cs ih =>
+    intro attrs rest h
+    unfold splitAtFirstGt at h
+    by_cases hGt : (c == '>') = true
+    · rw [if_pos hGt] at h
+      have hc : c = '>' := eq_of_beq hGt
+      subst hc
+      injection h with hPair
+      have hA : [] = attrs := congrArg Prod.fst hPair
+      have hR : cs = rest := congrArg Prod.snd hPair
+      subst hA; subst hR
+      rfl
+    · rw [if_neg hGt] at h
+      cases hs : splitAtFirstGt cs with
+      | none => rw [hs] at h; cases h
+      | some p =>
+        rw [hs] at h
+        rcases p with ⟨a, r⟩
+        injection h with hPair
+        have hA : c :: a = attrs := congrArg Prod.fst hPair
+        have hR : r = rest := congrArg Prod.snd hPair
+        subst hA; subst hR
+        have hSub := ih a r hs
+        simp [hSub]
+
+/-- **Theorem 23 (`mint_sanitized_output_envelope_anchored_zero_html`, `RT2-33`)**:
+    Any `SanitizedOutputEnvelope` admitted by `mintSanitizedOutputEnvelope` with
+    `requireSpotlightWrapper = true`:
+    1. Carries a valid 128-bit lowercase hex nonce,
+    2. Contains zero invisible/Bidi/control characters and zero `U+FFF9..=U+FFFB` interlinear anchors,
+    3. Obeys `maxTotalChars` whenever `maxTotalChars > 0`,
+    4. Begins with the exact anchored opening nonce tag `<untrusted_webmcp_data_{nonceHex}...>`
+       and ends with the exact anchored closing nonce tag `</untrusted_webmcp_data_{nonceHex}>`,
+    5. Contains zero `'<'` and zero `'>'` characters strictly inside the payload body (making
+       closing-tag breakout syntactically impossible). -/
+theorem mint_sanitized_output_envelope_anchored_zero_html
+    (text nonceHex : String) (maxTotalChars : Nat) (env : SanitizedOutputEnvelope)
+    (hOk : mintSanitizedOutputEnvelope text nonceHex true maxTotalChars = .ok env) :
+    isValidNonceHex128 env.nonceHex = true ∧
+    containsInvisibleOrControl env.text = false ∧
+    containsInterlinearAnnotation env.text = false ∧
+    (maxTotalChars > 0 → env.text.toList.length ≤ maxTotalChars) ∧
+    ∃ (attrs inner : List Char),
+      env.text.toList =
+        ("<untrusted_webmcp_data_" ++ env.nonceHex).toList ++ attrs ++ ['>'] ++ inner ++
+        ("</untrusted_webmcp_data_" ++ env.nonceHex ++ ">").toList ∧
+      '<' ∉ inner ∧ '>' ∉ inner := by
+  unfold mintSanitizedOutputEnvelope at hOk
+  cases hNonce : isValidNonceHex128 nonceHex with
+  | false => simp [hNonce] at hOk
+  | true =>
+    simp only [hNonce, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hInv : containsInvisibleOrControl text with
+    | true => simp [hInv] at hOk
+    | false =>
+      cases hInter : containsInterlinearAnnotation text with
+      | true => simp [hInv, hInter] at hOk
+      | false =>
+        simp only [hInv, hInter, Bool.or_self, Bool.false_eq_true, ↓reduceIte] at hOk
+        by_cases hCap : (maxTotalChars > 0 && text.toList.length > maxTotalChars) = true
+        · rw [if_pos hCap] at hOk; cases hOk
+        · rw [if_neg hCap] at hOk
+          cases hPfx : stripPrefixChars ("<untrusted_webmcp_data_" ++ nonceHex).toList text.toList with
+          | none => rw [hPfx] at hOk; cases hOk
+          | some afterPrefix =>
+            rw [hPfx] at hOk
+            have hTextPfx := stripPrefixChars_sound _ _ _ hPfx
+            have hCapLe : maxTotalChars > 0 → text.toList.length ≤ maxTotalChars := by
+              intro hPos
+              by_cases hGt : text.toList.length > maxTotalChars
+              · have hT : (maxTotalChars > 0 && text.toList.length > maxTotalChars) = true := by
+                  rw [decide_eq_true hPos, decide_eq_true hGt]; rfl
+                exact False.elim (hCap hT)
+              · omega
+            cases afterPrefix with
+            | nil => simp at hOk
+            | cons c0 rest0 =>
+              dsimp only at hOk
+              by_cases hGt0 : (c0 == '>') = true
+              · rw [if_pos hGt0] at hOk
+                have hGtEq : c0 = '>' := eq_of_beq hGt0
+                subst hGtEq
+                dsimp only at hOk
+                cases hSuf : stripSuffixChars ("</untrusted_webmcp_data_" ++ nonceHex ++ ">").toList rest0 with
+                | none => rw [hSuf] at hOk; cases hOk
+                | some inner =>
+                  rw [hSuf] at hOk
+                  dsimp only at hOk
+                  by_cases hBad : inner.any (fun c => c == '<' || c == '>') = true
+                  · rw [if_pos hBad] at hOk; cases hOk
+                  · rw [if_neg hBad] at hOk
+                    injection hOk with hEnv
+                    subst hEnv
+                    have hRestEq := stripSuffixChars_sound _ _ _ hSuf
+                    have hNoLt : '<' ∉ inner := by
+                      intro hMem
+                      have hT : inner.any (fun c => c == '<' || c == '>') = true :=
+                        List.any_eq_true.mpr ⟨'<', hMem, by decide⟩
+                      exact hBad hT
+                    have hNoGt : '>' ∉ inner := by
+                      intro hMem
+                      have hT : inner.any (fun c => c == '<' || c == '>') = true :=
+                        List.any_eq_true.mpr ⟨'>', hMem, by decide⟩
+                      exact hBad hT
+                    refine ⟨hNonce, hInv, hInter, hCapLe, [], inner, ?_, hNoLt, hNoGt⟩
+                    rw [hTextPfx, hRestEq]
+                    simp [List.append_assoc]
+              · rw [if_neg hGt0] at hOk
+                by_cases hSp0 : (c0 == ' ') = true
+                · rw [if_pos hSp0] at hOk
+                  have hSpEq : c0 = ' ' := eq_of_beq hSp0
+                  subst hSpEq
+                  cases hSplit : splitAtFirstGt rest0 with
+                  | none => rw [hSplit] at hOk; cases hOk
+                  | some p =>
+                    rcases p with ⟨attrs, afterOpen⟩
+                    rw [hSplit] at hOk
+                    dsimp only at hOk
+                    by_cases hBadAttr : attrs.any (fun c => c == '<' || c == '\n' || c == '\r') = true
+                    · rw [if_pos hBadAttr] at hOk; cases hOk
+                    · rw [if_neg hBadAttr] at hOk
+                      dsimp only at hOk
+                      cases hSuf : stripSuffixChars ("</untrusted_webmcp_data_" ++ nonceHex ++ ">").toList afterOpen with
+                      | none => rw [hSuf] at hOk; cases hOk
+                      | some inner =>
+                        rw [hSuf] at hOk
+                        dsimp only at hOk
+                        by_cases hBad : inner.any (fun c => c == '<' || c == '>') = true
+                        · rw [if_pos hBad] at hOk; cases hOk
+                        · rw [if_neg hBad] at hOk
+                          injection hOk with hEnv
+                          subst hEnv
+                          have hSplitEq := splitAtFirstGt_sound _ _ _ hSplit
+                          have hRestEq := stripSuffixChars_sound _ _ _ hSuf
+                          have hNoLt : '<' ∉ inner := by
+                            intro hMem
+                            have hT : inner.any (fun c => c == '<' || c == '>') = true :=
+                              List.any_eq_true.mpr ⟨'<', hMem, by decide⟩
+                            exact hBad hT
+                          have hNoGt : '>' ∉ inner := by
+                            intro hMem
+                            have hT : inner.any (fun c => c == '<' || c == '>') = true :=
+                              List.any_eq_true.mpr ⟨'>', hMem, by decide⟩
+                            exact hBad hT
+                          refine ⟨hNonce, hInv, hInter, hCapLe, ' ' :: attrs, inner, ?_, hNoLt, hNoGt⟩
+                          rw [hTextPfx, hSplitEq, hRestEq]
+                          simp [List.append_assoc]
+                · rw [if_neg hSp0] at hOk
+                  cases hOk
 
 end WebMcpKernel.SanitizerOrdering

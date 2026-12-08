@@ -997,4 +997,156 @@ theorem kya_tier_prior_and_anchor_flow_monotone (t₁ t₂ : KyaTier)
   · cases t₁ <;> cases t₂ <;> simp [KyaTier.toRank, KyaTier.basePriorScore] at hLe ⊢
   · cases t₁ <;> cases t₂ <;> simp [KyaTier.toRank, KyaTier.anchorFlowCapPoints] at hLe ⊢
 
+/-!
+## 7. Dinic `(S, T)` Min-Cut Certificate & Tarjan SCC Wash-Ring Soundness (`RT2-30`, `RT2-51`)
+-/
+
+/-- Directed capacitated edge in a Dinic trust-flow network carrying an edge flow `flow ≤ cap`. -/
+structure FlowEdge where
+  src : Nat
+  dst : Nat
+  cap : Nat
+  flow : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Every edge flow in `edges` respects its capacity (`e.flow ≤ e.cap`). -/
+def isCapacityValidFlow (edges : List FlowEdge) : Prop :=
+  ∀ e ∈ edges, e.flow ≤ e.cap
+
+/-- Sum of capacities of all forward edges crossing a `(S, T)` partition (`inS e.src ∧ ¬ inS e.dst`). -/
+def cutCapacity (inS : Nat → Bool) : List FlowEdge → Nat
+  | [] => 0
+  | e :: rest =>
+    (if inS e.src && !inS e.dst then e.cap else 0) + cutCapacity inS rest
+
+/-- Sum of edge flows crossing a `(S, T)` partition (`inS e.src ∧ ¬ inS e.dst`). -/
+def cutFlow (inS : Nat → Bool) : List FlowEdge → Nat
+  | [] => 0
+  | e :: rest =>
+    (if inS e.src && !inS e.dst then e.flow else 0) + cutFlow inS rest
+
+/-- $O(E)$ verifier for a Dinic `(S, T)` source-sink partition certificate (`RT2-51`). -/
+def verifyDinicMinCutCertificate
+    (inS : Nat → Bool) (s t : Nat) (edges : List FlowEdge) (claimedCap : Nat) : Bool :=
+  inS s && !inS t && (cutCapacity inS edges == claimedCap)
+
+/-- Tarjan SCC cross-currency micro-USD wash-ring certificate (`k ≥ 2` cycle conserving flow
+    within 25% tolerance across unified micro-USD edges, `RT2-30`, `RT2-51`). -/
+structure SccWashRingCertificate where
+  cycleLen : Nat
+  minEdgeMicroUsd : Nat
+  maxEdgeMicroUsd : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Verifies a $k \ge 2$ SCC flow-conservation wash-ring certificate. -/
+def verifySccWashRingCertificate (cert : SccWashRingCertificate) : Bool :=
+  decide (2 ≤ cert.cycleLen ∧ cert.minEdgeMicroUsd > 0 ∧
+          cert.minEdgeMicroUsd ≤ cert.maxEdgeMicroUsd ∧
+          cert.minEdgeMicroUsd * 10000 ≥ cert.maxEdgeMicroUsd * 7500)
+
+/-- Evaluates a verified SCC wash-ring certificate into `(isWash, flowCap)`. -/
+def applySccWashCertificate (cert : SccWashRingCertificate) (anchorCap : Nat) : Bool × Nat :=
+  if verifySccWashRingCertificate cert then (true, 0) else (false, anchorCap)
+
+private theorem cutFlow_le_cutCapacity (inS : Nat → Bool) :
+    ∀ (edges : List FlowEdge),
+      isCapacityValidFlow edges → cutFlow inS edges ≤ cutCapacity inS edges := by
+  intro edges
+  induction edges with
+  | nil =>
+    intro _
+    exact Nat.le_refl 0
+  | cons e rest ih =>
+    intro hValid
+    have hE : e.flow ≤ e.cap := hValid e List.mem_cons_self
+    have hRest : cutFlow inS rest ≤ cutCapacity inS rest :=
+      ih (fun x hx => hValid x (List.mem_cons_of_mem e hx))
+    unfold cutFlow cutCapacity
+    cases (inS e.src && !inS e.dst) <;> simp only [↓reduceIte, Bool.false_eq_true] <;> omega
+
+/-- **Theorem 21 (`dinic_min_cut_certificate_and_scc_flow_soundness`, `RT2-30`, `RT2-51`)**:
+    1. **Weak Max-Flow / Min-Cut Duality:** For ANY capacity-valid flow over `edges` and ANY
+       verified `(S, T)` partition certificate (`verifyDinicMinCutCertificate inS s t edges claimedCap = true`),
+       the total flow crossing `(S, T)` is upper-bounded by `claimedCap` (`cutFlow inS edges ≤ claimedCap`),
+       eliminating procedural Dinic BFS/DFS loops from the formal TCB.
+    2. **SCC Wash-Ring Certificate Soundness:** Any verified $k \ge 2$ cross-currency micro-USD SCC
+       wash-ring certificate forces `isWash = true`, `flowCap = 0`, `effectivePositiveGain = 0`,
+       and `effectiveAutonomousDiscountBps = 0`. -/
+theorem dinic_min_cut_certificate_and_scc_flow_soundness :
+    (∀ (inS : Nat → Bool) (s t : Nat) (edges : List FlowEdge) (claimedCap : Nat),
+      isCapacityValidFlow edges →
+      verifyDinicMinCutCertificate inS s t edges claimedCap = true →
+      inS s = true ∧ inS t = false ∧ cutFlow inS edges ≤ claimedCap) ∧
+    (∀ (cert : SccWashRingCertificate) (anchorCap prior pos neg pen minAllow : Nat)
+       (hasSlash isRevoked : Bool) (baseMax : UInt16),
+      verifySccWashRingCertificate cert = true →
+      let (isWash, flowCap) := applySccWashCertificate cert anchorCap
+      let res := computeBoundedScore prior pos neg pen hasSlash (some flowCap)
+      isWash = true ∧ flowCap = 0 ∧ res.effectivePositiveGain = 0 ∧
+      effectiveAutonomousDiscountBps baseMax res isWash isRevoked minAllow = 0) := by
+  refine ⟨?_, ?_⟩
+  · intro inS s t edges claimedCap hValid hCert
+    unfold verifyDinicMinCutCertificate at hCert
+    have ⟨hLeft, hCapEq⟩ := Bool.and_eq_true_iff.mp hCert
+    have ⟨hS, hNotT⟩ := Bool.and_eq_true_iff.mp hLeft
+    have hT : inS t = false := by
+      cases ht : inS t
+      · rfl
+      · simp [ht] at hNotT
+    have hCap : cutCapacity inS edges = claimedCap := eq_of_beq hCapEq
+    have hLe := cutFlow_le_cutCapacity inS edges hValid
+    exact ⟨hS, hT, by omega⟩
+  · intro cert anchorCap prior pos neg pen minAllow hasSlash isRevoked baseMax hCert
+    unfold applySccWashCertificate
+    rw [if_pos hCert]
+    dsimp only
+    have hZero := (unanchored_zero_flow_zero_positive_gain prior pos neg pen hasSlash).1
+    have hDisc := wash_or_blocked_zero_autonomous_discount baseMax
+      (computeBoundedScore prior pos neg pen hasSlash (some 0)) true isRevoked minAllow (Or.inr (Or.inl rfl))
+    exact ⟨rfl, rfl, hZero, hDisc⟩
+
+/-- Pure zero-glue reputation mutation kernel monitor mirroring `decide_reputation_mutation` +
+    `compute_bounded_reputation_score` 1-to-1 for `OracleMain` execution (`RT2-38`). -/
+def decideReputationMutationOracleKernel
+    (subjectRaw subjectCoRaw : String)
+    (attestorOptRaw : Option (String × String))
+    (hasVerifiedReceipt hasQuarantineTag anyRevoked subjectAlreadyQuarantined : Bool)
+    (basePrior : UInt8)
+    (posPts negPts penPts : UInt32)
+    (hasGateSlash : Bool)
+    (maxFlowOpt : Option UInt32) : Except KernelErrorClass BoundedScoreResult := do
+  let subjPid ← canonicalizePrincipalId subjectRaw
+  let subjCid ← canonicalizePrincipalId subjectCoRaw
+  let parsedAttestor ←
+    match attestorOptRaw with
+    | none => .ok none
+    | some (aid, aco) => do
+      let apid ← canonicalizePrincipalId aid
+      let acid ← canonicalizePrincipalId aco
+      .ok (some (apid, acid))
+  if !hasVerifiedReceipt then
+    .error .unverifiedReceipt
+  else if anyRevoked then
+    .error .invalidPolicy
+  else
+    let _ ←
+      match parsedAttestor with
+      | some (attPid, attCid) =>
+        if subjectAlreadyQuarantined then
+          .error .quarantinedPrincipal
+        else if hasQuarantineTag then
+          .error .invalidPolicy
+        else if subjPid == attPid || subjCid == attCid then
+          .error .invalidPolicy
+        else
+          .ok ()
+      | none =>
+        if !hasQuarantineTag then
+          .error .invalidPolicy
+        else
+          .ok ()
+    .ok (computeBoundedScore
+      basePrior.toNat posPts.toNat negPts.toNat penPts.toNat
+      hasGateSlash (maxFlowOpt.map UInt32.toNat))
+
 end WebMcpKernel.SybilAndSlashing
