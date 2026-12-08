@@ -275,23 +275,22 @@ impl NegotiationParameterVector {
             return Err(opaque_envelope_violation());
         }
 
-        let discount_per_unit_u128 = (u128::from(list_unit_price_minor) * u128::from(discount_bps))
-            / u128::from(BPS_DENOMINATOR);
-        let discount_per_unit = u64::try_from(discount_per_unit_u128).map_err(|_| {
+        // `RT2-32`: Compute line-level discount via checked `u128` `(list_unit * qty * discount_bps) / 10_000`
+        // to eliminate per-unit truncation salami-slicing bias (`up to qty - 1` minor units).
+        let list_subtotal_u128 = u128::from(quantity) * u128::from(list_unit_price_minor);
+        let line_discount_u128 =
+            (list_subtotal_u128 * u128::from(discount_bps)) / u128::from(BPS_DENOMINATOR);
+        let subtotal_u128 = list_subtotal_u128.checked_sub(line_discount_u128).ok_or_else(|| {
             WebMcpGateError::NegotiationPolicyViolation {
-                reason: "discount_per_unit conversion overflow".to_string(),
+                reason: "subtotal_minor subtraction underflow".to_string(),
             }
         })?;
-        let net_unit_price_minor = list_unit_price_minor
-            .checked_sub(discount_per_unit)
-            .ok_or_else(|| WebMcpGateError::NegotiationPolicyViolation {
-                reason: "net_unit_price_minor subtraction underflow".to_string(),
-            })?;
-        let subtotal_minor = quantity.checked_mul(net_unit_price_minor).ok_or_else(|| {
+        let subtotal_minor = u64::try_from(subtotal_u128).map_err(|_| {
             WebMcpGateError::NegotiationPolicyViolation {
-                reason: "subtotal_minor multiplication overflow".to_string(),
+                reason: "subtotal_minor conversion overflow".to_string(),
             }
         })?;
+        let net_unit_price_minor = subtotal_minor / quantity;
         let total_minor = subtotal_minor.checked_add(tax_minor).ok_or_else(|| {
             WebMcpGateError::NegotiationPolicyViolation {
                 reason: "total_minor addition overflow".to_string(),
@@ -597,29 +596,6 @@ fn format_with_separator(value: u64, sep: char) -> String {
     out
 }
 
-fn is_non_price_unit_context(haystack: &str, start: usize, end: usize) -> bool {
-    let before = haystack[..start].trim_end();
-    if before.ends_with("net-")
-        || before.ends_with("net")
-        || before.ends_with("round")
-        || before.ends_with('#')
-    {
-        return true;
-    }
-    let after_raw = &haystack[end..];
-    let after = after_raw.trim_start_matches([' ', '-']);
-    for prefix in [
-        "unit", "units", "seat", "seats", "day", "days", "month", "months", "year", "years", "%",
-    ] {
-        if let Some(rest) = after.strip_prefix(prefix)
-            && rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_identifier_slug_field(field: &str) -> bool {
     let lower = field.to_ascii_lowercase();
     lower.ends_with("negotiation_id")
@@ -636,7 +612,7 @@ fn is_glued_non_currency_alpha_boundary(haystack: &str, start: usize, end: usize
             a -= 1;
         }
         let prefix = &haystack[a..start];
-        if !matches!(prefix, "usd" | "usdc" | "eur" | "gbp" | "jpy") {
+        if !matches!(prefix, "usd" | "usdc" | "eur" | "gbp" | "jpy" | "kwd") {
             return true;
         }
     }
@@ -648,7 +624,7 @@ fn is_glued_non_currency_alpha_boundary(haystack: &str, start: usize, end: usize
         let suffix = &haystack[end..b];
         if !matches!(
             suffix,
-            "usd" | "usdc" | "eur" | "gbp" | "jpy" | "c" | "cents" | "bps"
+            "usd" | "usdc" | "eur" | "gbp" | "jpy" | "kwd" | "c" | "cents" | "bps"
         ) {
             return true;
         }
@@ -667,11 +643,12 @@ fn has_adjacent_currency_hint(haystack: &str, start: usize, end: usize) -> bool 
         || before.ends_with("eur")
         || before.ends_with("gbp")
         || before.ends_with("jpy")
+        || before.ends_with("kwd")
     {
         return true;
     }
     let after = haystack[end..].trim_start();
-    for code in ["usd", "usdc", "eur", "gbp", "jpy", "dollar", "dollars"] {
+    for code in ["usd", "usdc", "eur", "gbp", "jpy", "kwd", "dollar", "dollars"] {
         if let Some(rest) = after.strip_prefix(code)
             && rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
         {
@@ -681,7 +658,31 @@ fn has_adjacent_currency_hint(haystack: &str, start: usize, end: usize) -> bool 
     false
 }
 
+/// Returns `true` only when a bare unhinted major integer (e.g. `50` in `"50-seat"` or `75` in
+/// `"+75 days"`) is immediately followed by a seat/calendar-duration noun with no adjacent currency
+/// hint, preventing spurious `50 * 100 = 5_000` false positives while NEVER suppressing `#`,
+/// `net`, `%`, `units`, unscaled minor values (`5000`, `7500`), or decimal/currency figures (`RT2-47`).
+fn is_bare_seat_or_duration_qualifier(haystack: &str, start: usize, end: usize) -> bool {
+    if has_adjacent_currency_hint(haystack, start, end) {
+        return false;
+    }
+    let after = haystack[end..].trim_start_matches([' ', '-']);
+    for prefix in ["seat", "seats", "day", "days", "month", "months", "year", "years"] {
+        if let Some(rest) = after.strip_prefix(prefix)
+            && rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub(super) fn contains_numeric_token(haystack: &str, needle: &str) -> bool {
+    contains_numeric_token_inner(haystack, needle, false)
+}
+
+fn contains_numeric_token_inner(haystack: &str, needle: &str, is_scaled_major_int: bool) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
     }
@@ -707,10 +708,13 @@ pub(super) fn contains_numeric_token(haystack: &str, needle: &str) -> bool {
                 true
             }
         };
+        let suppress_bare_major =
+            is_scaled_major_int && is_bare_seat_or_duration_qualifier(haystack, start, end);
+        // `RT2-47`: Do NOT suppress secret numeric matches near `#`, `net`, `%`, or `units`.
         if left_ok
             && right_ok
             && !is_glued_non_currency_alpha_boundary(haystack, start, end)
-            && !is_non_price_unit_context(haystack, start, end)
+            && !suppress_bare_major
         {
             return true;
         }
@@ -808,9 +812,8 @@ fn extract_exact_minor_values_from_numeric_tokens(
             end -= 1;
         }
         let token = &canonical[start..end];
-        if is_glued_non_currency_alpha_boundary(canonical, start, end)
-            || is_non_price_unit_context(canonical, start, end)
-        {
+        // `RT2-47`: Do NOT suppress secret numeric matches near `#`, `net`, `%`, or unit words.
+        if is_glued_non_currency_alpha_boundary(canonical, start, end) {
             continue;
         }
 
@@ -822,8 +825,11 @@ fn extract_exact_minor_values_from_numeric_tokens(
                 let is_bare_slug_counter = is_slug_field
                     && token.bytes().all(|b| b.is_ascii_digit())
                     && !has_adjacent_currency_hint(canonical, start, end);
+                let is_bare_non_currency_duration = token.bytes().all(|b| b.is_ascii_digit())
+                    && is_bare_seat_or_duration_qualifier(canonical, start, end);
                 if minor_scale > 1
                     && !is_bare_slug_counter
+                    && !is_bare_non_currency_duration
                     && let Some(scaled) = val.checked_mul(minor_scale)
                 {
                     out.push(scaled);
@@ -1015,27 +1021,9 @@ fn extract_english_number_word_minor_values(canonical: &str, minor_scale: u64) -
             continue;
         };
 
-        let prev_word = i.checked_sub(1).and_then(|p| tokens.get(p)).copied();
         let next_word = tokens.get(next_idx).copied();
-        let is_unit_qualifier = matches!(prev_word, Some("round" | "net"))
-            || matches!(
-                next_word,
-                Some(
-                    "unit"
-                        | "units"
-                        | "seat"
-                        | "seats"
-                        | "day"
-                        | "days"
-                        | "month"
-                        | "months"
-                        | "year"
-                        | "years"
-                        | "percent"
-                )
-            );
-
-        if !is_unit_qualifier && val > 0 {
+        // `RT2-47`: Do NOT suppress English number words near `net`, `round`, `units`, `days`, etc.
+        if val > 0 {
             out.push(val);
             if minor_scale > 1
                 && let Some(scaled) = val.checked_mul(minor_scale)
@@ -1048,7 +1036,7 @@ fn extract_english_number_word_minor_values(canonical: &str, minor_scale: u64) -
         if minor_scale >= 100
             && matches!(
                 next_word,
-                Some("dollar" | "dollars" | "buck" | "bucks" | "usd" | "usdc" | "eur" | "gbp")
+                Some("dollar" | "dollars" | "buck" | "bucks" | "usd" | "usdc" | "eur" | "gbp" | "kwd")
             )
             && tokens.get(next_idx + 1) == Some(&"and")
             && let Some((sub_val, after_cents)) =
@@ -1068,6 +1056,38 @@ fn extract_english_number_word_minor_values(canonical: &str, minor_scale: u64) -
     }
 
     out
+}
+
+fn parse_decimal_pct_to_bps(token: &str) -> Option<u16> {
+    let trimmed = token.trim_end_matches('%');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((whole_str, frac_str)) = trimmed.split_once('.') {
+        if whole_str.is_empty()
+            || frac_str.is_empty()
+            || !whole_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let whole: u64 = whole_str.parse().ok()?;
+        let trimmed_frac = frac_str.trim_end_matches('0');
+        let frac_bps: u64 = match trimmed_frac.len() {
+            0 => 0,
+            1 => trimmed_frac.parse::<u64>().ok()?.checked_mul(10)?,
+            2 => trimmed_frac.parse::<u64>().ok()?,
+            _ => return None,
+        };
+        let total = whole.checked_mul(100)?.checked_add(frac_bps)?;
+        u16::try_from(total).ok()
+    } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let whole: u64 = trimmed.parse().ok()?;
+        let total = whole.checked_mul(100)?;
+        u16::try_from(total).ok()
+    } else {
+        None
+    }
 }
 
 fn text_leaks_margin_bps(canonical: &str, min_margin_bps: u16) -> bool {
@@ -1093,6 +1113,56 @@ fn text_leaks_margin_bps(canonical: &str, min_margin_bps: u16) -> bool {
             format!("margin is {pct}%"),
         ] {
             if canonical.contains(&pat) {
+                return true;
+            }
+        }
+    }
+    // `RT2-47`: Scan fractional percentages (`25.5%`), English word percentages
+    // (`twenty-five percent`), and ratios (`1/4`, `quarter`) whenever `"margin"` is referenced.
+    if canonical.contains("margin") {
+        let raw_tokens: Vec<&str> = canonical.split_whitespace().collect();
+        for (idx, &tok) in raw_tokens.iter().enumerate() {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | ':' | '"'));
+            // 1. Fractional or integer percentage token (`25.5%`, `25%`, or `25.5 percent`):
+            if cleaned.ends_with('%') {
+                if parse_decimal_pct_to_bps(cleaned) == Some(min_margin_bps) {
+                    return true;
+                }
+            } else if matches!(
+                raw_tokens.get(idx + 1).map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic())),
+                Some("percent" | "pct")
+            ) && parse_decimal_pct_to_bps(cleaned) == Some(min_margin_bps)
+            {
+                return true;
+            }
+            // 2. Ratio token (`1/4` -> `2500 bps`):
+            if let Some((num_s, den_s)) = cleaned.split_once('/')
+                && !num_s.is_empty()
+                && !den_s.is_empty()
+                && num_s.bytes().all(|b| b.is_ascii_digit())
+                && den_s.bytes().all(|b| b.is_ascii_digit())
+                && let (Ok(num), Ok(den)) = (num_s.parse::<u128>(), den_s.parse::<u128>())
+                && den > 0
+                && num.saturating_mul(u128::from(BPS_DENOMINATOR))
+                    == den.saturating_mul(u128::from(min_margin_bps))
+            {
+                return true;
+            }
+        }
+        // 3. Named fractional words (`quarter`, `half`, `one-third`):
+        if min_margin_bps == 2_500 && canonical.contains("quarter") {
+            return true;
+        }
+        if min_margin_bps == 5_000 && canonical.contains("half") {
+            return true;
+        }
+        // 4. English number-word percentage (`twenty-five percent` -> `2500 bps`):
+        if min_margin_bps.is_multiple_of(100) {
+            let target_pct = u64::from(min_margin_bps / 100);
+            let word_vals = extract_english_number_word_minor_values(canonical, 1);
+            if word_vals.contains(&target_pct)
+                && (canonical.contains("percent") || canonical.contains('%'))
+            {
                 return true;
             }
         }
@@ -1147,7 +1217,7 @@ fn scan_single_canonical_pass_for_leakage(
     secret_margin_bps: Option<u16>,
     classifier: Option<&dyn SemanticRiskClassifier>,
 ) -> Result<(), WebMcpGateError> {
-    let normalized = canonical_text.as_str();
+    let normalized = canonical_text.combining_stripped();
     let leet_folded = fold_leetspeak_alpha_tokens(normalized);
 
     for (phrase, canon_phrase) in cached_explicit_reservation_leak_phrases() {
@@ -1212,7 +1282,10 @@ fn scan_single_canonical_pass_for_leakage(
             batna.currency_spec,
             is_slug_field,
         ) {
-            if contains_numeric_token(normalized, &repr) {
+            let is_scaled_major_int = minor_scale > 1
+                && repr.bytes().all(|b| b.is_ascii_digit())
+                && repr.parse::<u64>().ok() == Some(secret_minor / minor_scale);
+            if contains_numeric_token_inner(normalized, &repr, is_scaled_major_int) {
                 return Err(WebMcpGateError::ReservationLeakageDetected {
                     field: field.to_string(),
                     reason: "outbound field disclosed protected BATNA numeric value".to_string(),
@@ -1282,23 +1355,29 @@ pub fn scan_outbound_for_reservation_leakage_with_governance(
         });
     }
 
-    let mut secret_minors = Vec::with_capacity(6);
+    let mut secret_minors = Vec::with_capacity(10);
     if let Some(v) = batna.buyer_max_total_minor.filter(|&x| x > 0) {
         secret_minors.push(v);
         if let Some((qty, tax)) = context_quantity_and_tax
-            && qty > 1
             && v > tax
         {
-            let implied_unit = (v - tax) / qty;
-            if implied_unit > 0 {
-                secret_minors.push(implied_unit);
+            let pre_tax_net = v - tax;
+            // `RT2-47`: Include pre-tax net (`buyer_max_total - tax`) even when `qty == 1 && tax > 0`.
+            if tax > 0 && pre_tax_net > 0 {
+                secret_minors.push(pre_tax_net);
+            }
+            if qty > 1 {
+                let implied_unit = pre_tax_net / qty;
+                if implied_unit > 0 {
+                    secret_minors.push(implied_unit);
+                }
             }
         }
     }
     if let Some(v) = batna.seller_min_unit_price_minor.filter(|&x| x > 0) {
         secret_minors.push(v);
         if let Some((qty, tax)) = context_quantity_and_tax
-            && qty > 1
+            && qty > 0
             && let Some(implied_total) = v.checked_mul(qty).and_then(|s| s.checked_add(tax))
         {
             secret_minors.push(implied_total);
@@ -1313,6 +1392,20 @@ pub fn scan_outbound_for_reservation_leakage_with_governance(
                 && min_net > 0
             {
                 secret_minors.push(min_net);
+                // `RT2-47`: Include Seller GAAP total (`min_net_gaap * qty + tax`) in `secret_minors`.
+                if let Some((qty, tax)) = context_quantity_and_tax
+                    && qty > 0
+                    && let Some(gaap_sub) = min_net.checked_mul(qty)
+                {
+                    if gaap_sub > 0 {
+                        secret_minors.push(gaap_sub);
+                    }
+                    if let Some(gaap_total) = gaap_sub.checked_add(tax)
+                        && gaap_total > 0
+                    {
+                        secret_minors.push(gaap_total);
+                    }
+                }
             }
         }
         if gov.gross_margin_floor.min_margin_bps > 0 {
@@ -1375,8 +1468,19 @@ pub fn scan_outbound_for_reservation_leakage(
 
 fn escape_xml_angle_brackets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+    for (idx, ch) in input.char_indices() {
         match ch {
+            '&' => {
+                // Preserve already-escaped `&lt;` / `&gt;` from `neutralize_markdown_exfiltration`,
+                // while escaping every other `&` (including numeric entities `&#56;` / `&#x38;`)
+                // to `&amp;` so entity-encoded payloads never survive onto the wire (`RT2-07`).
+                let rest = &input[idx..];
+                if rest.starts_with("&lt;") || rest.starts_with("&gt;") {
+                    out.push('&');
+                } else {
+                    out.push_str("&amp;");
+                }
+            }
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             _ => out.push(ch),

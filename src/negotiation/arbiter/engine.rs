@@ -7,7 +7,7 @@ use crate::a2a::{A2aArtifact, A2aPart, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE, Task
 use crate::attestation::Ed25519Identity;
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_sha256_hex;
-use crate::types::PrincipalId;
+use crate::types::{CanonicalHex64, PrincipalId};
 use crate::verified_kernel::KernelDoaTier;
 
 use crate::negotiation::*;
@@ -16,63 +16,71 @@ use super::counter_and_hitl::{
 };
 use super::proposal::EscalatedNegotiationMoveHashPayload;
 
-pub(super) fn derive_default_concession_jitter_key(
-    policy_id: &str,
-    role: NegotiationRole,
-    confidential_markers: &[String],
-) -> [u8; 32] {
-    // Intentionally excludes `buyer_max_total_minor`, `seller_min_unit_price_minor`, and
-    // `unit_cost_basis_minor` so step jitter is 100% statistically independent (0 bits mutual
-    // information) of private reservation thresholds while remaining unpredictable to external
-    // counterparties (`SOTA-08`).
-    let mut hasher = blake3::Hasher::new_derive_key("webmcp-gate.sota08.concession-jitter-key.v1");
-    hasher.update(policy_id.as_bytes());
-    hasher.update(&[match role {
-        NegotiationRole::Buyer => 0x01,
-        NegotiationRole::Seller => 0x02,
-    }]);
-    for marker in confidential_markers {
-        hasher.update(&(marker.len() as u64).to_le_bytes());
-        hasher.update(marker.as_bytes());
+/// Quantization grid (`250 bps == 2.5%`) for [`GuidanceBand`] threshold transitions (`RT2-47`).
+const GUIDANCE_BAND_QUANTIZATION_BPS: u16 = 250;
+
+pub(super) fn generate_csprng_concession_jitter_key() -> Result<[u8; 32], WebMcpGateError> {
+    // Seeded from OS CSPRNG (`getrandom`) so Behavioral-DP concession jitter and GuidanceBand
+    // threshold jitter are 100% unpredictable and statistically independent of private reservation
+    // bounds (`RT2-26`, `SOTA-08`).
+    let mut key = [0_u8; 32];
+    getrandom::getrandom(&mut key).map_err(|e| WebMcpGateError::NegotiationPolicyViolation {
+        reason: format!("CSPRNG failed while generating concession jitter key (RT2-26): {e}"),
+    })?;
+    if key == [0_u8; 32] {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "CSPRNG returned all-zero concession jitter key (RT2-26)".to_string(),
+        });
     }
-    *hasher.finalize().as_bytes()
+    Ok(key)
 }
 
-pub(super) fn quantize_seller_discount_in_bounds(target: u16, min_allowed: u16, max_allowed: u16) -> u16 {
-    let clamped = target.clamp(min_allowed, max_allowed);
-    if min_allowed == max_allowed {
-        return min_allowed;
-    }
+/// Strictly quantizes a Seller discount onto the `25 bps` Behavioral-DP grid within
+/// `[min_allowed, max_allowed]`, returning `None` (clean walk-away) whenever no grid multiple
+/// exists inside the admissible interval so off-grid 1-bps reservation floors never leak (`RT2-26`).
+pub(super) fn quantize_seller_discount_on_grid(
+    target: u16,
+    min_allowed: u16,
+    max_allowed: u16,
+) -> Option<u16> {
     let tick = CONCESSION_TICK_QUANTIZATION_BPS;
+    let min_q = min_allowed.div_ceil(tick).saturating_mul(tick);
+    let max_q = (max_allowed / tick) * tick;
+    if min_q > max_q {
+        return None;
+    }
+    let clamped = target.clamp(min_q, max_q);
     let q_down = (clamped / tick) * tick;
-    let q_up = clamped.div_ceil(tick).saturating_mul(tick);
-    if q_down > min_allowed && q_down <= max_allowed {
-        q_down
-    } else if q_up >= min_allowed && q_up <= max_allowed {
-        q_up
-    } else if q_down >= min_allowed && q_down <= max_allowed {
-        q_down
+    if q_down >= min_q && q_down <= max_q {
+        Some(q_down)
     } else {
-        clamped
+        Some(min_q)
     }
 }
 
-pub(super) fn quantize_buyer_discount_in_bounds(target: u16, min_allowed: u16, max_allowed: u16) -> u16 {
-    let clamped = target.clamp(min_allowed, max_allowed);
-    if min_allowed == max_allowed {
-        return min_allowed;
-    }
+/// Strictly quantizes a Buyer discount onto the `25 bps` Behavioral-DP grid within
+/// `[min_allowed, max_allowed]`, returning `None` (clean walk-away) whenever no grid multiple
+/// exists inside the admissible interval so off-grid 1-bps BATNA ceilings never leak (`RT2-26`).
+pub(super) fn quantize_buyer_discount_on_grid(
+    target: u16,
+    min_allowed: u16,
+    max_allowed: u16,
+) -> Option<u16> {
     let tick = CONCESSION_TICK_QUANTIZATION_BPS;
+    let min_q = min_allowed.div_ceil(tick).saturating_mul(tick);
+    let max_q = (max_allowed / tick) * tick;
+    if min_q > max_q {
+        return None;
+    }
+    let clamped = target.clamp(min_q, max_q);
     let q_down = (clamped / tick) * tick;
     let q_up = clamped.div_ceil(tick).saturating_mul(tick);
-    if q_down >= min_allowed && q_down < max_allowed {
-        q_down
-    } else if q_up >= min_allowed && q_up <= max_allowed {
-        q_up
-    } else if q_down >= min_allowed && q_down <= max_allowed {
-        q_down
+    if q_down >= min_q && q_down <= max_q {
+        Some(q_down)
+    } else if q_up >= min_q && q_up <= max_q {
+        Some(q_up)
     } else {
-        clamped
+        Some(min_q)
     }
 }
 
@@ -160,11 +168,7 @@ impl NegotiationArbiter {
                 reason: "anchor_low_minor cannot exceed anchor_high_minor".to_string(),
             });
         }
-        let jitter_key = derive_default_concession_jitter_key(
-            &governance_policy.policy_id,
-            batna.role,
-            &batna.confidential_markers,
-        );
+        let jitter_key = generate_csprng_concession_jitter_key()?;
         Ok(Self {
             batna,
             governance_policy,
@@ -414,15 +418,36 @@ impl NegotiationArbiter {
                         self.anchor_low_minor,
                         self.anchor_high_minor,
                     );
-                    if batna_ok && u >= self.batna.min_utility_bps {
+                    // Quantize and jitter `GuidanceBand` flip thresholds to `250 bps` steps so
+                    // exact 1-bps `min_utility_bps` boundaries are not exposed (`RT2-47`).
+                    let q_step = GUIDANCE_BAND_QUANTIZATION_BPS;
+                    let mut band_payload = Vec::with_capacity(session.negotiation_id.len() + 20);
+                    band_payload.extend_from_slice(b"guidance-band:");
+                    band_payload.extend_from_slice(session.negotiation_id.as_bytes());
+                    band_payload.extend_from_slice(&session.current_round.to_le_bytes());
+                    let band_prf = blake3::keyed_hash(&self.jitter_key, &band_payload);
+                    let band_jitter = if (band_prf.as_bytes()[0] & 1) == 0 {
+                        0_u16
+                    } else {
+                        q_step
+                    };
+                    let min_u_q = self
+                        .batna
+                        .min_utility_bps
+                        .div_ceil(q_step)
+                        .saturating_mul(q_step)
+                        .saturating_add(band_jitter)
+                        .min(BPS_DENOMINATOR);
+                    let u_q = (u / q_step) * q_step;
+                    if batna_ok && u_q >= min_u_q {
                         GuidanceBand::HoldFirm
                     } else if max_rounds_remaining == 1 {
-                        if u.saturating_add(2_000) < self.batna.min_utility_bps {
+                        if u_q.saturating_add(2_000) < min_u_q {
                             GuidanceBand::WalkawayBatna
                         } else {
                             GuidanceBand::FinalConcession
                         }
-                    } else if u >= self.batna.min_utility_bps.saturating_sub(1_500) {
+                    } else if u_q >= min_u_q.saturating_sub(1_500) {
                         GuidanceBand::SeekMultiIssueTradeoff
                     } else {
                         GuidanceBand::AimAggressive
@@ -525,10 +550,26 @@ impl NegotiationArbiter {
         }
     }
 
+    /// Computes the canonical 64-char lowercase hex BLAKE3 digest over the sanitized advisor
+    /// rationale bound into [`DoaHitlApprovalTicket::rationale_digest_blake3`] and
+    /// [`EscalatedNegotiationMoveHashPayload`] (`RT2-27`).
+    pub fn compute_escalated_rationale_digest_blake3(
+        rationale: &str,
+    ) -> Result<CanonicalHex64, WebMcpGateError> {
+        let clean_rationale = sanitize_negotiation_text_with_classifier(
+            "advisor_move.rationale",
+            rationale,
+            &DeterministicHeuristicClassifier,
+        )?;
+        let digest = blake3::hash(clean_rationale.as_bytes()).to_hex().to_string();
+        CanonicalHex64::parse(&digest)
+    }
+
     /// Computes the canonical 64-char lowercase hex SHA-256 digest over an escalated advisor move
     /// (`negotiation_id`, `parent_proposal_hash`, `round`, `proposer_agent_id`, `proposer_role`,
-    /// `action`, `parameters`, and recomputed `governance_policy_hash`) bound into
-    /// [`DoaHitlApprovalTicket::proposal_hash_sha256`] (`RT-41`).
+    /// `action`, `parameters`, `sanitized_rationale_digest_blake3`, and recomputed
+    /// `governance_policy_hash`) bound into [`DoaHitlApprovalTicket::proposal_hash_sha256`]
+    /// (`RT-41`, `RT2-27`).
     pub fn compute_escalated_move_hash_sha256(
         &self,
         session: &NegotiationSession,
@@ -546,6 +587,8 @@ impl NegotiationArbiter {
             }
         })?;
         let policy_hash = self.governance_policy.compute_policy_jcs_blake3()?;
+        let rationale_digest =
+            Self::compute_escalated_rationale_digest_blake3(&advisor_move.rationale)?;
         let payload = EscalatedNegotiationMoveHashPayload {
             negotiation_id: &session.negotiation_id,
             parent_proposal_hash: session.last_proposal_hash.as_deref(),
@@ -554,6 +597,7 @@ impl NegotiationArbiter {
             proposer_role: self.batna.role,
             action: advisor_move.action,
             parameters: &advisor_move.proposed_parameters,
+            sanitized_rationale_digest_blake3: rationale_digest.as_str(),
             governance_policy_hash: &policy_hash,
         };
         jcs_sha256_hex(&payload)
@@ -944,6 +988,8 @@ impl NegotiationArbiter {
 
         if gov.required_tier.requires_hitl() {
             let params_hash = jcs_sha256_hex(&advisor_move.proposed_parameters)?;
+            let rationale_digest =
+                Self::compute_escalated_rationale_digest_blake3(&advisor_move.rationale)?;
             let proposal_hash_sha256 =
                 self.compute_escalated_move_hash_sha256(session, advisor_move)?;
             let role_label = gov.required_tier.as_role_str();
@@ -965,6 +1011,8 @@ impl NegotiationArbiter {
                         "discountBps": advisor_move.proposed_parameters.discount_bps,
                         "totalMinor": advisor_move.proposed_parameters.total_minor,
                         "currency": advisor_move.proposed_parameters.currency,
+                        "sanitizedRationale": clean_rationale,
+                        "rationaleDigestBlake3": rationale_digest.as_str(),
                         "parametersHashSha256": params_hash,
                         "proposalHashSha256": proposal_hash_sha256,
                         "governancePolicyHash": gov.policy_jcs_blake3,
@@ -975,6 +1023,7 @@ impl NegotiationArbiter {
                 metadata: Some(json!({
                     "requiredRole": role_label,
                     "proposalHashSha256": proposal_hash_sha256,
+                    "rationaleDigestBlake3": rationale_digest.as_str(),
                     "governancePolicyHash": gov.policy_jcs_blake3,
                 })),
                 extensions: vec![EXT_UCP_AP2_MANDATE.to_string(), EXT_AP2_A2A_V1.to_string()],

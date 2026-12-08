@@ -233,10 +233,10 @@ fn parameter_vector_checked_math_conservation_overflow_and_tamper_detection()
     let p = NegotiationParameterVector::compute_checked(
         "SKU-1", "Widget", "hardware", 5, 9_999, 1_250, 30, 7, 12, "USD", 250,
     )?;
-    // floor(9999 * 1250 / 10000) = 1249 -> net = 9999 - 1249 = 8750
-    assert_eq!(p.net_unit_price_minor, 8_750);
-    assert_eq!(p.subtotal_minor, 43_750);
-    assert_eq!(p.total_minor, 44_000);
+    // `RT2-32`: line-level u128 discount: floor(5 * 9999 * 1250 / 10000) = 6249 -> subtotal = 43746, net_unit = 8749
+    assert_eq!(p.net_unit_price_minor, 8_749);
+    assert_eq!(p.subtotal_minor, 43_746);
+    assert_eq!(p.total_minor, 43_996);
     assert!(p.net_unit_price_minor <= p.list_unit_price_minor);
     assert!(p.total_minor >= p.subtotal_minor);
     p.verify_checked_math()?;
@@ -3451,7 +3451,8 @@ fn rt26_rt28_sota08_gross_doa_monotonicity_retry_lockout_and_batna_non_interfere
         model,
         7_000,
         10_000,
-    )?;
+    )?
+    .with_concession_jitter_key([0xAA; 32]);
     let buyer_arb_2 = NegotiationArbiter::new(
         BatnaEnvelope {
             buyer_max_total_minor: Some(9_150),
@@ -3461,7 +3462,8 @@ fn rt26_rt28_sota08_gross_doa_monotonicity_retry_lockout_and_batna_non_interfere
         model,
         7_000,
         10_000,
-    )?;
+    )?
+    .with_concession_jitter_key([0xAA; 32]);
     let b_sess = NegotiationSession::new("neg-sota08-r1", "did:web:buyer", 300);
     let zero_disc_base = sample_params(1, 0, 30)?;
     let open_1 = buyer_arb_1.propose_deterministic_counter(&b_sess, None, &zero_disc_base)?;
@@ -4128,7 +4130,7 @@ fn rt41_enforces_signed_doa_hitl_approval_ticket_for_escalated_move_resume()
         ),
     );
 
-    // 1. Missing ticket (`None`) -> `GovernanceEscalationRequired { required_role: "director", .. }`.
+    // 1. Missing ticket (`None`) -> `GovernanceEscalationRequired` with opaque role (zero pre-ticket oracle, `RT2-09`).
     assert!(matches!(
         seller_arb.resume_hitl_escalated_move(
             &mut session,
@@ -4142,7 +4144,7 @@ fn rt41_enforces_signed_doa_hitl_approval_ticket_for_escalated_move_resume()
         Err(WebMcpGateError::GovernanceEscalationRequired {
             ref required_role,
             ..
-        }) if required_role == "director"
+        }) if required_role == "doa_hitl_approver"
     ));
 
     let move_hash = seller_arb.compute_escalated_move_hash_sha256(&session, &escalated_mv)?;
@@ -4410,6 +4412,711 @@ fn rt42_always_recomputes_full_policy_jcs_blake3_and_rejects_64char_hex_tamper()
         serde_json::to_value(&policy).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     spoofed_val["policyJcsBlake3"] = serde_json::Value::String("c".repeat(64));
     assert!(serde_json::from_value::<SalesGovernancePolicy>(spoofed_val).is_err());
+
+    Ok(())
+}
+
+// ============================================================================
+// Round-2 Hardening Tests (`RT2-03`, `RT2-07`, `RT2-09`, `RT2-10`, `RT2-26`,
+// `RT2-27`, `RT2-32`, `RT2-34`, `RT2-37`, `RT2-47`)
+// ============================================================================
+
+#[test]
+fn rt2_03_proposal_verify_signature_at_rejects_zero_and_expired_timestamps()
+-> Result<(), WebMcpGateError> {
+    let seller_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt203", "seller", &[0x51; 32]);
+    let policy = sample_seller_policy()?;
+    let mut proposal = NegotiationProposal {
+        negotiation_id: "neg-rt203".to_string(),
+        proposal_id: "neg-rt203-r1".to_string(),
+        parent_proposal_hash: None,
+        round: 1,
+        proposer_agent_id: "did:web:seller.example".to_string(),
+        proposer_role: NegotiationRole::Seller,
+        action: NegotiationAction::Offer,
+        parameters: sample_params(4, 500, 15)?,
+        sanitized_rationale: "Standard opening offer.".to_string(),
+        expires_at_unix: 1_750_000_600,
+        governance_policy_hash: policy.policy_jcs_blake3,
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    let expected_hash = proposal.sign_with(&seller_id)?;
+    let vk = seller_id.verifying_key_bytes();
+
+    // `now_unix == 0` fails closed.
+    assert!(matches!(
+        proposal.verify_signature_at(&vk, 0),
+        Err(WebMcpGateError::AttestationError(_))
+    ));
+    // Exact boundary `now_unix == expires_at_unix` fails closed (`>=` parity).
+    assert!(matches!(
+        proposal.verify_signature_at(&vk, 1_750_000_600),
+        Err(WebMcpGateError::AttestationError(_))
+    ));
+    assert!(matches!(
+        proposal.verify_signature_at(&vk, 1_750_000_601),
+        Err(WebMcpGateError::AttestationError(_))
+    ));
+    // Live timestamp `now_unix < expires_at_unix` succeeds.
+    assert_eq!(
+        proposal.verify_signature_at(&vk, 1_750_000_599)?,
+        expected_hash
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_09_rt2_27_doa_ticket_preverification_stateful_lockout_and_scoped_bindings()
+-> Result<(), WebMcpGateError> {
+    use crate::types::{CompanyId, PrincipalId};
+
+    let seed = [0x52_u8; 32];
+    let seller_agent =
+        Ed25519Identity::derive_scoped("webmcp-gate.neg.rt209", "seller-agent", &seed);
+    let dir_approver = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt209", "director", &seed)
+        .with_kid("doa-dir-r2");
+    let company_a = CompanyId::parse("acme-seller")?;
+    let company_b = CompanyId::parse("other-tenant")?;
+    let buyer_cp = PrincipalId::parse("did:web:buyer-a.example")?;
+    let wrong_cp = PrincipalId::parse("did:web:buyer-b.example")?;
+
+    let policy = sample_seller_policy()?
+        .with_director_approval_deal_minor(700_000)?
+        .with_cfo_approval_deal_minor(2_000_000)?;
+    let seller_arb = NegotiationArbiter::new(
+        sample_seller_batna(),
+        policy.clone(),
+        MultiAttributeUtilityModel::default(),
+        7_000,
+        10_000,
+    )?;
+
+    let mut legacy_trusted = BTreeMap::new();
+    legacy_trusted.insert(
+        dir_approver.kid().to_string(),
+        (DoaApprovalTier::Director, dir_approver.verifying_key_bytes()),
+    );
+    // Key-confusion entry where approver VK == agent VK must be rejected.
+    legacy_trusted.insert(
+        seller_agent.kid().to_string(),
+        (
+            DoaApprovalTier::CfoOrVpFinance,
+            seller_agent.verifying_key_bytes(),
+        ),
+    );
+
+    let now_unix = 1_750_001_000;
+    let mut sess_probe = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+
+    // 1. `RT2-09` Zero-oracle pre-verification: BOTH an admissible escalated move AND a move
+    //    violating private Seller BATNA (`discount 3000 bps` -> net 7000 < BATNA 7500) return
+    //    identical `GovernanceEscalationRequired` with `doa_ticket = None`!
+    let admissible_esc = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: sample_params(50, 1_500, 15)?,
+        rationale: "Enterprise strategic offer at 15% discount.".to_string(),
+    };
+    let batna_violating_probe = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: sample_params(50, 3_000, 15)?,
+        rationale: "Probing private BATNA floor at 30% discount.".to_string(),
+    };
+    let err_ok_batna = seller_arb.resume_hitl_escalated_move(
+        &mut sess_probe,
+        &admissible_esc,
+        None,
+        &legacy_trusted,
+        &seller_agent,
+        now_unix,
+        None,
+    );
+    let err_bad_batna = seller_arb.resume_hitl_escalated_move(
+        &mut sess_probe,
+        &batna_violating_probe,
+        None,
+        &legacy_trusted,
+        &seller_agent,
+        now_unix,
+        None,
+    );
+    assert!(matches!(
+        err_ok_batna,
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+    assert!(matches!(
+        err_bad_batna,
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 2. `RT2-27` Key separation: ticket signed by `seller_agent` (approver_vk == agent_vk) rejected!
+    let move_hash = seller_arb.compute_escalated_move_hash_sha256(&sess_probe, &admissible_esc)?;
+    let self_signed_ticket = DoaHitlApprovalTicket::seal_and_sign(
+        "tkt-self-signed",
+        &sess_probe.negotiation_id,
+        1,
+        &move_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::Director,
+        now_unix - 10,
+        now_unix + 300,
+        &seller_agent,
+    )?;
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess_probe,
+            &admissible_esc,
+            Some(&self_signed_ticket),
+            &legacy_trusted,
+            &seller_agent,
+            now_unix,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 3. `RT2-27` Post-approval rationale swap rejected via `proposal_hash_sha256` & `rationale_digest_blake3`!
+    let rat_digest =
+        NegotiationArbiter::compute_escalated_rationale_digest_blake3(&admissible_esc.rationale)?;
+    let scoped_ticket = DoaHitlApprovalTicket::seal_and_sign_scoped(
+        "tkt-scoped-1",
+        &sess_probe.negotiation_id,
+        1,
+        &move_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::Director,
+        &buyer_cp,
+        1_500,
+        admissible_esc.proposed_parameters.total_minor,
+        &rat_digest,
+        now_unix - 10,
+        now_unix + 300,
+        &dir_approver,
+    )?;
+
+    let mut swapped_rationale_move = admissible_esc.clone();
+    swapped_rationale_move.rationale = "Swapped post-approval rationale with hidden terms.".to_string();
+    let mut scoped_approvers = BTreeMap::new();
+    scoped_approvers.insert(
+        dir_approver.kid().to_string(),
+        DoaApproverKeyRecord {
+            approver_kid: dir_approver.kid().to_string(),
+            company_id: company_a.clone(),
+            allowed_policy_ids: BTreeSet::from([policy.policy_id.clone()]),
+            max_tier: DoaApprovalTier::Director,
+            verifying_key: dir_approver.verifying_key_bytes(),
+        },
+    );
+    let mut spent_tickets = SpentDoaTicketLedger::new();
+
+    // Swapped rationale -> rejected!
+    let mut sess_swap = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move_verified(
+            &mut sess_swap,
+            &swapped_rationale_move,
+            &scoped_ticket,
+            &company_a,
+            Some(&buyer_cp),
+            &scoped_approvers,
+            &mut spent_tickets,
+            &seller_agent,
+            now_unix,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // Wrong counterparty -> rejected!
+    let mut sess_cp = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move_verified(
+            &mut sess_cp,
+            &admissible_esc,
+            &scoped_ticket,
+            &company_a,
+            Some(&wrong_cp),
+            &scoped_approvers,
+            &mut spent_tickets,
+            &seller_agent,
+            now_unix,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // Wrong tenant company_id -> rejected!
+    let mut sess_co = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move_verified(
+            &mut sess_co,
+            &admissible_esc,
+            &scoped_ticket,
+            &company_b,
+            Some(&buyer_cp),
+            &scoped_approvers,
+            &mut spent_tickets,
+            &seller_agent,
+            now_unix,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // `now_unix == 0` -> rejected!
+    assert!(
+        seller_arb
+            .resume_hitl_escalated_move_verified(
+                &mut sess_co,
+                &admissible_esc,
+                &scoped_ticket,
+                &company_a,
+                Some(&buyer_cp),
+                &scoped_approvers,
+                &mut spent_tickets,
+                &seller_agent,
+                0,
+                None,
+            )
+            .is_err()
+    );
+
+    // Valid scoped resume succeeds once!
+    let mut sess_ok = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+    let signed = seller_arb.resume_hitl_escalated_move_verified(
+        &mut sess_ok,
+        &admissible_esc,
+        &scoped_ticket,
+        &company_a,
+        Some(&buyer_cp),
+        &scoped_approvers,
+        &mut spent_tickets,
+        &seller_agent,
+        now_unix,
+        None,
+    )?;
+    signed.verify_signature_at(&seller_agent.verifying_key_bytes(), now_unix)?;
+
+    // 4. `RT2-27` Non-evicting `SpentDoaTicketLedger` blocks replay even on a FRESH session!
+    let mut sess_fresh_replay = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move_verified(
+            &mut sess_fresh_replay,
+            &admissible_esc,
+            &scoped_ticket,
+            &company_a,
+            Some(&buyer_cp),
+            &scoped_approvers,
+            &mut spent_tickets,
+            &seller_agent,
+            now_unix + 5,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 5. `RT2-09` Stateful retry lockout: > 3 failed attempts lock `SessionLifecycle::WalkedAway`!
+    let mut sess_lock = NegotiationSession::new("neg-rt209-oracle", "did:web:seller", 600);
+    for _ in 0..=MAX_ADVISOR_RETRIES_PER_ROUND {
+        let _ = seller_arb.resume_hitl_escalated_move_verified(
+            &mut sess_lock,
+            &swapped_rationale_move,
+            &scoped_ticket,
+            &company_a,
+            Some(&buyer_cp),
+            &scoped_approvers,
+            &mut spent_tickets,
+            &seller_agent,
+            now_unix,
+            None,
+        );
+    }
+    assert_eq!(sess_lock.lifecycle, SessionLifecycle::WalkedAway);
+
+    // 6. `RT2-09` Autonomous-tier move rejected inside `resume_hitl_escalated_move_verified`!
+    let mut sess_auto = NegotiationSession::new("neg-rt209-auto", "did:web:seller", 600);
+    let auto_move = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: sample_params(4, 500, 15)?,
+        rationale: "Small autonomous offer.".to_string(),
+    };
+    let auto_hash = seller_arb.compute_escalated_move_hash_sha256(&sess_auto, &auto_move)?;
+    let auto_rat_digest =
+        NegotiationArbiter::compute_escalated_rationale_digest_blake3(&auto_move.rationale)?;
+    let auto_ticket = DoaHitlApprovalTicket::seal_and_sign_scoped(
+        "tkt-auto-reject",
+        &sess_auto.negotiation_id,
+        1,
+        &auto_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::Director,
+        &buyer_cp,
+        500,
+        auto_move.proposed_parameters.total_minor,
+        &auto_rat_digest,
+        now_unix - 10,
+        now_unix + 300,
+        &dir_approver,
+    )?;
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move_verified(
+            &mut sess_auto,
+            &auto_move,
+            &auto_ticket,
+            &company_a,
+            Some(&buyer_cp),
+            &scoped_approvers,
+            &mut spent_tickets,
+            &seller_agent,
+            now_unix,
+            None,
+        ),
+        Err(WebMcpGateError::NegotiationPolicyViolation { .. })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn rt2_10_rt2_37_spent_deal_ledger_nonzero_now_and_bilateral_checked_expiry()
+-> Result<(), WebMcpGateError> {
+    use crate::types::{CanonicalHex64, CanonicalOrigin, PrincipalId};
+
+    let seller_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt210", "seller", &[0x53; 32])
+        .with_kid("vk:seller:rt210");
+    let buyer_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt210", "buyer", &[0x54; 32])
+        .with_kid("vk:buyer:rt210");
+    let policy = sample_seller_policy()?;
+    let now_unix = 1_750_002_000_u64;
+    let exp_unix = now_unix + 600;
+
+    // 1. `SpentDealLedger::record_spent` rejects `now_unix == 0` fail-closed (`RT2-10`).
+    let mut ledger = SpentDealLedger::new();
+    assert!(ledger.record_spent("neg-zero", &"a".repeat(64), 0).is_err());
+
+    let params = sample_params(4, 500, 15)?;
+    let mut offer = NegotiationProposal {
+        negotiation_id: "neg-rt210".to_string(),
+        proposal_id: "neg-rt210-r1".to_string(),
+        parent_proposal_hash: None,
+        round: 1,
+        proposer_agent_id: "did:web:seller.example".to_string(),
+        proposer_role: NegotiationRole::Seller,
+        action: NegotiationAction::Offer,
+        parameters: params.clone(),
+        sanitized_rationale: "Offer for 4 units.".to_string(),
+        expires_at_unix: exp_unix,
+        governance_policy_hash: policy.policy_jcs_blake3.clone(),
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    let offer_hash = offer.sign_with(&seller_id)?;
+    let mut accept = NegotiationProposal {
+        negotiation_id: "neg-rt210".to_string(),
+        proposal_id: "neg-rt210-r2".to_string(),
+        parent_proposal_hash: Some(offer_hash),
+        round: 2,
+        proposer_agent_id: "did:web:buyer.example".to_string(),
+        proposer_role: NegotiationRole::Buyer,
+        action: NegotiationAction::Accept,
+        parameters: params,
+        sanitized_rationale: "Accepting offer.".to_string(),
+        expires_at_unix: exp_unix,
+        governance_policy_hash: policy.policy_jcs_blake3.clone(),
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    let accept_hash = accept.sign_with(&buyer_id)?;
+
+    // 2. `VerifiedBilateralDeal::verify` rejects `now_unix == 0` AND exact boundary `now_unix == exp_unix` (`RT2-10`, `RT2-37`).
+    assert!(
+        VerifiedBilateralDeal::verify(
+            &offer,
+            &accept,
+            &seller_id.verifying_key_bytes(),
+            &buyer_id.verifying_key_bytes(),
+            &policy.policy_jcs_blake3,
+            0,
+            &ledger,
+        )
+        .is_err()
+    );
+    assert!(
+        VerifiedBilateralDeal::verify(
+            &offer,
+            &accept,
+            &seller_id.verifying_key_bytes(),
+            &buyer_id.verifying_key_bytes(),
+            &policy.policy_jcs_blake3,
+            exp_unix,
+            &ledger,
+        )
+        .is_err()
+    );
+
+    let deal = VerifiedBilateralDeal::verify(
+        &offer,
+        &accept,
+        &seller_id.verifying_key_bytes(),
+        &buyer_id.verifying_key_bytes(),
+        &policy.policy_jcs_blake3,
+        now_unix,
+        &ledger,
+    )?;
+    assert_eq!(deal.verified_at_unix(), now_unix);
+
+    // 3. `compile_merchant_cart_draft` records spent deal with `deal.verified_at_unix()` (NOT `0`!),
+    //    so replay at realistic `now_unix + 10` is blocked!
+    let intent_hex = CanonicalHex64::parse(&"b".repeat(64))?;
+    let merchant_pid = PrincipalId::parse("merchant-rt210")?;
+    let origin = CanonicalOrigin::parse("https://merchant.example")?;
+    let draft = compile_merchant_cart_draft(
+        &deal,
+        &intent_hex,
+        &merchant_pid,
+        &origin,
+        buyer_id.kid(),
+        exp_unix,
+        &seller_id,
+        &mut ledger,
+    )?;
+    assert!(ledger.is_spent_at(&accept_hash, now_unix + 10));
+    assert!(ledger.is_negotiation_spent_at("neg-rt210", now_unix + 10));
+    // Double-compile blocked!
+    assert!(matches!(
+        compile_merchant_cart_draft(
+            &deal,
+            &intent_hex,
+            &merchant_pid,
+            &origin,
+            buyer_id.kid(),
+            exp_unix,
+            &seller_id,
+            &mut ledger,
+        ),
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    ));
+    // `buyer_countersign_cart_draft` rejects `now_unix == 0`.
+    assert!(
+        buyer_countersign_cart_draft(
+            draft.clone(),
+            &deal,
+            &seller_id.verifying_key_bytes(),
+            &buyer_id,
+            0,
+        )
+        .is_err()
+    );
+    let _signed_cart = buyer_countersign_cart_draft(
+        draft,
+        &deal,
+        &seller_id.verifying_key_bytes(),
+        &buyer_id,
+        now_unix + 5,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn rt2_26_behavioral_dp_prequantization_buyer_r1_fix_and_csprng_jitter_key()
+-> Result<(), WebMcpGateError> {
+    let policy = sample_seller_policy()?;
+    let batna = sample_seller_batna();
+    let model = MultiAttributeUtilityModel::default();
+
+    // 1. CSPRNG jitter key: two identical `NegotiationArbiter::new` calls must not share the same key!
+    let arb1 = NegotiationArbiter::new(batna.clone(), policy.clone(), model, 7_000, 10_000)?;
+    let arb2 = NegotiationArbiter::new(batna, policy.clone(), model, 7_000, 10_000)?;
+    assert_ne!(
+        arb1, arb2,
+        "CSPRNG concession jitter keys must differ across fresh arbiters (RT2-26)"
+    );
+
+    // 2. Seller with off-grid private floor (`seller_min_unit_price_minor = 8_737` on 10_000 list ->
+    //    `max_discount_for_floor = 1_263 bps`, NOT a multiple of 25 bps):
+    //    Seller MUST never emit `1_263` or any off-grid discount, and walks away cleanly once `1_250` is reached!
+    let mut offgrid_seller_batna = sample_seller_batna();
+    offgrid_seller_batna.seller_min_unit_price_minor = Some(8_737);
+    offgrid_seller_batna.max_concession_per_round_bps = 500;
+    offgrid_seller_batna.concession_decay_bps = 0;
+    offgrid_seller_batna.min_concession_step_bps = 100;
+    let seller_arb = NegotiationArbiter::new(
+        offgrid_seller_batna,
+        policy.clone(),
+        model,
+        7_000,
+        10_000,
+    )?
+    .with_concession_jitter_key([0x77; 32]);
+
+    let mut sess = NegotiationSession::new("neg-rt226-seller", "did:web:seller", 600);
+    let base = sample_params(4, 1_100, 15)?;
+    let r1 = seller_arb.propose_deterministic_counter(&sess, None, &base)?;
+    assert_eq!(r1.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS, 0);
+    assert!(r1.proposed_parameters.discount_bps <= 1_250);
+
+    // Simulate Seller already at `1_250 bps` (the highest 25-bps grid point below off-grid `1_263`):
+    sess.current_round = 2;
+    sess.last_self_parameters = Some(sample_params(4, 1_250, 15)?);
+    let terminal = seller_arb.propose_deterministic_counter(&sess, None, &base)?;
+    assert_eq!(
+        terminal.action,
+        NegotiationAction::RejectWalkaway,
+        "Seller must walk away cleanly instead of snapping to off-grid 1263 bps (RT2-26)"
+    );
+
+    // 3. Buyer with off-grid private BATNA (`buyer_max_total_minor = 34_948` for qty 4 -> max_net_unit 8_737 ->
+    //    `min_discount_for_batna = 1_263 bps`, pre-quantized UP to `1_275 bps`):
+    //    Buyer Round 1 must stay on `25 bps` grid, >= 1_275, and NOT collapse to `upper_cap` when
+    //    `anchor_low_minor` yields a lower admissible public target!
+    let mut offgrid_buyer_batna = sample_buyer_batna();
+    offgrid_buyer_batna.buyer_max_total_minor = Some(34_948);
+    let buyer_policy = sample_buyer_policy()?;
+    let buyer_arb = NegotiationArbiter::new(
+        offgrid_buyer_batna,
+        buyer_policy,
+        model,
+        8_500, // public_anchor_disc = 1_500 bps (< upper_cap 2_000 bps, >= min_discount_q 1_275 bps)
+        10_000,
+    )?
+    .with_concession_jitter_key([0x88; 32]);
+    let b_sess = NegotiationSession::new("neg-rt226-buyer", "did:web:buyer", 600);
+    let b_base = sample_params(4, 0, 30)?;
+    let b_r1 = buyer_arb.propose_deterministic_counter(&b_sess, None, &b_base)?;
+    assert_eq!(b_r1.action, NegotiationAction::Offer);
+    assert_eq!(b_r1.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS, 0);
+    assert!(b_r1.proposed_parameters.discount_bps >= 1_275);
+    assert!(
+        b_r1.proposed_parameters.discount_bps <= 1_500,
+        "Buyer R1 must respect public_anchor_disc.min(upper_cap_q), got {}",
+        b_r1.proposed_parameters.discount_bps
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_34_buyer_role_skips_seller_gaap_and_enforces_kernel_concession_decay()
+-> Result<(), WebMcpGateError> {
+    let buyer_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt234", "buyer", &[0x55; 32]);
+    let mut buyer_policy = sample_buyer_policy()?;
+    // Set a Seller GAAP floor (`unit_cost = 9_500`, `min_margin = 500 bps` -> min_net = 10_000)
+    // that would reject a 10% discount if mistakenly applied to a `Buyer` role!
+    buyer_policy.gross_margin_floor = GrossMarginFloor {
+        unit_cost_basis_minor: 9_500,
+        min_margin_bps: 500,
+    };
+    buyer_policy.policy_jcs_blake3 = buyer_policy.compute_policy_jcs_blake3()?;
+
+    let buyer_arb = NegotiationArbiter::new(
+        sample_buyer_batna(),
+        buyer_policy,
+        MultiAttributeUtilityModel::default(),
+        7_000,
+        10_000,
+    )?;
+    let sess = NegotiationSession::new("neg-rt234-buyer", "did:web:buyer", 600);
+    let mv = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: sample_params(4, 1_000, 30)?,
+        rationale: "Buyer opening offer at 10% discount.".to_string(),
+    };
+    // Buyer move witness must NOT fail due to Seller GAAP floor (`RT2-34`).
+    let witness = buyer_arb.mint_negotiation_move_witness(&sess, &mv, 1, 6)?;
+    assert_eq!(witness.round(), 1);
+    let _ = buyer_id;
+    Ok(())
+}
+
+#[test]
+fn rt2_07_rt2_32_rt2_47_outbound_dlp_entity_escape_combining_marks_kwd_margins_and_u128_discount()
+-> Result<(), WebMcpGateError> {
+    // 1. `RT2-07`: Inbound spotlighting escapes `&` in numeric HTML entities while preserving `&lt;`/`&gt;`.
+    let wrapped = sanitize_inbound_counterparty_rationale(
+        "counterparty.rationale",
+        "Counter-offer <ok> ref &#56;&#53;&#48;&#48;.",
+    )?;
+    assert!(wrapped.contains("&lt;ok&gt;"));
+    assert!(wrapped.contains("&amp;#56;&amp;#53;&amp;#48;&amp;#48;"));
+
+    // 2. `RT2-32`: `u128` line-level discount eliminates per-unit truncation bias on 0-decimal JPY.
+    let jpy = NegotiationParameterVector::compute_checked(
+        "SKU-JPY", "Hardware", "hardware", 3, 335, 1_000, 15, 7, 12, "JPY", 0,
+    )?;
+    // list_subtotal = 3 * 335 = 1005; line_discount = floor(1005 * 1000 / 10000) = 100 -> subtotal = 905!
+    assert_eq!(jpy.subtotal_minor, 905);
+    assert_eq!(jpy.total_minor, 905);
+
+    // 3. `RT2-07` & `RT2-47`: Outbound DLP blocks entity-encoded BATNA, combining marks, `#`,
+    //    `net`, `%`, `units`, `kwd`, fractional/word/ratio margins, pre-tax net, and GAAP total.
+    let mut seller_batna = sample_seller_batna();
+    seller_batna.seller_min_unit_price_minor = Some(8_500);
+    let mut policy = sample_seller_policy()?;
+    policy.gross_margin_floor = GrossMarginFloor {
+        unit_cost_basis_minor: 6_000,
+        min_margin_bps: 2_500, // min_net_gaap = 8_000; qty 2 + tax 100 -> gaap_total = 16_100
+    };
+    policy.policy_jcs_blake3 = policy.compute_policy_jcs_blake3()?;
+
+    for leak_text in [
+        "Price code &#56;&#53;&#48;&#48;.",
+        "Overlay 8\u{0336}5\u{0336}0\u{0336}0\u{0336} target.",
+        "Ticket #8500 approved.",
+        "Settle net 8500 today.",
+        "Target 8500% adjustment.",
+        "Ship 8500 units now.",
+        "Quote is 8500kwd.",
+        "We need 1/4 margin on this deal.",
+        "We need quarter margin on this deal.",
+        "We need twenty-five percent margin.",
+        "Total floor is 16100 with tax.",
+    ] {
+        assert!(
+            scan_outbound_for_reservation_leakage_with_governance(
+                "advisor_move.rationale",
+                leak_text,
+                &seller_batna,
+                Some(&policy),
+                Some((2, 100)),
+                None,
+            )
+            .is_err(),
+            "outbound DLP must block RT2-07/RT2-47 vector: {leak_text:?}"
+        );
+    }
+
+    // Fractional margin `25.5%` (`2_550 bps`):
+    let mut frac_policy = sample_seller_policy()?;
+    frac_policy.gross_margin_floor = GrossMarginFloor {
+        unit_cost_basis_minor: 6_000,
+        min_margin_bps: 2_550,
+    };
+    frac_policy.policy_jcs_blake3 = frac_policy.compute_policy_jcs_blake3()?;
+    assert!(
+        scan_outbound_for_reservation_leakage_with_governance(
+            "advisor_move.rationale",
+            "Target 25.5% margin for approval.",
+            &seller_batna,
+            Some(&frac_policy),
+            None,
+            None,
+        )
+        .is_err()
+    );
+
+    // Pre-tax net (`buyer_max_total - tax`) even when `qty == 1 && tax > 0`:
+    let mut buyer_batna = sample_buyer_batna();
+    buyer_batna.buyer_max_total_minor = Some(10_500);
+    assert!(
+        scan_outbound_for_reservation_leakage_with_governance(
+            "advisor_move.rationale",
+            "Pre-tax figure is 10000.",
+            &buyer_batna,
+            None,
+            Some((1, 500)),
+            None,
+        )
+        .is_err()
+    );
 
     Ok(())
 }
