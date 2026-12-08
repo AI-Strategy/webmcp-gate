@@ -1,7 +1,8 @@
 //! KYA (`KnowYourAgent`) Principal Binding, ERC-8004-Compatible Receipt-Backed Buyer & Seller
-//! Reputation Ledger, Gate-Signed Security Slashing, Anti-Sybil Pairwise Dampening, Circular
-//! Wash-Trading Cycle Detection, and Dynamic Commerce Policy Gates (`RT-05`, `RT-06`, `RT-29`,
-//! `RT-30`, `SOTA-01`).
+//! Reputation Ledger, Dual-Signed Epoch Transfers, Gate-Signed Security Slashing, Anti-Sybil
+//! Pairwise Dampening, Time-Windowed Micro-USD `2 <= k <= 6` Flow-Conserving Wash-Trading Cycle
+//! Detection, Anduin / TraceRank Dinic Max-Flow Min-Cut Sybil Trust Bounding, and Dynamic Commerce
+//! Policy Gates (`RT-05`, `RT-06`, `RT-29`, `RT-30`, `RT-40`, `SOTA-01`, `SOTA-12`).
 //!
 //! # Architectural Rationale & Decision Record (`v0.3.0` -> `v0.4.0`)
 //! - **Rule #1 — Gate-Signed Production Receipt & Registered KYA Attestor (`RT-05`, `RT-30`):**
@@ -12,7 +13,8 @@
 //!   Ed25519 verifying key with explicit JOSE `typ` [`JwsArtifactTyp::WebMcpAuditReceipt`]
 //!   (rejecting `WebMcpSimulationReceipt` and unsigned/forged JWS), recomputes the exact 14-field
 //!   canonical AP2 settlement `audit_payload` JSON (`payload_sha256` + `payload_blake3`) and
-//!   `transaction_id == BASE64URL_NO_PAD(hex_decode(checkout_hash_sha256))`, requires the attestor
+//!   `transaction_id == BASE64URL_NO_PAD(hex_decode(checkout_hash_sha256))`, enforces
+//!   `attestation.issued_at_unix >= receipt.audit_receipt.issued_at_unix`, requires the attestor
 //!   to be a registered, non-revoked, non-quarantined KYA principal from a **distinct**
 //!   [`CompanyId`] (`subject_company != attestor_company`), pins `attestor_vk` to the registered
 //!   KYA public key, and verifies the attestation signature with
@@ -28,6 +30,15 @@
 //!   boundary validates agent/merchant IDs via [`PrincipalId::parse`], company IDs via
 //!   [`CompanyId::parse`], and currencies via [`CurrencyCode::from_registry`] without silent
 //!   trimming or case folding.
+//! - **1:1 Verifying-Key Uniqueness, Multi-Index Revocations & Dual-Signed Epoch Transfers (`RT-29`):**
+//!   Global 1:1 `[u8; 32]` Ed25519 verifying-key uniqueness prevents key-sharing aliases from
+//!   evading pairwise Sybil dampening, while [`RevokedAgentRegistry`] indexes revocations across
+//!   `(PrincipalId, [u8; 32], Option<CompanyId>)`. Ownership transfers via
+//!   [`OwnerEpochTransferProof`] (`JwsArtifactTyp::Erc8004EpochTransfer`, dual-signed by both
+//!   `old_vk` and `new_vk`) and [`ReputationLedger::transfer_principal_owner`] reject quarantined
+//!   or revoked principals, reset `kya_tier` to [`KyaVerificationTier::Unverified`], isolate prior
+//!   positive score boosts, and carry forward all negative ratings, `DisputeLost`/`SlaBreach`
+//!   penalties, and wash-trading flags across epochs so bad debt can never be laundered.
 //! - **Anti-Reputation-Armor, Gate-Only Quarantine Slashes & Tag Deduplication (`RT-29`):**
 //!   Counterparty [`ReputationAttestation`]s are strictly forbidden from carrying
 //!   `SecurityViolation*` quarantine tags (preventing `$0.01` rival quarantine DoS); quarantine
@@ -36,12 +47,22 @@
 //!   `trusted_gate_verifying_keys` with [`JwsArtifactTyp::WebMcpSecuritySlash`]. Attestation tags
 //!   are deduplicated into a `BTreeSet` prior to scoring, and
 //!   [`crate::verified_kernel::compute_bounded_reputation_score`] clamps
-//!   `(base_prior + positive_points).min(100)` **before** subtracting penalties while enforcing
-//!   unconditional `quarantined = true, score = 0` dominance (`TrustGateDecision::HardBlocked`) on
-//!   any gate security slash across all `principal_owner_epoch`s.
+//!   `(base_prior + flow_bounded_positive).min(100)` **before** subtracting penalties while
+//!   enforcing unconditional `quarantined = true, score = 0` dominance (`TrustGateDecision::HardBlocked`)
+//!   on any gate security slash across all `principal_owner_epoch`s.
+//! - **Time-Windowed Micro-USD `2 <= k <= 6` Flow Wash Detector & `SOTA-12` Dinic Max-Flow Cap:**
+//!   Settlements below [`MIN_TRUST_SETTLEMENT_MICRO_USD`] (`$10.00` = `10_000_000` micro-USD) yield
+//!   zero positive score gain, zero counterparty diversity, and zero trust-flow capacity. Parallel
+//!   edges `(A -> B)` are aggregated over rolling `30d` (`2_592_000s`) windows in normalized
+//!   micro-USD (unifying 1:1 pegged `USD` and `USDC`), and bounded depth-limited DFS flags simple
+//!   cycles `2 <= k <= 6` conserving flow within `25%` (`min_flow * 10_000 >= max_flow * 7_500`).
+//!   Finally, [`ReputationLedger::compute_max_flow_trust_cap`] solves a deterministic `BTreeMap`
+//!   **Dinic Max-Flow Min-Cut** over the non-wash settlement payment graph rooted at verified KYA
+//!   anchors, ensuring unanchored sockpuppet clusters earn **`0`** positive reputation gain above
+//!   their base prior (`arXiv:2611.05586`, Anduin / TraceRank).
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 
 use ed25519_dalek::VerifyingKey;
@@ -67,6 +88,9 @@ use crate::yaml_safe::GovernanceYamlRules;
 /// JOSE `typ` header emitted on [`ReputationAttestation`] detached Ed25519 JWS signatures.
 pub const REPUTATION_ATTESTATION_JWS_TYP: &str = "erc8004-reputation+jws";
 
+/// JOSE `typ` header emitted on dual-signed [`OwnerEpochTransferProof`] detached Ed25519 JWS signatures.
+pub const EPOCH_TRANSFER_JWS_TYP: &str = "erc8004-epoch-transfer+jws";
+
 /// JOSE `typ` header emitted on gate-signed [`SignedSecuritySlash`] detached Ed25519 JWS signatures.
 pub const SECURITY_SLASH_JWS_TYP: &str = "webmcp-security-slash+jws";
 
@@ -76,13 +100,47 @@ pub const MAX_RATING_BPS: u16 = 10_000;
 /// Neutral `rating_bps` midpoint (`5_000` = `50.00%`); ratings above add score, below subtract.
 pub const NEUTRAL_RATING_BPS: u16 = 5_000;
 
+/// Minimum normalized settlement value (`$10.00` = `10_000_000` micro-USD = `1_000` minor USD cents)
+/// required to earn positive score points, counterparty diversity, or Dinic trust flow (`RT-29`, `SOTA-12`).
+pub const MIN_TRUST_SETTLEMENT_MICRO_USD: u128 = 10_000_000;
+
+/// Rolling `30d` (`2_592_000s`) time window used for parallel split-edge flow aggregation in `k <= 6`
+/// wash-trading cycle detection and Dinic settlement trust flow (`RT-29`, `SOTA-12`).
+pub const WASH_ROLLING_WINDOW_SECS: u64 = 2_592_000;
+
+/// Maximum simple-cycle length (`2 <= k <= 6`) inspected by the bounded depth-limited wash detector (`RT-29`).
+pub const MAX_WASH_CYCLE_LEN: usize = 6;
+
+/// Micro-USD trust flow scaling unit (`1_000_000` micro-USD = `$1.00` per `1` reputation score point
+/// above `base_prior_score()`, gated by [`MIN_TRUST_SETTLEMENT_MICRO_USD`], `SOTA-12`).
+pub const FLOW_PER_POINT_USD_MICRO: u128 = 1_000_000;
+
+/// Maximum Dinic trust-flow capacity transmitted across any single `(from_company, to_company)` pair
+/// (`25_000_000` micro-USD = `25` score points, `SOTA-12`).
+pub const MAX_COMPANY_PAIR_FLOW_MICRO_USD: u128 = 25_000_000;
+
+/// Maximum freshness TTL (`86_400s` = `24h`) permitted on a dual-signed [`OwnerEpochTransferProof`].
+pub const MAX_EPOCH_TRANSFER_PROOF_TTL_SECS: u64 = 86_400;
+
 /// Integer scaling denominator converting accumulated `(rating_delta * weight_pct * 2)` to score points.
 /// At `rating_bps = 10_000` and `weight_pct = 100`, `(5_000 * 100 * 2) / 100_000 = 10` points.
 const SCORE_UNIT_SCALE: i64 = 100_000;
 
 /// Wash-trading 2-node reciprocal amount similarity numerator (`8_000 / 10_000 = 80%`).
+#[cfg(test)]
 const WASH_TRADING_SIMILARITY_MIN_BPS: u128 = 8_000;
+#[cfg(test)]
 const WASH_TRADING_SIMILARITY_DENOM_BPS: u128 = 10_000;
+
+/// Flow-conserving `2 <= k <= 6` cycle tolerance (`7_500 / 10_000 = 75%`, within 25% conservation).
+const WASH_FLOW_CONSERVATION_MIN_BPS: u128 = 7_500;
+const WASH_FLOW_CONSERVATION_DENOM_BPS: u128 = 10_000;
+
+/// Hard step ceiling bounding depth-limited `k <= 6` wash DFS work per window (`RT-35`).
+const MAX_WASH_DFS_STEPS: usize = 8_192;
+
+/// Maximum distinct incident rolling-window endpoints evaluated per agent (`RT-35`).
+const MAX_WASH_WINDOW_ANCHORS: usize = 24;
 
 /// Asymmetric integrity penalties (score points deducted in `0..=100` space).
 const PENALTY_SECURITY_VIOLATION: i64 = 45;
@@ -225,6 +283,7 @@ pub const fn pairwise_sybil_weight_pct(occurrence: u64) -> i64 {
 
 /// Returns `true` when two positive settlement amounts are within `20%` of each other
 /// (`min / max >= 80%`) using exact `u128` integer multiplication.
+#[cfg(test)]
 #[must_use]
 const fn amounts_within_wash_tolerance(a: u64, b: u64) -> bool {
     let min_v = if a < b { a } else { b };
@@ -236,7 +295,56 @@ const fn amounts_within_wash_tolerance(a: u64, b: u64) -> bool {
         >= (max_v as u128) * WASH_TRADING_SIMILARITY_MIN_BPS
 }
 
-/// Canonicalizes a 2-node or 3-node directed cycle by rotating so the lexicographically smallest
+/// Returns `true` when minimum and maximum cycle edge flows satisfy 25% flow conservation
+/// (`min_edge_flow * 10_000 >= max_edge_flow * 7_500`) without overflow (`RT-29`).
+#[must_use]
+pub const fn flows_within_conservation_tolerance(min_edge_flow: u128, max_edge_flow: u128) -> bool {
+    if min_edge_flow == 0 || max_edge_flow == 0 || min_edge_flow > max_edge_flow {
+        return false;
+    }
+    min_edge_flow.saturating_mul(WASH_FLOW_CONSERVATION_DENOM_BPS)
+        >= max_edge_flow.saturating_mul(WASH_FLOW_CONSERVATION_MIN_BPS)
+}
+
+/// Normalizes a minor-unit settlement amount into exact `u128` micro-USD equivalents (`10^-6 USD`)
+/// without floating-point arithmetic (`RT-29`, `SOTA-12`):
+/// - `USD` (`2` decimals): `* 10_000` (`1_000` cents = `$10.00` -> `10_000_000` micro-USD)
+/// - `USDC` (`6` decimals): `* 1` (`10_000_000` micro-USDC = `$10.00` -> `10_000_000` micro-USD)
+/// - Non-USD fiat (`EUR`, `GBP`, `JPY`, `KWD`): converted deterministically via fixed integer factors.
+#[must_use]
+pub const fn settlement_to_micro_usd(amount_minor: u64, currency: CurrencyCode) -> u128 {
+    let amt = amount_minor as u128;
+    match currency {
+        CurrencyCode::USD => amt * 10_000,
+        CurrencyCode::USDC => amt,
+        CurrencyCode::EUR => amt * 10_800,
+        CurrencyCode::GBP => amt * 12_500,
+        CurrencyCode::JPY => amt * 6_700,
+        CurrencyCode::KWD => amt * 3_250,
+    }
+}
+
+/// Equivalence bucket grouping 1:1 USD-pegged rails (`USD` + `USDC`) into a unified micro-USD
+/// flow graph so cross-currency `USD <-> USDC` wash rings cannot evade detection (`RT-29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WashCurrencyBucket {
+    UsdPegged,
+    NonUsdFiat(CurrencyCode),
+}
+
+impl WashCurrencyBucket {
+    #[must_use]
+    const fn from_currency(code: CurrencyCode) -> Self {
+        match code {
+            CurrencyCode::USD | CurrencyCode::USDC => Self::UsdPegged,
+            CurrencyCode::EUR | CurrencyCode::GBP | CurrencyCode::JPY | CurrencyCode::KWD => {
+                Self::NonUsdFiat(code)
+            }
+        }
+    }
+}
+
+/// Canonicalizes a `2 <= k <= 6` directed cycle by rotating so the lexicographically smallest
 /// agent identifier is first, appending the start node at the end to close the loop.
 fn canonicalize_cycle(nodes: &[&str]) -> Vec<String> {
     if nodes.is_empty() {
@@ -303,7 +411,22 @@ impl KyaVerificationTier {
     pub const fn is_verified(self) -> bool {
         !matches!(self, Self::Unverified)
     }
+
+    /// Returns the Dinic super-source (`S -> anchor_company`) trust-flow capacity in micro-USD
+    /// assigned to a verified, non-revoked, non-quarantined, non-wash KYA anchor (`SOTA-12`).
+    #[must_use]
+    pub const fn anchor_flow_capacity_micro_usd(self) -> u128 {
+        match self {
+            Self::Unverified => 0,
+            Self::DomainVerifiedDidWeb => 20 * FLOW_PER_POINT_USD_MICRO,
+            Self::VerifiedEnterpriseKyb => 45 * FLOW_PER_POINT_USD_MICRO,
+            Self::NetworkTokenizedTap => 65 * FLOW_PER_POINT_USD_MICRO,
+        }
+    }
 }
+
+/// Canonical alias for [`KyaVerificationTier`] (`RT-29`).
+pub type KyaAssuranceTier = KyaVerificationTier;
 
 /// ERC-8004-compatible KYA binding linking a canonical [`PrincipalId`] (`agent_id`) to its Ed25519
 /// public verifying key, legal [`CompanyId`] (`principal_company_id`), anti-transfer
@@ -422,14 +545,30 @@ impl<'de> Deserialize<'de> for AgentPrincipalBinding {
     }
 }
 
-/// Immediate cryptographic kill-switch registry tracking revoked canonical [`PrincipalId`]s,
-/// revoked Ed25519 verifying keys, and audit reasons (`RT-06`, `RT-29`).
+/// Immediate cryptographic kill-switch registry indexing revocations across
+/// `(PrincipalId, [u8; 32] /* verifying_key */, Option<CompanyId>)` with mandatory audit reasons
+/// so a revoked key, revoked principal, or sanctioned company cannot re-register under a fresh
+/// alias (`RT-06`, `RT-29`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevokedAgentRegistry {
     revoked_agents: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     revoked_verifying_keys: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked_companies: BTreeMap<String, String>,
+}
+
+fn validate_revocation_reason(context: &str, raw_reason: &str) -> Result<String, WebMcpGateError> {
+    let trimmed = raw_reason.trim();
+    if trimmed.is_empty() || has_invisible_bidi_or_control(raw_reason) {
+        return Err(WebMcpGateError::ReputationIntegrityViolation {
+            reason: format!(
+                "{context} requires non-empty audit reason without invisible/control characters"
+            ),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 impl RevokedAgentRegistry {
@@ -449,15 +588,33 @@ impl RevokedAgentRegistry {
         let id_raw = agent_id.into();
         let canonical_id = PrincipalId::parse(&id_raw)?;
         let why = reason.into();
-        let trimmed_reason = why.trim();
-        if trimmed_reason.is_empty() || has_invisible_bidi_or_control(&why) {
+        let trimmed_reason = validate_revocation_reason("revoke_agent", &why)?;
+        self.revoked_agents
+            .insert(canonical_id.into_inner(), trimmed_reason);
+        Ok(())
+    }
+
+    /// Permanently revokes a raw 32-byte Ed25519 verifying key so it can never re-register or
+    /// receive an epoch transfer under a fresh principal alias (`RT-29`).
+    pub fn revoke_verifying_key(
+        &mut self,
+        verifying_key: &[u8; 32],
+        reason: impl Into<String>,
+    ) -> Result<(), WebMcpGateError> {
+        let vk = VerifyingKey::from_bytes(verifying_key).map_err(|e| {
+            WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!("cannot revoke invalid Ed25519 public key: {e}"),
+            }
+        })?;
+        if vk.is_weak() {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "revoke_agent requires non-empty audit reason without invisible/control characters"
-                    .to_string(),
+                reason: "cannot revoke small-order / weak Ed25519 public key".to_string(),
             });
         }
-        self.revoked_agents
-            .insert(canonical_id.into_inner(), trimmed_reason.to_string());
+        let why = reason.into();
+        let trimmed_reason = validate_revocation_reason("revoke_verifying_key", &why)?;
+        self.revoked_verifying_keys
+            .insert(hex::encode(verifying_key), trimmed_reason);
         Ok(())
     }
 
@@ -468,16 +625,44 @@ impl RevokedAgentRegistry {
         verifying_key_hex: &str,
         reason: impl Into<String>,
     ) -> Result<(), WebMcpGateError> {
-        let (_, normalized_hex) = decode_ed25519_verifying_key_hex(verifying_key_hex)?;
+        let (bytes, _) = decode_ed25519_verifying_key_hex(verifying_key_hex)?;
+        self.revoke_verifying_key(&bytes, reason)
+    }
+
+    /// Permanently revokes an entire [`CompanyId`] organization so no principal under that company
+    /// can register, transfer in, attest, or transact (`RT-29`).
+    pub fn revoke_company(
+        &mut self,
+        company_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<(), WebMcpGateError> {
+        let raw_co = company_id.into();
+        let canonical_co = CompanyId::parse(&raw_co)?;
         let why = reason.into();
-        let trimmed_reason = why.trim();
-        if trimmed_reason.is_empty() || has_invisible_bidi_or_control(&why) {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "revoke_verifying_key_hex requires non-empty audit reason".to_string(),
-            });
+        let trimmed_reason = validate_revocation_reason("revoke_company", &why)?;
+        self.revoked_companies
+            .insert(canonical_co.into_inner(), trimmed_reason);
+        Ok(())
+    }
+
+    /// Atomically indexes a revocation across `(PrincipalId, [u8; 32] /* verifying_key */, Option<CompanyId>)`
+    /// (`RT-29`).
+    pub fn revoke_tuple(
+        &mut self,
+        principal: &PrincipalId,
+        verifying_key: &[u8; 32],
+        company: Option<&CompanyId>,
+        reason: impl Into<String>,
+    ) -> Result<(), WebMcpGateError> {
+        let why = reason.into();
+        let trimmed = validate_revocation_reason("revoke_tuple", &why)?;
+        self.revoke_verifying_key(verifying_key, trimmed.clone())?;
+        self.revoked_agents
+            .insert(principal.as_str().to_string(), trimmed.clone());
+        if let Some(co) = company {
+            self.revoked_companies
+                .insert(co.as_str().to_string(), trimmed);
         }
-        self.revoked_verifying_keys
-            .insert(normalized_hex, trimmed_reason.to_string());
         Ok(())
     }
 
@@ -493,12 +678,67 @@ impl RevokedAgentRegistry {
         self.revoked_agents.contains_key(agent_id.as_str())
     }
 
+    /// Returns `true` if `verifying_key` (`[u8; 32]`) is revoked (`RT-29`).
+    #[must_use]
+    pub fn is_verifying_key_revoked(&self, verifying_key: &[u8; 32]) -> bool {
+        self.verifying_key_bytes_revocation_reason(verifying_key)
+            .is_some()
+    }
+
+    /// Returns `true` if `company_id` is revoked (`RT-29`).
+    #[must_use]
+    pub fn is_company_revoked(&self, company_id: &CompanyId) -> bool {
+        self.revoked_companies.contains_key(company_id.as_str())
+    }
+
     /// Returns the revocation reason if `verifying_key_hex` (lowercase 64-hex) is revoked.
     #[must_use]
     pub fn verifying_key_revocation_reason(&self, normalized_vk_hex: &str) -> Option<&str> {
         self.revoked_verifying_keys
             .get(normalized_vk_hex)
             .map(String::as_str)
+    }
+
+    /// Returns the revocation reason if `verifying_key` (`[u8; 32]`) is revoked (`RT-29`).
+    #[must_use]
+    pub fn verifying_key_bytes_revocation_reason(&self, verifying_key: &[u8; 32]) -> Option<&str> {
+        let hex_key = hex::encode(verifying_key);
+        self.revoked_verifying_keys
+            .get(&hex_key)
+            .map(String::as_str)
+    }
+
+    /// Returns the revocation reason if `company_id` is revoked (`RT-29`).
+    #[must_use]
+    pub fn company_revocation_reason(&self, company_id: &CompanyId) -> Option<&str> {
+        self.revoked_companies
+            .get(company_id.as_str())
+            .map(String::as_str)
+    }
+
+    /// Checks all three revocation indices `(PrincipalId, Option<&[u8; 32]>, Option<&CompanyId>)`
+    /// and returns the first matching audit reason (`RT-29`).
+    #[must_use]
+    pub fn tuple_revocation_reason(
+        &self,
+        principal: &PrincipalId,
+        verifying_key: Option<&[u8; 32]>,
+        company: Option<&CompanyId>,
+    ) -> Option<String> {
+        if let Some(r) = self.principal_revocation_reason(principal) {
+            return Some(r.to_string());
+        }
+        if let Some(vk) = verifying_key
+            && let Some(r) = self.verifying_key_bytes_revocation_reason(vk)
+        {
+            return Some(r.to_string());
+        }
+        if let Some(co) = company
+            && let Some(r) = self.company_revocation_reason(co)
+        {
+            return Some(r.to_string());
+        }
+        None
     }
 
     /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns the recorded
@@ -534,10 +774,12 @@ impl RevokedAgentRegistry {
         self.revoked_agents.len()
     }
 
-    /// Returns `true` when no agents have been revoked.
+    /// Returns `true` when no agents, verifying keys, or companies have been revoked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.revoked_agents.is_empty() && self.revoked_verifying_keys.is_empty()
+        self.revoked_agents.is_empty()
+            && self.revoked_verifying_keys.is_empty()
+            && self.revoked_companies.is_empty()
     }
 }
 
@@ -552,6 +794,8 @@ impl<'de> Deserialize<'de> for RevokedAgentRegistry {
             revoked_agents: BTreeMap<String, String>,
             #[serde(default, alias = "revoked_verifying_keys")]
             revoked_verifying_keys: BTreeMap<String, String>,
+            #[serde(default, alias = "revoked_companies")]
+            revoked_companies: BTreeMap<String, String>,
         }
 
         let raw = RawRevokedAgentRegistry::deserialize(deserializer)?;
@@ -562,6 +806,10 @@ impl<'de> Deserialize<'de> for RevokedAgentRegistry {
         }
         for (vk_hex, reason) in raw.revoked_verifying_keys {
             reg.revoke_verifying_key_hex(&vk_hex, reason)
+                .map_err(serde::de::Error::custom)?;
+        }
+        for (co_id, reason) in raw.revoked_companies {
+            reg.revoke_company(co_id, reason)
                 .map_err(serde::de::Error::custom)?;
         }
         Ok(reg)
@@ -834,6 +1082,247 @@ impl<'de> Deserialize<'de> for ReputationAttestation {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct UnsignedEpochTransferClaims<'a> {
+    agent_id: &'a str,
+    old_epoch: u64,
+    new_epoch: u64,
+    new_company_id: &'a str,
+    old_kid: &'a str,
+    new_kid: &'a str,
+    new_verifying_key_hex: &'a str,
+    issued_at_unix: u64,
+}
+
+/// Dual-signed ERC-8004 principal ownership & Ed25519 key rotation proof verified with
+/// [`JwsArtifactTyp::Erc8004EpochTransfer`] against **BOTH** the currently pinned `old_vk` and the
+/// incoming `new_vk` (`RT-29`, `RT-30`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerEpochTransferProof {
+    pub agent_id: String,
+    pub old_epoch: u64,
+    pub new_epoch: u64,
+    pub new_company_id: String,
+    pub old_kid: String,
+    pub new_kid: String,
+    pub new_verifying_key_hex: String,
+    pub issued_at_unix: u64,
+    pub old_owner_detached_jws: String,
+    pub new_owner_detached_jws: String,
+}
+
+impl OwnerEpochTransferProof {
+    fn unsigned_claims<'a>(
+        &'a self,
+        normalized_new_vk_hex: &'a str,
+    ) -> UnsignedEpochTransferClaims<'a> {
+        UnsignedEpochTransferClaims {
+            agent_id: &self.agent_id,
+            old_epoch: self.old_epoch,
+            new_epoch: self.new_epoch,
+            new_company_id: &self.new_company_id,
+            old_kid: &self.old_kid,
+            new_kid: &self.new_kid,
+            new_verifying_key_hex: normalized_new_vk_hex,
+            issued_at_unix: self.issued_at_unix,
+        }
+    }
+
+    fn validate_canonical_fields(&self) -> Result<([u8; 32], String), WebMcpGateError> {
+        let _ = PrincipalId::parse(&self.agent_id)?;
+        let _ = CompanyId::parse(&self.new_company_id)?;
+        validate_strict_ascii_token("OldSignerKid", &self.old_kid)?;
+        validate_strict_ascii_token("NewSignerKid", &self.new_kid)?;
+        let expected_new_epoch = self.old_epoch.checked_add(1).ok_or_else(|| {
+            WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "old_epoch ({}) overflow in OwnerEpochTransferProof",
+                    self.old_epoch
+                ),
+            }
+        })?;
+        if self.new_epoch != expected_new_epoch {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "OwnerEpochTransferProof new_epoch ({}) != old_epoch + 1 ({expected_new_epoch})",
+                    self.new_epoch
+                ),
+            });
+        }
+        if self.issued_at_unix == 0 {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: "OwnerEpochTransferProof issued_at_unix must be non-zero".to_string(),
+            });
+        }
+        decode_ed25519_verifying_key_hex(&self.new_verifying_key_hex)
+    }
+
+    /// Constructs and dual-signs an [`OwnerEpochTransferProof`] with both `old_signer` and
+    /// `new_signer` using [`JwsArtifactTyp::Erc8004EpochTransfer`] (`RT-29`).
+    pub fn seal_dual_signed(
+        agent_id: impl Into<String>,
+        old_epoch: u64,
+        new_company_id: impl Into<String>,
+        issued_at_unix: u64,
+        old_signer: &Ed25519Identity,
+        new_signer: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        if old_signer.verifying_key_bytes() == new_signer.verifying_key_bytes() {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: "OwnerEpochTransferProof requires a distinct new Ed25519 verifying key (no-op same-key epoch bump rejected)".to_string(),
+            });
+        }
+        let new_epoch = old_epoch.checked_add(1).ok_or_else(|| {
+            WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!("old_epoch ({old_epoch}) overflow in OwnerEpochTransferProof"),
+            }
+        })?;
+        let new_vk_hex = new_signer.verifying_key_hex();
+        let mut proof = Self {
+            agent_id: agent_id.into(),
+            old_epoch,
+            new_epoch,
+            new_company_id: new_company_id.into(),
+            old_kid: old_signer.kid().to_string(),
+            new_kid: new_signer.kid().to_string(),
+            new_verifying_key_hex: new_vk_hex,
+            issued_at_unix,
+            old_owner_detached_jws: String::new(),
+            new_owner_detached_jws: String::new(),
+        };
+        let (_, normalized_hex) = proof.validate_canonical_fields()?;
+        proof.new_verifying_key_hex = normalized_hex.clone();
+        let claims = proof.unsigned_claims(&normalized_hex);
+        let old_jws =
+            old_signer.sign_detached_jws_typed(&claims, JwsArtifactTyp::Erc8004EpochTransfer)?;
+        let new_jws =
+            new_signer.sign_detached_jws_typed(&claims, JwsArtifactTyp::Erc8004EpochTransfer)?;
+        proof.old_owner_detached_jws = old_jws;
+        proof.new_owner_detached_jws = new_jws;
+        Ok(proof)
+    }
+
+    /// Computes the deterministic 64-character hex SHA-256 digest of the unsigned transfer claims.
+    pub fn compute_proof_hash_sha256(&self) -> Result<String, WebMcpGateError> {
+        let (_, normalized_hex) = self.validate_canonical_fields()?;
+        jcs_sha256_hex(&self.unsigned_claims(&normalized_hex))
+    }
+
+    /// Verifies canonical fields, `new_epoch == old_epoch + 1`, non-future/non-expired
+    /// `issued_at_unix <= now_unix`, distinct `new_vk != pinned_old_vk`, and BOTH detached Ed25519
+    /// JWS signatures (`old_vk` + `new_vk`) with [`JwsArtifactTyp::Erc8004EpochTransfer`] (`RT-29`).
+    pub fn verify_signatures(
+        &self,
+        pinned_old_vk: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<([u8; 32], String), WebMcpGateError> {
+        let (new_vk_bytes, normalized_hex) = self.validate_canonical_fields()?;
+        if &new_vk_bytes == pinned_old_vk {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: "OwnerEpochTransferProof new_verifying_key_hex must differ from current pinned key".to_string(),
+            });
+        }
+        if self.issued_at_unix > now_unix {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "OwnerEpochTransferProof is future-dated (issued_at_unix {} > now_unix {})",
+                    self.issued_at_unix, now_unix
+                ),
+            });
+        }
+        if now_unix.saturating_sub(self.issued_at_unix) > MAX_EPOCH_TRANSFER_PROOF_TTL_SECS {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "OwnerEpochTransferProof expired (issued_at_unix {}, now_unix {}, max TTL {}s)",
+                    self.issued_at_unix, now_unix, MAX_EPOCH_TRANSFER_PROOF_TTL_SECS
+                ),
+            });
+        }
+
+        let claims = self.unsigned_claims(&normalized_hex);
+        let old_hdr = verify_detached_jws_with_typ(
+            &self.old_owner_detached_jws,
+            &claims,
+            pinned_old_vk,
+            JwsArtifactTyp::Erc8004EpochTransfer,
+        )?;
+        if old_hdr.kid != self.old_kid {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "OwnerEpochTransferProof old JWS header kid '{}' != old_kid '{}'",
+                old_hdr.kid, self.old_kid
+            )));
+        }
+
+        let new_hdr = verify_detached_jws_with_typ(
+            &self.new_owner_detached_jws,
+            &claims,
+            &new_vk_bytes,
+            JwsArtifactTyp::Erc8004EpochTransfer,
+        )?;
+        if new_hdr.kid != self.new_kid {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "OwnerEpochTransferProof new JWS header kid '{}' != new_kid '{}'",
+                new_hdr.kid, self.new_kid
+            )));
+        }
+
+        Ok((new_vk_bytes, normalized_hex))
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnerEpochTransferProof {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawOwnerEpochTransferProof {
+            #[serde(alias = "agent_id")]
+            agent_id: String,
+            #[serde(alias = "old_epoch")]
+            old_epoch: u64,
+            #[serde(alias = "new_epoch")]
+            new_epoch: u64,
+            #[serde(alias = "new_company_id")]
+            new_company_id: String,
+            #[serde(alias = "old_kid")]
+            old_kid: String,
+            #[serde(alias = "new_kid")]
+            new_kid: String,
+            #[serde(alias = "new_verifying_key_hex")]
+            new_verifying_key_hex: String,
+            #[serde(alias = "issued_at_unix")]
+            issued_at_unix: u64,
+            #[serde(alias = "old_owner_detached_jws")]
+            old_owner_detached_jws: String,
+            #[serde(alias = "new_owner_detached_jws")]
+            new_owner_detached_jws: String,
+        }
+
+        let raw = RawOwnerEpochTransferProof::deserialize(deserializer)?;
+        let mut proof = Self {
+            agent_id: raw.agent_id,
+            old_epoch: raw.old_epoch,
+            new_epoch: raw.new_epoch,
+            new_company_id: raw.new_company_id,
+            old_kid: raw.old_kid,
+            new_kid: raw.new_kid,
+            new_verifying_key_hex: raw.new_verifying_key_hex,
+            issued_at_unix: raw.issued_at_unix,
+            old_owner_detached_jws: raw.old_owner_detached_jws,
+            new_owner_detached_jws: raw.new_owner_detached_jws,
+        };
+        let (_, normalized_hex) = proof
+            .validate_canonical_fields()
+            .map_err(serde::de::Error::custom)?;
+        proof.new_verifying_key_hex = normalized_hex;
+        Ok(proof)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UnsignedSecuritySlashClaims<'a> {
     slash_id: &'a str,
     subject_agent_id: &'a str,
@@ -1065,7 +1554,8 @@ impl<'de> Deserialize<'de> for SecurityIncidentSlash {
 }
 
 /// Directed settlement trade edge (`buyer_agent_id -> seller_agent_id`) used for deterministic
-/// 2-node and 3-node circular wash-trading cycle detection.
+/// rolling-window `2 <= k <= 6` flow-conserving wash-trading cycle detection and `SOTA-12` Dinic
+/// Max-Flow Min-Cut Sybil trust bounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettlementEdge {
@@ -1076,6 +1566,8 @@ struct SettlementEdge {
     seller_owner_epoch: Option<u64>,
     amount_minor: u64,
     currency: String,
+    #[serde(default)]
+    settled_at_unix: u64,
 }
 
 impl SettlementEdge {
@@ -1109,6 +1601,8 @@ impl<'de> Deserialize<'de> for SettlementEdge {
             #[serde(alias = "amount_minor")]
             amount_minor: u64,
             currency: String,
+            #[serde(default, alias = "settled_at_unix")]
+            settled_at_unix: u64,
         }
 
         let raw = RawSettlementEdge::deserialize(deserializer)?;
@@ -1120,6 +1614,7 @@ impl<'de> Deserialize<'de> for SettlementEdge {
             seller_owner_epoch: raw.seller_owner_epoch,
             amount_minor: raw.amount_minor,
             currency: raw.currency,
+            settled_at_unix: raw.settled_at_unix,
         };
         edge.validate_canonical_fields()
             .map_err(serde::de::Error::custom)?;
@@ -1159,16 +1654,165 @@ pub struct ReputationScoreBreakdown {
     pub revoked: bool,
 }
 
+/// Residual edge in the deterministic `BTreeMap`-indexed Dinic Max-Flow Min-Cut network (`SOTA-12`).
+#[derive(Debug, Clone)]
+struct DinicFlowEdge {
+    to: usize,
+    rev: usize,
+    cap: u128,
+}
+
+/// Pure, deterministic Dinic Max-Flow Min-Cut solver ($O(E \sqrt{V})$ / $O(V^2 E)$) bounding
+/// positive reputation gain by verified KYA anchor trust flow (`arXiv:2611.05586`, `SOTA-12`).
+#[derive(Debug, Clone)]
+struct DinicMaxFlow {
+    adj: Vec<Vec<DinicFlowEdge>>,
+}
+
+impl DinicMaxFlow {
+    #[must_use]
+    fn with_nodes(node_count: usize) -> Self {
+        Self {
+            adj: vec![Vec::new(); node_count],
+        }
+    }
+
+    fn add_directed_edge(&mut self, from: usize, to: usize, cap: u128) {
+        if cap == 0 || from == to {
+            return;
+        }
+        let Some(fwd_rev) = self.adj.get(to).map(Vec::len) else {
+            return;
+        };
+        let Some(bwd_rev) = self.adj.get(from).map(Vec::len) else {
+            return;
+        };
+        if let Some(from_edges) = self.adj.get_mut(from) {
+            from_edges.push(DinicFlowEdge {
+                to,
+                rev: fwd_rev,
+                cap,
+            });
+        }
+        if let Some(to_edges) = self.adj.get_mut(to) {
+            to_edges.push(DinicFlowEdge {
+                to: from,
+                rev: bwd_rev,
+                cap: 0,
+            });
+        }
+    }
+
+    fn bfs_level_graph(&self, source: usize, sink: usize, level: &mut [i32]) -> bool {
+        level.fill(-1);
+        if let Some(src_lvl) = level.get_mut(source) {
+            *src_lvl = 0;
+        } else {
+            return false;
+        }
+        let mut queue = VecDeque::new();
+        queue.push_back(source);
+        while let Some(u) = queue.pop_front() {
+            let u_lvl = level.get(u).copied().unwrap_or(-1);
+            let Some(edges) = self.adj.get(u) else {
+                continue;
+            };
+            for edge in edges {
+                if edge.cap > 0 && level.get(edge.to).copied().unwrap_or(0) < 0 {
+                    if let Some(to_lvl) = level.get_mut(edge.to) {
+                        *to_lvl = u_lvl.saturating_add(1);
+                    }
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        level.get(sink).copied().unwrap_or(-1) >= 0
+    }
+
+    fn dfs_blocking_flow(
+        &mut self,
+        u: usize,
+        sink: usize,
+        pushed: u128,
+        level: &[i32],
+        next_edge: &mut [usize],
+    ) -> u128 {
+        if pushed == 0 || u == sink {
+            return pushed;
+        }
+        let u_level = level.get(u).copied().unwrap_or(-1);
+        let edge_len = self.adj.get(u).map_or(0, Vec::len);
+        while next_edge.get(u).copied().unwrap_or(edge_len) < edge_len {
+            let cid = next_edge.get(u).copied().unwrap_or(edge_len);
+            let Some((to, rev, cap)) = self
+                .adj
+                .get(u)
+                .and_then(|edges| edges.get(cid))
+                .map(|e| (e.to, e.rev, e.cap))
+            else {
+                break;
+            };
+            let to_level = level.get(to).copied().unwrap_or(-1);
+            if u_level >= 0 && to_level == u_level.saturating_add(1) && cap > 0 {
+                let tr = self.dfs_blocking_flow(to, sink, pushed.min(cap), level, next_edge);
+                if tr > 0 {
+                    if let Some(fwd) = self.adj.get_mut(u).and_then(|edges| edges.get_mut(cid)) {
+                        fwd.cap = fwd.cap.saturating_sub(tr);
+                    }
+                    if let Some(bwd) = self.adj.get_mut(to).and_then(|edges| edges.get_mut(rev)) {
+                        bwd.cap = bwd.cap.saturating_add(tr);
+                    }
+                    return tr;
+                }
+            }
+            if let Some(slot) = next_edge.get_mut(u) {
+                *slot = slot.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        0
+    }
+
+    fn max_flow(&mut self, source: usize, sink: usize) -> u128 {
+        if source == sink || source >= self.adj.len() || sink >= self.adj.len() {
+            return 0;
+        }
+        let n = self.adj.len();
+        let mut level = vec![-1_i32; n];
+        let mut next_edge = vec![0_usize; n];
+        let mut total_flow: u128 = 0;
+
+        while self.bfs_level_graph(source, sink, &mut level) {
+            next_edge.fill(0);
+            loop {
+                let pushed =
+                    self.dfs_blocking_flow(source, sink, u128::MAX, &level, &mut next_edge);
+                if pushed == 0 {
+                    break;
+                }
+                total_flow = total_flow.saturating_add(pushed);
+            }
+        }
+        total_flow
+    }
+}
+
 /// Receipt-backed bilateral reputation ledger combining pinned gate verifying keys, KYA principal
-/// bindings, ERC-8004 anti-transfer epochs, kill-switch revocations, Ed25519-verified attestations,
-/// gate-signed security quarantine slashes, and circular wash-trading cycle detection
-/// (`RT-05`, `RT-06`, `RT-29`, `SOTA-01`).
+/// bindings, 1:1 Ed25519 verifying-key uniqueness, multi-index kill-switch revocations, dual-signed
+/// ERC-8004 anti-transfer epochs, Ed25519-verified attestations, gate-signed security quarantine
+/// slashes, rolling-window `2 <= k <= 6` flow-conserving wash-trading cycle detection, and
+/// `SOTA-12` Dinic Max-Flow Min-Cut Sybil trust bounding (`RT-05`, `RT-06`, `RT-29`, `SOTA-01`, `SOTA-12`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReputationLedger {
     #[serde(default)]
     trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
     bindings: BTreeMap<String, AgentPrincipalBinding>,
+    #[serde(skip)]
+    active_verifying_keys: BTreeMap<[u8; 32], String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    historical_verifying_keys: BTreeMap<String, BTreeSet<String>>,
     revoked_registry: RevokedAgentRegistry,
     attestations: Vec<ReputationAttestation>,
     seen_attestation_ids: BTreeSet<String>,
@@ -1243,37 +1887,43 @@ impl ReputationLedger {
 
     /// Registers a new KYA [`AgentPrincipalBinding`] after validating strict canonical
     /// [`PrincipalId`] / [`CompanyId`] identifiers, non-weak 32-byte Ed25519 verifying key,
-    /// revocation status, and 1:1 public-key uniqueness (`RT-06`, `RT-29`).
+    /// multi-index `(PrincipalId, [u8; 32], Option<CompanyId>)` revocation status, and global 1:1
+    /// public-key uniqueness across active bindings (`RT-06`, `RT-29`).
     pub fn register_agent(
         &mut self,
         mut binding: AgentPrincipalBinding,
     ) -> Result<(), WebMcpGateError> {
-        let (_, normalized_vk_hex) = decode_ed25519_verifying_key_hex(&binding.verifying_key_hex)?;
+        let (vk_bytes, normalized_vk_hex) =
+            decode_ed25519_verifying_key_hex(&binding.verifying_key_hex)?;
         binding.validate()?;
         binding.verifying_key_hex = normalized_vk_hex;
 
         let agent_pid = PrincipalId::parse(&binding.agent_id)?;
+        let company_id = CompanyId::parse(&binding.principal_company_id)?;
         self.ensure_principal_not_revoked(&agent_pid)?;
-        if let Some(reason) = self
-            .revoked_registry
-            .verifying_key_revocation_reason(&binding.verifying_key_hex)
-        {
+        if let Some(reason) = self.revoked_registry.tuple_revocation_reason(
+            &agent_pid,
+            Some(&vk_bytes),
+            Some(&company_id),
+        ) {
             return Err(WebMcpGateError::AgentKeyRevoked {
                 agent_id: binding.agent_id,
-                reason: reason.to_string(),
+                reason,
             });
         }
 
         if self.bindings.contains_key(agent_pid.as_str()) {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
-                    "agent '{}' is already registered; use transfer_principal_owner for key or owner rotation",
+                    "agent '{}' is already registered; use transfer_principal_owner_signed for key or owner rotation",
                     binding.agent_id
                 ),
             });
         }
-        if let Some(existing_owner) = self.bindings.values().find_map(|b| {
-            (b.verifying_key_hex == binding.verifying_key_hex).then_some(b.agent_id.as_str())
+        if let Some(existing_owner) = self.active_verifying_keys.get(&vk_bytes).or_else(|| {
+            self.bindings.values().find_map(|b| {
+                (b.verifying_key_hex == binding.verifying_key_hex).then_some(&b.agent_id)
+            })
         }) {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
@@ -1289,12 +1939,12 @@ impl ReputationLedger {
                 .clone()
                 .unwrap_or_else(|| "registered in revoked state".to_string());
             self.revoked_registry
-                .revoke_agent(agent_pid.as_str(), reason.clone())?;
-            self.revoked_registry
-                .revoke_verifying_key_hex(&binding.verifying_key_hex, reason)?;
+                .revoke_tuple(&agent_pid, &vk_bytes, None, reason)?;
         }
 
-        self.bindings.insert(agent_pid.into_inner(), binding);
+        let key_str = agent_pid.into_inner();
+        self.active_verifying_keys.insert(vk_bytes, key_str.clone());
+        self.bindings.insert(key_str, binding);
         Ok(())
     }
 
@@ -1331,20 +1981,88 @@ impl ReputationLedger {
     /// Immediately revokes canonical `agent_id` (`PrincipalId::parse`) via the kill switch (even
     /// if not yet registered) and revokes any bound Ed25519 verifying key (`RT-06`, `RT-29`).
     pub fn revoke_agent(&mut self, agent_id: &str, reason: &str) -> Result<(), WebMcpGateError> {
+        self.revoke_agent_with_company_option(agent_id, false, reason)
+    }
+
+    /// Multi-index revocation helper revoking `(PrincipalId, [u8; 32], Option<CompanyId>)` (`RT-29`).
+    /// When `revoke_company` is `true`, the principal's entire [`CompanyId`] is also permanently
+    /// revoked so no fresh alias under that company can re-register.
+    pub fn revoke_agent_with_company_option(
+        &mut self,
+        agent_id: &str,
+        revoke_company: bool,
+        reason: &str,
+    ) -> Result<(), WebMcpGateError> {
         let pid = PrincipalId::parse(agent_id)?;
         self.revoked_registry.revoke_agent(pid.as_str(), reason)?;
-        let trimmed_reason = reason.trim().to_string();
-        if let Some(binding) = self.bindings.get_mut(pid.as_str()) {
+        let trimmed_reason = validate_revocation_reason("revoke_agent", reason)?;
+        let maybe_company_to_revoke = if let Some(binding) = self.bindings.get_mut(pid.as_str()) {
             binding.revoked = true;
             binding.revocation_reason = Some(trimmed_reason.clone());
             self.revoked_registry
-                .revoke_verifying_key_hex(&binding.verifying_key_hex, trimmed_reason)?;
+                .revoke_verifying_key_hex(&binding.verifying_key_hex, trimmed_reason.clone())?;
+            revoke_company.then(|| binding.principal_company_id.clone())
+        } else {
+            None
+        };
+        if let Some(co_str) = maybe_company_to_revoke {
+            self.revoke_company(&co_str, &trimmed_reason)?;
+        }
+        Ok(())
+    }
+
+    /// Permanently revokes a raw 32-byte Ed25519 verifying key across the ledger (`RT-29`).
+    pub fn revoke_verifying_key(
+        &mut self,
+        verifying_key: &[u8; 32],
+        reason: &str,
+    ) -> Result<(), WebMcpGateError> {
+        let trimmed_reason = validate_revocation_reason("revoke_verifying_key", reason)?;
+        self.revoked_registry
+            .revoke_verifying_key(verifying_key, trimmed_reason.clone())?;
+        if let Some(owner_id) = self.active_verifying_keys.get(verifying_key).cloned() {
+            self.revoked_registry
+                .revoke_agent(&owner_id, trimmed_reason.clone())?;
+            if let Some(binding) = self.bindings.get_mut(&owner_id) {
+                binding.revoked = true;
+                binding.revocation_reason = Some(trimmed_reason);
+            }
+        }
+        Ok(())
+    }
+
+    /// Permanently revokes an entire [`CompanyId`] organization and all registered principals and
+    /// verifying keys currently bound to that company (`RT-29`).
+    pub fn revoke_company(
+        &mut self,
+        company_id: &str,
+        reason: &str,
+    ) -> Result<(), WebMcpGateError> {
+        let co = CompanyId::parse(company_id)?;
+        let trimmed_reason = validate_revocation_reason("revoke_company", reason)?;
+        self.revoked_registry
+            .revoke_company(co.as_str(), trimmed_reason.clone())?;
+        let matching_agents: Vec<(String, String)> = self
+            .bindings
+            .values()
+            .filter(|b| b.principal_company_id == co.as_str())
+            .map(|b| (b.agent_id.clone(), b.verifying_key_hex.clone()))
+            .collect();
+        for (aid, vk_hex) in matching_agents {
+            self.revoked_registry
+                .revoke_agent(&aid, trimmed_reason.clone())?;
+            self.revoked_registry
+                .revoke_verifying_key_hex(&vk_hex, trimmed_reason.clone())?;
+            if let Some(b) = self.bindings.get_mut(&aid) {
+                b.revoked = true;
+                b.revocation_reason = Some(trimmed_reason.clone());
+            }
         }
         Ok(())
     }
 
     /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns `Ok(true)` if
-    /// revoked via the kill switch (`RT-06`).
+    /// revoked via the kill switch (`PrincipalId`, bound `[u8; 32]` key, or `CompanyId`, `RT-06`, `RT-29`).
     pub fn is_revoked(&self, agent_id: &str) -> Result<bool, WebMcpGateError> {
         let pid = PrincipalId::parse(agent_id)?;
         Ok(self.is_principal_revoked(&pid))
@@ -1352,7 +2070,7 @@ impl ReputationLedger {
 
     #[must_use]
     pub fn is_principal_revoked(&self, agent_id: &PrincipalId) -> bool {
-        self.revoked_registry.is_principal_revoked(agent_id)
+        self.principal_revocation_reason(agent_id).is_some()
             || self
                 .bindings
                 .get(agent_id.as_str())
@@ -1360,7 +2078,7 @@ impl ReputationLedger {
     }
 
     /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns the recorded
-    /// revocation reason, if revoked (`RT-06`).
+    /// revocation reason, if revoked (`RT-06`, `RT-29`).
     pub fn revocation_reason(&self, agent_id: &str) -> Result<Option<&str>, WebMcpGateError> {
         let pid = PrincipalId::parse(agent_id)?;
         Ok(self.principal_revocation_reason(&pid))
@@ -1368,14 +2086,28 @@ impl ReputationLedger {
 
     #[must_use]
     pub fn principal_revocation_reason(&self, agent_id: &PrincipalId) -> Option<&str> {
-        self.revoked_registry
-            .principal_revocation_reason(agent_id)
-            .or_else(|| {
-                self.bindings
-                    .get(agent_id.as_str())
-                    .filter(|b| b.revoked)
-                    .and_then(|b| b.revocation_reason.as_deref())
-            })
+        if let Some(r) = self.revoked_registry.principal_revocation_reason(agent_id) {
+            return Some(r);
+        }
+        let binding = self.bindings.get(agent_id.as_str())?;
+        if let Some(r) = self
+            .revoked_registry
+            .verifying_key_revocation_reason(&binding.verifying_key_hex)
+        {
+            return Some(r);
+        }
+        if let Ok(co) = CompanyId::parse(&binding.principal_company_id)
+            && let Some(r) = self.revoked_registry.company_revocation_reason(&co)
+        {
+            return Some(r);
+        }
+        if binding.revoked {
+            return binding
+                .revocation_reason
+                .as_deref()
+                .or(Some("agent key revoked"));
+        }
+        None
     }
 
     /// Returns `true` if `agent_id` has an active gate security quarantine slash across any epoch.
@@ -1386,41 +2118,38 @@ impl ReputationLedger {
             .any(|s| s.subject_agent_id == agent_id.as_str() && s.tag.is_security_quarantine_tag())
     }
 
-    /// Atomically transfers principal ownership of canonical `agent_id` (`PrincipalId::parse`) to
-    /// `(new_company_id, new_vk_hex)` (`CompanyId::parse`), incrementing `principal_owner_epoch` so
-    /// all positive attestations accumulated under prior owners are isolated and discounted
-    /// (ERC-8004 anti-transfer lock, `RT-06`, `RT-29`).
-    ///
-    /// Returns the newly assigned `principal_owner_epoch`.
-    pub fn transfer_principal_owner(
+    fn apply_validated_epoch_transfer(
         &mut self,
-        agent_id: &str,
-        new_company_id: &str,
-        new_vk_hex: &str,
+        pid: &PrincipalId,
+        company: CompanyId,
+        new_vk_bytes: [u8; 32],
+        normalized_vk_hex: String,
+        expected_old_epoch: Option<u64>,
     ) -> Result<u64, WebMcpGateError> {
-        let pid = PrincipalId::parse(agent_id)?;
-        let company = CompanyId::parse(new_company_id)?;
-        self.ensure_principal_not_revoked(&pid)?;
-
-        let (_, normalized_vk_hex) = decode_ed25519_verifying_key_hex(new_vk_hex)?;
-        if let Some(reason) = self
-            .revoked_registry
-            .verifying_key_revocation_reason(&normalized_vk_hex)
-        {
-            return Err(WebMcpGateError::AgentKeyRevoked {
-                agent_id: pid.into_inner(),
-                reason: reason.to_string(),
+        self.ensure_principal_not_revoked(pid)?;
+        if self.is_principal_quarantined(pid) {
+            return Err(WebMcpGateError::SecurityQuarantineActive {
+                principal_id: pid.as_str().to_string(),
+                reason: "quarantined principal is permanently barred from transferring ownership or incrementing principal_owner_epoch".to_string(),
             });
         }
-        if let Some(existing_owner) = self
-            .bindings
-            .values()
-            .find_map(|b| (b.verifying_key_hex == normalized_vk_hex).then_some(b.agent_id.as_str()))
+        if let Some(reason) =
+            self.revoked_registry
+                .tuple_revocation_reason(pid, Some(&new_vk_bytes), Some(&company))
         {
+            return Err(WebMcpGateError::AgentKeyRevoked {
+                agent_id: pid.as_str().to_string(),
+                reason,
+            });
+        }
+        if let Some(existing_owner) = self.active_verifying_keys.get(&new_vk_bytes).or_else(|| {
+            self.bindings
+                .values()
+                .find_map(|b| (b.verifying_key_hex == normalized_vk_hex).then_some(&b.agent_id))
+        }) {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
-                    "new_vk_hex for '{}' is already bound to principal '{existing_owner}'",
-                    pid
+                    "new_vk_hex for '{pid}' is already bound to principal '{existing_owner}' (1:1 key uniqueness required)"
                 ),
             });
         }
@@ -1430,6 +2159,18 @@ impl ReputationLedger {
                 reason: format!("cannot transfer unregistered agent '{pid}'"),
             }
         })?;
+        if let Some(expected_epoch) = expected_old_epoch
+            && binding.principal_owner_epoch != expected_epoch
+        {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "OwnerEpochTransferProof old_epoch ({expected_epoch}) != active principal_owner_epoch ({}) for '{pid}'",
+                    binding.principal_owner_epoch
+                ),
+            });
+        }
+        let old_vk_bytes = binding.verifying_key_bytes()?;
+        let old_vk_hex = binding.verifying_key_hex.clone();
 
         let next_epoch = binding
             .principal_owner_epoch
@@ -1437,10 +2178,85 @@ impl ReputationLedger {
             .ok_or_else(|| WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!("principal_owner_epoch overflow for agent '{pid}'"),
             })?;
+
         binding.principal_owner_epoch = next_epoch;
         binding.principal_company_id = company.into_inner();
         binding.verifying_key_hex = normalized_vk_hex;
+        // RT-29: Reset KYA assurance tier to Unverified and clear prior owner's endpoints so an
+        // unverified acquirer key can NEVER inherit VerifiedEnterpriseKyb / NetworkTokenizedTap!
+        binding.kya_tier = KyaVerificationTier::Unverified;
+        binding.a2a_card_url = None;
+        binding.mcp_endpoint = None;
+        binding.x402_address = None;
+
+        self.active_verifying_keys.remove(&old_vk_bytes);
+        self.active_verifying_keys
+            .insert(new_vk_bytes, pid.as_str().to_string());
+        self.historical_verifying_keys
+            .entry(pid.as_str().to_string())
+            .or_default()
+            .insert(old_vk_hex);
+
         Ok(next_epoch)
+    }
+
+    /// Dual-signed `v0.4.0` ERC-8004 principal ownership transfer verifying [`OwnerEpochTransferProof`]
+    /// (`JwsArtifactTyp::Erc8004EpochTransfer`) against **BOTH** the currently pinned `old_vk` and
+    /// incoming `new_vk` (`RT-29`, `RT-30`).
+    ///
+    /// Rejects revoked or quarantined principals, resets `kya_tier` to
+    /// [`KyaVerificationTier::Unverified`], isolates prior positive score boosts, and carries
+    /// forward all negative ratings, `DisputeLost`/`SlaBreach` penalties, and wash-trading flags.
+    pub fn transfer_principal_owner_signed(
+        &mut self,
+        proof: &OwnerEpochTransferProof,
+        now_unix: u64,
+    ) -> Result<u64, WebMcpGateError> {
+        let pid = PrincipalId::parse(&proof.agent_id)?;
+        let company = CompanyId::parse(&proof.new_company_id)?;
+        self.ensure_principal_not_revoked(&pid)?;
+        if self.is_principal_quarantined(&pid) {
+            return Err(WebMcpGateError::SecurityQuarantineActive {
+                principal_id: pid.into_inner(),
+                reason: "quarantined principal cannot execute OwnerEpochTransferProof".to_string(),
+            });
+        }
+        let pinned_old_vk = self
+            .bindings
+            .get(pid.as_str())
+            .ok_or_else(|| WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!("cannot transfer unregistered agent '{pid}'"),
+            })?
+            .verifying_key_bytes()?;
+        let (new_vk_bytes, normalized_vk_hex) =
+            proof.verify_signatures(&pinned_old_vk, now_unix)?;
+        self.apply_validated_epoch_transfer(
+            &pid,
+            company,
+            new_vk_bytes,
+            normalized_vk_hex,
+            Some(proof.old_epoch),
+        )
+    }
+
+    /// Atomically transfers principal ownership of canonical `agent_id` (`PrincipalId::parse`) to
+    /// `(new_company_id, new_vk_hex)` (`CompanyId::parse`), incrementing `principal_owner_epoch`,
+    /// rejecting quarantined/revoked principals, resetting `kya_tier` to
+    /// [`KyaVerificationTier::Unverified`], isolating prior positive score boosts, and carrying
+    /// forward all negative/dispute/wash-trading debt (`RT-06`, `RT-29`).
+    ///
+    /// Prefer [`Self::transfer_principal_owner_signed`] in `v0.4.0` production paths to enforce
+    /// cryptographic dual-key consent (`JwsArtifactTyp::Erc8004EpochTransfer`).
+    pub fn transfer_principal_owner(
+        &mut self,
+        agent_id: &str,
+        new_company_id: &str,
+        new_vk_hex: &str,
+    ) -> Result<u64, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        let company = CompanyId::parse(new_company_id)?;
+        let (new_vk_bytes, normalized_vk_hex) = decode_ed25519_verifying_key_hex(new_vk_hex)?;
+        self.apply_validated_epoch_transfer(&pid, company, new_vk_bytes, normalized_vk_hex, None)
     }
 
     /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns
@@ -1485,8 +2301,20 @@ impl ReputationLedger {
             .bindings
             .get(&receipt.merchant_id)
             .map(|b| b.principal_owner_epoch);
+        let settled_at_unix = if receipt.audit_receipt.issued_at_unix > 0 {
+            receipt.audit_receipt.issued_at_unix
+        } else {
+            attestation.issued_at_unix
+        };
         self.settlement_edges
             .entry(receipt.transaction_id.clone())
+            .and_modify(|existing| {
+                if existing.settled_at_unix == 0
+                    || (settled_at_unix > 0 && settled_at_unix < existing.settled_at_unix)
+                {
+                    existing.settled_at_unix = settled_at_unix;
+                }
+            })
             .or_insert_with(|| SettlementEdge {
                 transaction_id: receipt.transaction_id.clone(),
                 buyer_agent_id: receipt.buyer_agent_id.clone(),
@@ -1495,6 +2323,7 @@ impl ReputationLedger {
                 seller_owner_epoch,
                 amount_minor: receipt.total_amount_minor,
                 currency: receipt.currency.clone(),
+                settled_at_unix,
             });
 
         self.attestations.push(attestation);
@@ -1747,6 +2576,16 @@ impl ReputationLedger {
                 reason: format!(
                     "attestation currency '{}' != receipt currency '{}'",
                     att_currency, receipt_currency
+                ),
+            });
+        }
+        if attestation.issued_at_unix == 0
+            || attestation.issued_at_unix < receipt.audit_receipt.issued_at_unix
+        {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "attestation issued_at_unix ({}) must be non-zero and >= receipt.audit_receipt.issued_at_unix ({})",
+                    attestation.issued_at_unix, receipt.audit_receipt.issued_at_unix
                 ),
             });
         }
@@ -2014,9 +2853,157 @@ impl ReputationLedger {
         &self.security_slashes
     }
 
-    /// Detects 2-node reciprocal wash-trading loops (`A -> B` and `B -> A` with similar amounts in
-    /// the same currency) and 3-node circular rings (`A -> B -> C -> A` in the same currency)
-    /// involving `subject_agent_id` in its active `owner_epoch`.
+    /// Runs bounded depth-limited simple-cycle DFS (`2 <= k <= 6`) from `subject_node` over a
+    /// `30d`-window-aggregated directed graph (`outgoing`), enforcing `25%` flow conservation
+    /// (`min_edge_flow * 10_000 >= max_edge_flow * 7_500`) with reverse-BFS reachability pruning
+    /// (`RT-29`, `RT-35`).
+    fn search_window_flow_conserving_cycles<'a>(
+        subject_node: &'a str,
+        outgoing: &BTreeMap<&'a str, Vec<(&'a str, u128)>>,
+        reverse_adj: &BTreeMap<&'a str, Vec<&'a str>>,
+        pair_txs: &BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
+        cycles: &mut BTreeSet<Vec<String>>,
+        circular_tx_ids: &mut BTreeSet<String>,
+    ) {
+        if !outgoing.contains_key(subject_node) || !reverse_adj.contains_key(subject_node) {
+            return;
+        }
+
+        // 1. O(V + E) reverse BFS from `subject_node` up to depth `MAX_WASH_CYCLE_LEN - 1` (5).
+        let max_rev_depth = MAX_WASH_CYCLE_LEN.saturating_sub(1);
+        let mut dist_to_subject: BTreeMap<&'a str, usize> = BTreeMap::new();
+        let mut queue: VecDeque<(&'a str, usize)> = VecDeque::new();
+        if let Some(preds) = reverse_adj.get(subject_node) {
+            for &pred in preds {
+                if pred != subject_node && !dist_to_subject.contains_key(pred) {
+                    dist_to_subject.insert(pred, 1);
+                    queue.push_back((pred, 1));
+                }
+            }
+        }
+        while let Some((curr, dist)) = queue.pop_front() {
+            if dist >= max_rev_depth {
+                continue;
+            }
+            if let Some(preds) = reverse_adj.get(curr) {
+                let next_dist = dist.saturating_add(1);
+                for &pred in preds {
+                    if pred != subject_node && !dist_to_subject.contains_key(pred) {
+                        dist_to_subject.insert(pred, next_dist);
+                        queue.push_back((pred, next_dist));
+                    }
+                }
+            }
+        }
+        if dist_to_subject.is_empty() {
+            return;
+        }
+
+        // 2. Flow-band-pruned depth-limited forward DFS (`2 <= k <= 6`).
+        struct DfsCtx<'b, 'a> {
+            subject_node: &'a str,
+            outgoing: &'b BTreeMap<&'a str, Vec<(&'a str, u128)>>,
+            dist_to_subject: &'b BTreeMap<&'a str, usize>,
+            pair_txs: &'b BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
+            cycles: &'b mut BTreeSet<Vec<String>>,
+            circular_tx_ids: &'b mut BTreeSet<String>,
+            steps: usize,
+        }
+
+        fn dfs_visit<'a>(
+            ctx: &mut DfsCtx<'_, 'a>,
+            curr: &'a str,
+            path: &mut Vec<&'a str>,
+            visited: &mut BTreeSet<&'a str>,
+            min_flow: u128,
+            max_flow: u128,
+        ) {
+            if ctx.steps >= MAX_WASH_DFS_STEPS {
+                return;
+            }
+            let depth = path.len(); // 1..=MAX_WASH_CYCLE_LEN
+            let Some(neighbors) = ctx.outgoing.get(curr) else {
+                return;
+            };
+            for &(next, edge_flow) in neighbors {
+                if ctx.steps >= MAX_WASH_DFS_STEPS {
+                    return;
+                }
+                ctx.steps = ctx.steps.saturating_add(1);
+                if next == curr || edge_flow == 0 {
+                    continue;
+                }
+                let new_min = if depth == 1 {
+                    edge_flow
+                } else {
+                    min_flow.min(edge_flow)
+                };
+                let new_max = if depth == 1 {
+                    edge_flow
+                } else {
+                    max_flow.max(edge_flow)
+                };
+                if !flows_within_conservation_tolerance(new_min, new_max) {
+                    continue;
+                }
+
+                if next == ctx.subject_node {
+                    if depth >= 2 {
+                        ctx.cycles.insert(canonicalize_cycle(path));
+                        let len = path.len();
+                        for idx in 0..len {
+                            if let (Some(&u), Some(&v)) = (path.get(idx), path.get((idx + 1) % len))
+                                && let Some(tx_list) = ctx.pair_txs.get(&(u, v))
+                            {
+                                for &tx_id in tx_list {
+                                    ctx.circular_tx_ids.insert(tx_id.to_string());
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if depth >= MAX_WASH_CYCLE_LEN || visited.contains(next) {
+                    continue;
+                }
+                let remaining_hops = MAX_WASH_CYCLE_LEN.saturating_sub(depth);
+                let reachable = ctx
+                    .dist_to_subject
+                    .get(next)
+                    .is_some_and(|&d| d <= remaining_hops);
+                if !reachable {
+                    continue;
+                }
+
+                visited.insert(next);
+                path.push(next);
+                dfs_visit(ctx, next, path, visited, new_min, new_max);
+                path.pop();
+                visited.remove(next);
+            }
+        }
+
+        let mut path = Vec::with_capacity(MAX_WASH_CYCLE_LEN);
+        path.push(subject_node);
+        let mut visited = BTreeSet::new();
+        visited.insert(subject_node);
+        let mut ctx = DfsCtx {
+            subject_node,
+            outgoing,
+            dist_to_subject: &dist_to_subject,
+            pair_txs,
+            cycles,
+            circular_tx_ids,
+            steps: 0,
+        };
+        dfs_visit(&mut ctx, subject_node, &mut path, &mut visited, 0, 0);
+    }
+
+    /// Detects simple flow-conserving wash-trading cycles of length `2 <= k <= 6` involving
+    /// `subject_agent_id` across all epochs `<= subject_owner_epoch` (preventing epoch-bump debt
+    /// laundering), aggregating split parallel edges `(A -> B)` over rolling `30d` (`2_592_000s`)
+    /// windows in normalized micro-USD (catching cross-currency `USD <-> USDC` rings, `RT-29`).
     ///
     /// Returns `(canonical_cycles, circular_transaction_ids)`.
     fn detect_wash_trading_for_agent(
@@ -2025,95 +3012,431 @@ impl ReputationLedger {
         subject_owner_epoch: u64,
     ) -> (Vec<Vec<String>>, BTreeSet<String>) {
         let subject_str = subject_agent_id.as_str();
-        let active_edges: Vec<&SettlementEdge> = self
+        let subject_company = self
+            .bindings
+            .get(subject_str)
+            .map(|b| b.principal_company_id.as_str());
+
+        let active_edges: Vec<(&SettlementEdge, WashCurrencyBucket, u128)> = self
             .settlement_edges
             .values()
-            .filter(|edge| {
+            .filter_map(|edge| {
                 let buyer_ok = edge.buyer_agent_id != subject_str
-                    || edge.buyer_owner_epoch.unwrap_or(0) == subject_owner_epoch;
+                    || edge.buyer_owner_epoch.unwrap_or(0) <= subject_owner_epoch;
                 let seller_ok = edge.seller_agent_id != subject_str
-                    || edge.seller_owner_epoch.unwrap_or(0) == subject_owner_epoch;
-                buyer_ok && seller_ok
+                    || edge.seller_owner_epoch.unwrap_or(0) <= subject_owner_epoch;
+                if !buyer_ok || !seller_ok {
+                    return None;
+                }
+                let code = CurrencyCode::from_str(&edge.currency).ok()?;
+                let micro = settlement_to_micro_usd(edge.amount_minor, code);
+                if micro == 0 {
+                    return None;
+                }
+                Some((edge, WashCurrencyBucket::from_currency(code), micro))
             })
             .collect();
 
         let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut circular_tx_ids: BTreeSet<String> = BTreeSet::new();
 
-        let mut by_pair: BTreeMap<(&str, &str, &str), Vec<&SettlementEdge>> = BTreeMap::new();
-        let mut outgoing_by_currency: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-
-        for edge in &active_edges {
-            by_pair
-                .entry((
-                    edge.currency.as_str(),
-                    edge.buyer_agent_id.as_str(),
-                    edge.seller_agent_id.as_str(),
-                ))
-                .or_default()
-                .push(edge);
-            outgoing_by_currency
-                .entry((edge.currency.as_str(), edge.buyer_agent_id.as_str()))
-                .or_default()
-                .insert(edge.seller_agent_id.as_str());
+        let mut by_bucket: BTreeMap<WashCurrencyBucket, Vec<(&SettlementEdge, u128)>> =
+            BTreeMap::new();
+        for (edge, bucket, micro) in active_edges {
+            by_bucket.entry(bucket).or_default().push((edge, micro));
         }
 
-        // 1. Detect 2-node reciprocal loops (`A -> B` and `B -> A` with similar amounts in same currency).
-        for (&(currency, a, b), edges_ab) in &by_pair {
-            if a == b || (a != subject_str && b != subject_str) {
-                continue;
-            }
-            if let Some(edges_ba) = by_pair.get(&(currency, b, a)) {
-                let mut found_similar = false;
-                for e_ab in edges_ab {
-                    for e_ba in edges_ba {
-                        if amounts_within_wash_tolerance(e_ab.amount_minor, e_ba.amount_minor) {
-                            found_similar = true;
-                            circular_tx_ids.insert(e_ab.transaction_id.clone());
-                            circular_tx_ids.insert(e_ba.transaction_id.clone());
-                        }
-                    }
-                }
-                if found_similar {
-                    cycles.insert(canonicalize_cycle(&[a, b]));
-                }
-            }
-        }
+        let has_multi_agent_companies = {
+            let mut seen_cos: BTreeSet<&str> = BTreeSet::new();
+            self.bindings
+                .values()
+                .any(|b| !seen_cos.insert(b.principal_company_id.as_str()))
+        };
 
-        // 2. Detect 3-node circular rings (`A -> B -> C -> A` in the same currency) involving `subject`.
-        for (&(currency, a), b_targets) in &outgoing_by_currency {
-            if a != subject_str {
+        for bucket_edges in by_bucket.values() {
+            let mut min_t = u64::MAX;
+            let mut max_t = 0_u64;
+            let mut incident_times: BTreeSet<u64> = BTreeSet::new();
+            let mut all_times: BTreeSet<u64> = BTreeSet::new();
+
+            for &(edge, _) in bucket_edges {
+                min_t = min_t.min(edge.settled_at_unix);
+                max_t = max_t.max(edge.settled_at_unix);
+                all_times.insert(edge.settled_at_unix);
+                let is_incident = edge.buyer_agent_id == subject_str
+                    || edge.seller_agent_id == subject_str
+                    || subject_company.is_some_and(|co| {
+                        let b_co = self
+                            .bindings
+                            .get(edge.buyer_agent_id.as_str())
+                            .map(|b| b.principal_company_id.as_str());
+                        let s_co = self
+                            .bindings
+                            .get(edge.seller_agent_id.as_str())
+                            .map(|b| b.principal_company_id.as_str());
+                        b_co == Some(co) || s_co == Some(co)
+                    });
+                if is_incident {
+                    incident_times.insert(edge.settled_at_unix);
+                }
+            }
+            if incident_times.is_empty() {
                 continue;
             }
-            for &b in b_targets {
-                if b == a {
-                    continue;
+
+            // Select deterministic rolling 30d window anchors `[win_start, win_end]`.
+            let window_ends: Vec<u64> = if max_t.saturating_sub(min_t) <= WASH_ROLLING_WINDOW_SECS {
+                vec![max_t]
+            } else {
+                let candidates: Vec<u64> = all_times
+                    .into_iter()
+                    .filter(|&t_end| {
+                        let win_start = t_end.saturating_sub(WASH_ROLLING_WINDOW_SECS);
+                        incident_times.range(win_start..=t_end).next().is_some()
+                    })
+                    .collect();
+                if candidates.len() <= MAX_WASH_WINDOW_ANCHORS {
+                    candidates
+                } else {
+                    candidates[candidates.len() - MAX_WASH_WINDOW_ANCHORS..].to_vec()
                 }
-                let Some(c_targets) = outgoing_by_currency.get(&(currency, b)) else {
-                    continue;
-                };
-                for &c in c_targets {
-                    if c == a || c == b {
+            };
+
+            for win_end in window_ends {
+                let win_start = win_end.saturating_sub(WASH_ROLLING_WINDOW_SECS);
+                let mut agg_flow: BTreeMap<(&str, &str), u128> = BTreeMap::new();
+                let mut pair_txs: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+
+                for &(edge, micro) in bucket_edges {
+                    if edge.settled_at_unix < win_start || edge.settled_at_unix > win_end {
                         continue;
                     }
-                    let closes_ring = outgoing_by_currency
-                        .get(&(currency, c))
-                        .is_some_and(|back| back.contains(a));
-                    if closes_ring {
-                        cycles.insert(canonicalize_cycle(&[a, b, c]));
-                        for pair in [(a, b), (b, c), (c, a)] {
-                            if let Some(edges) = by_pair.get(&(currency, pair.0, pair.1)) {
-                                for edge in edges {
-                                    circular_tx_ids.insert(edge.transaction_id.clone());
-                                }
-                            }
-                        }
+                    let u = edge.buyer_agent_id.as_str();
+                    let v = edge.seller_agent_id.as_str();
+                    if u == v {
+                        continue;
                     }
+                    let flow_slot = agg_flow.entry((u, v)).or_insert(0);
+                    *flow_slot = flow_slot.saturating_add(micro);
+                    pair_txs
+                        .entry((u, v))
+                        .or_default()
+                        .push(edge.transaction_id.as_str());
+                }
+
+                let mut outgoing: BTreeMap<&str, Vec<(&str, u128)>> = BTreeMap::new();
+                let mut reverse_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                for (&(u, v), &flow) in &agg_flow {
+                    outgoing.entry(u).or_default().push((v, flow));
+                    reverse_adj.entry(v).or_default().push(u);
+                }
+
+                Self::search_window_flow_conserving_cycles(
+                    subject_str,
+                    &outgoing,
+                    &reverse_adj,
+                    &pair_txs,
+                    &mut cycles,
+                    &mut circular_tx_ids,
+                );
+
+                // Defense-in-depth: also detect multi-principal same-company wash rings
+                // (`co_a(a1) -> co_b(b1) -> co_a(a2)`).
+                if has_multi_agent_companies && let Some(subj_co) = subject_company {
+                    let mut co_agg_flow: BTreeMap<(&str, &str), u128> = BTreeMap::new();
+                    let mut co_pair_txs: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+                    for &(edge, micro) in bucket_edges {
+                        if edge.settled_at_unix < win_start || edge.settled_at_unix > win_end {
+                            continue;
+                        }
+                        let u_co = self
+                            .bindings
+                            .get(edge.buyer_agent_id.as_str())
+                            .map_or(edge.buyer_agent_id.as_str(), |b| {
+                                b.principal_company_id.as_str()
+                            });
+                        let v_co = self
+                            .bindings
+                            .get(edge.seller_agent_id.as_str())
+                            .map_or(edge.seller_agent_id.as_str(), |b| {
+                                b.principal_company_id.as_str()
+                            });
+                        if u_co == v_co {
+                            continue;
+                        }
+                        let flow_slot = co_agg_flow.entry((u_co, v_co)).or_insert(0);
+                        *flow_slot = flow_slot.saturating_add(micro);
+                        co_pair_txs
+                            .entry((u_co, v_co))
+                            .or_default()
+                            .push(edge.transaction_id.as_str());
+                    }
+                    let mut co_out: BTreeMap<&str, Vec<(&str, u128)>> = BTreeMap::new();
+                    let mut co_rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                    for (&(u_co, v_co), &flow) in &co_agg_flow {
+                        co_out.entry(u_co).or_default().push((v_co, flow));
+                        co_rev.entry(v_co).or_default().push(u_co);
+                    }
+                    Self::search_window_flow_conserving_cycles(
+                        subj_co,
+                        &co_out,
+                        &co_rev,
+                        &co_pair_txs,
+                        &mut cycles,
+                        &mut circular_tx_ids,
+                    );
                 }
             }
         }
 
         (cycles.into_iter().collect(), circular_tx_ids)
+    }
+
+    /// Computes the **`SOTA-12` Anduin / TraceRank Dinic Max-Flow Min-Cut** Sybil trust cap
+    /// (`0..=100` positive score points above `base_prior_score()`) for `subject` as of `now_unix`
+    /// (`arXiv:2611.05586`, `RT-29`).
+    ///
+    /// - Connects super-source `S` (`node 0`) to verified, non-revoked, non-quarantined, non-wash
+    ///   anchor companies (`C != subject_company`) with capacity proportional to their KYA tier
+    ///   ([`KyaVerificationTier::anchor_flow_capacity_micro_usd`]; `0` for `Unverified`).
+    /// - Sizes directed company-level settlement edges by verified, non-wash, non-disputed
+    ///   settlement volume (`>= $10.00` / [`MIN_TRUST_SETTLEMENT_MICRO_USD`]) within the rolling
+    ///   `30d` window `[now_unix - 2_592_000, now_unix]`, capped per company-pair at
+    ///   [`MAX_COMPANY_PAIR_FLOW_MICRO_USD`].
+    /// - Ensures isolated sockpuppet clusters with zero flow from verified anchors earn **`0`**
+    ///   positive reputation gain above their base prior.
+    #[must_use]
+    pub fn compute_max_flow_trust_cap(&self, subject: &PrincipalId, now_unix: u64) -> u32 {
+        if self.settlement_edges.is_empty()
+            || self.is_principal_revoked(subject)
+            || self.is_principal_quarantined(subject)
+        {
+            return 0;
+        }
+        let Some(subject_binding) = self.bindings.get(subject.as_str()) else {
+            return 0;
+        };
+        let sink_company = subject_binding.principal_company_id.as_str();
+
+        // 1. Identify all wash-flagged principals and circular transaction IDs across the ledger.
+        let mut wash_flagged_principals: BTreeSet<&str> = BTreeSet::new();
+        let mut all_circular_tx_ids: BTreeSet<String> = BTreeSet::new();
+        for (aid, binding) in &self.bindings {
+            if let Ok(pid) = PrincipalId::parse(aid) {
+                let (cyc, txs) =
+                    self.detect_wash_trading_for_agent(&pid, binding.principal_owner_epoch);
+                if !cyc.is_empty() {
+                    wash_flagged_principals.insert(aid.as_str());
+                    all_circular_tx_ids.extend(txs);
+                }
+            }
+        }
+        if wash_flagged_principals.contains(subject.as_str()) {
+            return 0;
+        }
+
+        // Exclude transactions carrying negative tags (`SlaBreach`, `DisputeLost`) or negative
+        // ratings (`< 5000 bps`) from transmitting positive trust flow downstream.
+        let mut negative_tainted_txs: BTreeSet<&str> = BTreeSet::new();
+        for att in &self.attestations {
+            if att.rating_bps < NEUTRAL_RATING_BPS || att.tags.iter().any(|t| t.is_negative()) {
+                negative_tainted_txs.insert(att.transaction_id.as_str());
+            }
+        }
+
+        // 2. Collect anchor capacities per company (`C != sink_company`) and all company vertices.
+        let mut company_set: BTreeSet<&str> = BTreeSet::new();
+        company_set.insert(sink_company);
+        let mut company_anchor_cap: BTreeMap<&str, u128> = BTreeMap::new();
+
+        for (aid, binding) in &self.bindings {
+            let co = binding.principal_company_id.as_str();
+            company_set.insert(co);
+            if co == sink_company || wash_flagged_principals.contains(aid.as_str()) {
+                continue;
+            }
+            let Ok(pid) = PrincipalId::parse(aid) else {
+                continue;
+            };
+            if self.is_principal_revoked(&pid) || self.is_principal_quarantined(&pid) {
+                continue;
+            }
+            let tier_cap = binding.kya_tier.anchor_flow_capacity_micro_usd();
+            if tier_cap > 0 {
+                let slot = company_anchor_cap.entry(co).or_insert(0);
+                if tier_cap > *slot {
+                    *slot = tier_cap;
+                }
+            }
+        }
+        if company_anchor_cap.is_empty() {
+            return 0;
+        }
+
+        // 3. Aggregate verified, non-wash, non-disputed directed trust-flow capacities >= $10.00
+        //    within the active 30d rolling window, capped per `(from_company, to_company)` pair.
+        let win_start = now_unix.saturating_sub(WASH_ROLLING_WINDOW_SECS);
+        let mut pair_caps: BTreeMap<(&str, &str), u128> = BTreeMap::new();
+
+        for edge in self.settlement_edges.values() {
+            if all_circular_tx_ids.contains(&edge.transaction_id)
+                || negative_tainted_txs.contains(edge.transaction_id.as_str())
+            {
+                continue;
+            }
+            if now_unix > 0
+                && edge.settled_at_unix > 0
+                && (edge.settled_at_unix > now_unix || edge.settled_at_unix < win_start)
+            {
+                continue;
+            }
+            let (Some(buyer_b), Some(seller_b)) = (
+                self.bindings.get(edge.buyer_agent_id.as_str()),
+                self.bindings.get(edge.seller_agent_id.as_str()),
+            ) else {
+                continue;
+            };
+            if edge.buyer_owner_epoch != Some(buyer_b.principal_owner_epoch)
+                || edge.seller_owner_epoch != Some(seller_b.principal_owner_epoch)
+            {
+                continue;
+            }
+            let (Ok(buyer_pid), Ok(seller_pid)) = (
+                PrincipalId::parse(&edge.buyer_agent_id),
+                PrincipalId::parse(&edge.seller_agent_id),
+            ) else {
+                continue;
+            };
+            if self.is_principal_revoked(&buyer_pid)
+                || self.is_principal_quarantined(&buyer_pid)
+                || self.is_principal_revoked(&seller_pid)
+                || self.is_principal_quarantined(&seller_pid)
+            {
+                continue;
+            }
+            let buyer_co = buyer_b.principal_company_id.as_str();
+            let seller_co = seller_b.principal_company_id.as_str();
+            if buyer_co == seller_co {
+                continue;
+            }
+            let Ok(code) = CurrencyCode::from_str(&edge.currency) else {
+                continue;
+            };
+            let micro_usd = settlement_to_micro_usd(edge.amount_minor, code);
+            if micro_usd < MIN_TRUST_SETTLEMENT_MICRO_USD {
+                continue;
+            }
+            company_set.insert(buyer_co);
+            company_set.insert(seller_co);
+            let slot = pair_caps.entry((buyer_co, seller_co)).or_insert(0);
+            *slot = slot
+                .saturating_add(micro_usd)
+                .min(MAX_COMPANY_PAIR_FLOW_MICRO_USD);
+        }
+
+        // Bilateral Buyer-role trust flow: when a verified non-wash Seller explicitly signs a
+        // positive `ReputationRole::Buyer` attestation (`rating_bps > 5000`, zero negative tags)
+        // on a `>= $10.00` settlement, trust flows `seller_company -> buyer_company`.
+        for att in &self.attestations {
+            if att.subject_role != ReputationRole::Buyer
+                || att.rating_bps <= NEUTRAL_RATING_BPS
+                || att.tags.iter().any(|t| t.is_negative())
+                || all_circular_tx_ids.contains(&att.transaction_id)
+                || negative_tainted_txs.contains(att.transaction_id.as_str())
+            {
+                continue;
+            }
+            if now_unix > 0 && (att.issued_at_unix > now_unix || att.issued_at_unix < win_start) {
+                continue;
+            }
+            let (Some(buyer_b), Some(seller_b)) = (
+                self.bindings.get(att.subject_agent_id.as_str()),
+                self.bindings.get(att.attestor_agent_id.as_str()),
+            ) else {
+                continue;
+            };
+            if att.subject_owner_epoch != buyer_b.principal_owner_epoch {
+                continue;
+            }
+            let (Ok(buyer_pid), Ok(seller_pid)) = (
+                PrincipalId::parse(&att.subject_agent_id),
+                PrincipalId::parse(&att.attestor_agent_id),
+            ) else {
+                continue;
+            };
+            if self.is_principal_revoked(&buyer_pid)
+                || self.is_principal_quarantined(&buyer_pid)
+                || self.is_principal_revoked(&seller_pid)
+                || self.is_principal_quarantined(&seller_pid)
+            {
+                continue;
+            }
+            let buyer_co = buyer_b.principal_company_id.as_str();
+            let seller_co = seller_b.principal_company_id.as_str();
+            if buyer_co == seller_co {
+                continue;
+            }
+            let Ok(code) = CurrencyCode::from_str(&att.currency) else {
+                continue;
+            };
+            let micro_usd = settlement_to_micro_usd(att.settlement_amount_minor, code);
+            if micro_usd < MIN_TRUST_SETTLEMENT_MICRO_USD {
+                continue;
+            }
+            company_set.insert(buyer_co);
+            company_set.insert(seller_co);
+            let slot = pair_caps.entry((seller_co, buyer_co)).or_insert(0);
+            *slot = slot
+                .saturating_add(micro_usd)
+                .min(MAX_COMPANY_PAIR_FLOW_MICRO_USD);
+        }
+
+        if pair_caps.is_empty() {
+            return 0;
+        }
+
+        // 4. Deterministic BTreeMap node indexing (`0 = SuperSource S`, `1..=N` sorted companies).
+        let mut company_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+        for (offset, &co) in company_set.iter().enumerate() {
+            company_to_idx.insert(co, offset + 1);
+        }
+        let Some(&sink_idx) = company_to_idx.get(sink_company) else {
+            return 0;
+        };
+
+        let mut dinic = DinicMaxFlow::with_nodes(company_set.len() + 1);
+        for (&co, &cap) in &company_anchor_cap {
+            if let Some(&co_idx) = company_to_idx.get(co) {
+                dinic.add_directed_edge(0, co_idx, cap);
+            }
+        }
+        for (&(u_co, v_co), &cap) in &pair_caps {
+            if let (Some(&u_idx), Some(&v_idx)) =
+                (company_to_idx.get(u_co), company_to_idx.get(v_co))
+            {
+                dinic.add_directed_edge(u_idx, v_idx, cap);
+            }
+        }
+
+        let max_flow_micro_usd = dinic.max_flow(0, sink_idx);
+        let flow_points = (max_flow_micro_usd / FLOW_PER_POINT_USD_MICRO).min(100);
+        u32::try_from(flow_points).unwrap_or(100)
+    }
+
+    fn latest_observed_unix(&self) -> u64 {
+        let max_att = self
+            .attestations
+            .iter()
+            .map(|a| a.issued_at_unix)
+            .max()
+            .unwrap_or(0);
+        let max_edge = self
+            .settlement_edges
+            .values()
+            .map(|e| e.settled_at_unix)
+            .max()
+            .unwrap_or(0);
+        max_att.max(max_edge)
     }
 
     /// Fallible canonical reputation evaluation validating `agent_id` via [`PrincipalId::parse`]
@@ -2177,15 +3500,26 @@ impl ReputationLedger {
 
         for att in subject_attestations {
             let in_current_epoch = att.subject_owner_epoch == owner_epoch;
+            let in_active_or_prior_epoch = att.subject_owner_epoch <= owner_epoch;
             // Deduplicate tags into a BTreeSet so repeated tags in a Vec cannot multiply penalties (RT-29).
             let unique_tags: BTreeSet<ReputationTag> = att.tags.iter().copied().collect();
 
             for &tag in &unique_tags {
-                // Defense-in-depth: counterparty quarantine tags are blocked on write/deserialize,
-                // and only gate-signed security_slashes can trigger quarantine.
-                if in_current_epoch && tag.is_negative() && !tag.is_security_quarantine_tag() {
+                // RT-29: DisputeLost and SlaBreach penalties persist across ALL epochs <= owner_epoch
+                // so bad debt can NEVER be laundered via principal ownership transfer!
+                if in_active_or_prior_epoch
+                    && tag.is_negative()
+                    && !tag.is_security_quarantine_tag()
+                {
                     penalty_points = penalty_points.saturating_add(tag.penalty_points());
                 }
+            }
+
+            if in_active_or_prior_epoch && att.rating_bps < NEUTRAL_RATING_BPS {
+                // Negative ratings always apply at full weight across all epochs <= owner_epoch.
+                let deficit = i64::from(NEUTRAL_RATING_BPS) - i64::from(att.rating_bps);
+                negative_rating_scaled =
+                    negative_rating_scaled.saturating_add(deficit.saturating_mul(200));
             }
 
             if !in_current_epoch {
@@ -2197,12 +3531,16 @@ impl ReputationLedger {
             let is_circular = circular_tx_ids.contains(&att.transaction_id);
             let has_negative_tag = unique_tags.iter().any(|t| t.is_negative());
 
-            if att.rating_bps < NEUTRAL_RATING_BPS {
-                // Negative ratings always apply at full weight (never damped or skipped).
-                let deficit = i64::from(NEUTRAL_RATING_BPS) - i64::from(att.rating_bps);
-                negative_rating_scaled =
-                    negative_rating_scaled.saturating_add(deficit.saturating_mul(200));
-            } else if att.rating_bps > NEUTRAL_RATING_BPS && !is_circular && !has_negative_tag {
+            if att.rating_bps > NEUTRAL_RATING_BPS && !is_circular && !has_negative_tag {
+                // RT-29: Enforce >= $10.00 (`10_000_000` micro-USD) settlement floor so $0.01 dust
+                // trades cannot farm `unique_counterparties`, HNP multipliers, or positive score!
+                let micro_usd = CurrencyCode::from_str(&att.currency).map_or(0, |code| {
+                    settlement_to_micro_usd(att.settlement_amount_minor, code)
+                });
+                if micro_usd < MIN_TRUST_SETTLEMENT_MICRO_USD {
+                    continue;
+                }
+
                 // Deduplicate counterparty diversity & pairwise Sybil weights by registered company_id.
                 let counterparty_bucket = self
                     .bindings
@@ -2247,13 +3585,20 @@ impl ReputationLedger {
             u32::try_from((negative_rating_scaled / SCORE_UNIT_SCALE).max(0)).unwrap_or(u32::MAX);
         let penalty_points_u32 = u32::try_from(penalty_points.max(0)).unwrap_or(u32::MAX);
 
+        // SOTA-12: Bound positive reputation gain by Dinic Max-Flow Min-Cut from verified anchors.
+        let flow_cap = if positive_points == 0 || has_gate_security_slash || revoked {
+            0
+        } else {
+            self.compute_max_flow_trust_cap(principal, self.latest_observed_unix())
+        };
+
         let kernel_score = compute_bounded_reputation_score(
             kya_tier.base_prior_score(),
             positive_points,
             negative_rating_points,
             penalty_points_u32,
             has_gate_security_slash,
-            None,
+            Some(flow_cap),
         );
 
         let score = if revoked { 0 } else { kernel_score.score };
@@ -2314,6 +3659,8 @@ impl<'de> Deserialize<'de> for ReputationLedger {
             #[serde(default, alias = "trusted_gate_verifying_keys")]
             trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
             bindings: BTreeMap<String, AgentPrincipalBinding>,
+            #[serde(default, alias = "historical_verifying_keys")]
+            historical_verifying_keys: BTreeMap<String, BTreeSet<String>>,
             #[serde(alias = "revoked_registry")]
             revoked_registry: RevokedAgentRegistry,
             attestations: Vec<ReputationAttestation>,
@@ -2340,7 +3687,22 @@ impl<'de> Deserialize<'de> for ReputationLedger {
 
         ledger.revoked_registry = raw.revoked_registry;
 
-        let mut seen_vks: BTreeSet<String> = BTreeSet::new();
+        for (hist_pid, hist_vks) in raw.historical_verifying_keys {
+            let pid = PrincipalId::parse(&hist_pid).map_err(serde::de::Error::custom)?;
+            let mut normalized_set = BTreeSet::new();
+            for vk_hex in hist_vks {
+                let (_, norm) =
+                    decode_ed25519_verifying_key_hex(&vk_hex).map_err(serde::de::Error::custom)?;
+                normalized_set.insert(norm);
+            }
+            if !normalized_set.is_empty() {
+                ledger
+                    .historical_verifying_keys
+                    .insert(pid.into_inner(), normalized_set);
+            }
+        }
+
+        let mut seen_vks: BTreeSet<[u8; 32]> = BTreeSet::new();
         for (key, binding) in raw.bindings {
             let key_pid = PrincipalId::parse(&key).map_err(serde::de::Error::custom)?;
             if key_pid.as_str() != binding.agent_id {
@@ -2349,8 +3711,8 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                     binding.agent_id
                 )));
             }
-            binding.validate().map_err(serde::de::Error::custom)?;
-            if !seen_vks.insert(binding.verifying_key_hex.clone()) {
+            let vk_bytes = binding.validate().map_err(serde::de::Error::custom)?;
+            if !seen_vks.insert(vk_bytes) {
                 return Err(serde::de::Error::custom(format!(
                     "duplicate verifying_key_hex in ReputationLedger snapshot for '{}'",
                     binding.agent_id
@@ -2363,13 +3725,10 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                     .unwrap_or_else(|| "revoked in snapshot".to_string());
                 ledger
                     .revoked_registry
-                    .revoke_agent(key_pid.as_str(), reason.clone())
-                    .map_err(serde::de::Error::custom)?;
-                ledger
-                    .revoked_registry
-                    .revoke_verifying_key_hex(&binding.verifying_key_hex, reason)
+                    .revoke_tuple(&key_pid, &vk_bytes, None, reason)
                     .map_err(serde::de::Error::custom)?;
             }
+            ledger.active_verifying_keys.insert(vk_bytes, key.clone());
             ledger.bindings.insert(key, binding);
         }
 
@@ -2412,8 +3771,20 @@ impl<'de> Deserialize<'de> for ReputationLedger {
             let attestor_vk = attestor_binding
                 .verifying_key_bytes()
                 .map_err(serde::de::Error::custom)?;
-            att.verify_signature(&attestor_vk)
-                .map_err(serde::de::Error::custom)?;
+            if let Err(primary_err) = att.verify_signature(&attestor_vk) {
+                let verified_historical = ledger
+                    .historical_verifying_keys
+                    .get(attestor.as_str())
+                    .is_some_and(|hist_set| {
+                        hist_set.iter().any(|vk_hex| {
+                            decode_ed25519_verifying_key_hex(vk_hex)
+                                .is_ok_and(|(hist_vk, _)| att.verify_signature(&hist_vk).is_ok())
+                        })
+                    });
+                if !verified_historical {
+                    return Err(serde::de::Error::custom(primary_err));
+                }
+            }
         }
 
         for (subj, tag, ev) in &raw.seen_slash_keys {
@@ -2473,8 +3844,13 @@ impl<'de> Deserialize<'de> for ReputationLedger {
 // 4. Dynamic Commerce Policy Gates (`ReputationTrustPolicy`)
 // ============================================================================
 
+const fn default_min_buyer_score_for_allowed() -> u8 {
+    30
+}
+
 /// Dynamic commerce policy mapping verified buyer and seller [`ReputationScoreBreakdown`] metrics
-/// to autonomous HNP authorization, HITL escalation, hard blocks, and `InvoiceNetTerms` credit.
+/// to autonomous HNP authorization, HITL escalation, hard blocks, and `InvoiceNetTerms` credit
+/// (`RT-29`, `RT-40`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReputationTrustPolicy {
@@ -2484,6 +3860,11 @@ pub struct ReputationTrustPolicy {
     pub min_seller_unique_buyers_for_hnp: u64,
     #[serde(alias = "min_seller_score_for_hitl_allowed")]
     pub min_seller_score_for_hitl_allowed: u8,
+    #[serde(
+        default = "default_min_buyer_score_for_allowed",
+        alias = "min_buyer_score_for_allowed"
+    )]
+    pub min_buyer_score_for_allowed: u8,
     #[serde(alias = "min_buyer_score_for_net_terms")]
     pub min_buyer_score_for_net_terms: u8,
     #[serde(alias = "min_buyer_unique_sellers_for_net_terms")]
@@ -2498,6 +3879,7 @@ impl Default for ReputationTrustPolicy {
             min_seller_score_for_hnp: 80,
             min_seller_unique_buyers_for_hnp: 3,
             min_seller_score_for_hitl_allowed: 30,
+            min_buyer_score_for_allowed: default_min_buyer_score_for_allowed(),
             min_buyer_score_for_net_terms: 80,
             min_buyer_unique_sellers_for_net_terms: 2,
             max_autonomous_discount_for_unverified_buyer_bps: 300,
@@ -2576,6 +3958,7 @@ impl ReputationTrustPolicy {
             min_seller_score_for_hnp: rules.min_seller_reputation_for_hnp,
             min_seller_unique_buyers_for_hnp: defaults.min_seller_unique_buyers_for_hnp,
             min_seller_score_for_hitl_allowed: defaults.min_seller_score_for_hitl_allowed,
+            min_buyer_score_for_allowed: defaults.min_buyer_score_for_allowed,
             min_buyer_score_for_net_terms: rules.min_buyer_reputation_for_net_terms,
             min_buyer_unique_sellers_for_net_terms: defaults.min_buyer_unique_sellers_for_net_terms,
             max_autonomous_discount_for_unverified_buyer_bps: rules
@@ -2698,12 +4081,12 @@ impl ReputationTrustPolicy {
                 ),
             });
         }
-        if breakdown.score < self.min_seller_score_for_hitl_allowed {
+        if breakdown.score < self.min_buyer_score_for_allowed {
             return Ok(BuyerCreditDecision::BlockBuyer {
                 score: breakdown.score,
                 reason: format!(
-                    "buyer '{}' score {} is below minimum allowed trust floor {}",
-                    buyer_pid, breakdown.score, self.min_seller_score_for_hitl_allowed
+                    "buyer '{}' score {} is below minimum allowed buyer trust floor {}",
+                    buyer_pid, breakdown.score, self.min_buyer_score_for_allowed
                 ),
             });
         }
@@ -2838,7 +4221,9 @@ impl ReputationTrustPolicy {
     }
 
     /// Fallible variant of [`Self::effective_max_autonomous_discount_bps`] returning
-    /// [`WebMcpGateError::CanonicalIdentifierInvalid`] on non-canonical `buyer_id` (`RT-06`).
+    /// [`WebMcpGateError::CanonicalIdentifierInvalid`] on non-canonical `buyer_id` and `Ok(0)`
+    /// whenever the agent is revoked, quarantined, wash-flagged, or [`TrustGateDecision::HardBlocked`]
+    /// (`RT-06`, `RT-29`, `RT-40`).
     pub fn try_effective_max_autonomous_discount_bps(
         &self,
         buyer_id: &str,
@@ -2847,11 +4232,20 @@ impl ReputationTrustPolicy {
     ) -> Result<u16, WebMcpGateError> {
         let buyer_pid = PrincipalId::parse(buyer_id)?;
         let breakdown = ledger.compute_principal_score_breakdown(&buyer_pid);
-        if breakdown.revoked
-            || breakdown.quarantined
-            || breakdown.wash_trading_flagged
-            || breakdown.score < self.min_seller_score_for_hitl_allowed
-        {
+        if breakdown.revoked || breakdown.quarantined || breakdown.wash_trading_flagged {
+            return Ok(0);
+        }
+        let hard_blocked = matches!(
+            self.evaluate_trust_gate(
+                buyer_pid.as_str(),
+                ReputationRole::Buyer,
+                false,
+                SalesPaymentRail::CardNetworkAp2,
+                ledger,
+            ),
+            Err(_) | Ok(TrustGateDecision::HardBlocked { .. })
+        );
+        if hard_blocked || breakdown.score < self.min_buyer_score_for_allowed {
             return Ok(0);
         }
         if !breakdown.kya_tier.is_verified() {
@@ -3365,7 +4759,8 @@ mod tests {
         assert_eq!(before.score, 80);
         assert_eq!(before.unique_counterparties, 3);
 
-        // Transfer ownership to a new principal -> epoch atomically increments to 2.
+        // Transfer ownership to a new principal -> epoch atomically increments to 2 and KYA tier
+        // resets to `Unverified` (prior 35) while clearing prior owner's discovery endpoints (`RT-29`).
         let new_epoch = ledger.transfer_principal_owner(
             "seller-erc8004",
             "acquirer_shell_llc",
@@ -3373,10 +4768,11 @@ mod tests {
         )?;
         assert_eq!(new_epoch, 2);
 
-        // Legacy epoch-1 positive attestations are strictly isolated; score resets to base prior (50)!
+        // Legacy epoch-1 positive attestations are strictly isolated; score resets to Unverified prior (35)!
         let after = ledger.evaluate_agent_reputation("seller-erc8004")?;
         assert_eq!(after.owner_epoch, 2);
-        assert_eq!(after.score, 50);
+        assert_eq!(after.kya_tier, KyaVerificationTier::Unverified);
+        assert_eq!(after.score, 35);
         assert_eq!(after.verified_receipt_count, 0);
         assert_eq!(after.unique_counterparties, 0);
 
@@ -3713,14 +5109,31 @@ mod tests {
             Err(WebMcpGateError::ReputationInsufficient { score: 0, .. })
         ));
 
-        // Bad actor attempts to launder quarantine via principal ownership transfer -> still quarantined & score 0!
-        let next_epoch = ledger.transfer_principal_owner(
+        // RT-29: Bad actor attempting to escape/launder quarantine via principal ownership transfer
+        // (unsigned or dual-signed) is REJECTED fail-closed with `SecurityQuarantineActive`, and
+        // remains permanently quarantined at score 0!
+        assert!(matches!(
+            ledger.transfer_principal_owner(
+                "rugpull-seller",
+                "new_shell_co",
+                &shell_owner.verifying_key_hex(),
+            ),
+            Err(WebMcpGateError::SecurityQuarantineActive { .. })
+        ));
+        let signed_escape_attempt = OwnerEpochTransferProof::seal_dual_signed(
             "rugpull-seller",
+            1,
             "new_shell_co",
-            &shell_owner.verifying_key_hex(),
+            1_700_001_000,
+            &seller_id,
+            &shell_owner,
         )?;
-        assert_eq!(next_epoch, 2);
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(&signed_escape_attempt, 1_700_001_005),
+            Err(WebMcpGateError::SecurityQuarantineActive { .. })
+        ));
         let bd_after = ledger.evaluate_agent_reputation("rugpull-seller")?;
+        assert_eq!(bd_after.owner_epoch, 1);
         assert!(bd_after.quarantined);
         assert_eq!(bd_after.security_incidents, 1);
         assert_eq!(bd_after.score, 0);
@@ -6019,6 +7432,1292 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    // ========================================================================
+    // v0.4.0 Wave 2 Security & SOTA Hardening Tests (RT-29, RT-40, SOTA-12)
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_sequenced_settlement_receipt(
+        tx_seed: &str,
+        buyer_agent_id: &str,
+        buyer_company_id: &str,
+        merchant_id: &str,
+        amount_minor: u64,
+        currency: &str,
+        issued_at_unix: u64,
+        gate_signer: &Ed25519Identity,
+    ) -> Result<SalesSettlementReceipt, WebMcpGateError> {
+        let checkout_hash = jcs_sha256_hex(&json!({
+            "tx": tx_seed,
+            "buyer": buyer_agent_id,
+            "merchant": merchant_id,
+            "amountMinor": amount_minor,
+            "currency": currency,
+            "iat": issued_at_unix,
+        }))?;
+        let checkout_bytes = CanonicalHex64::parse(&checkout_hash)?.to_bytes();
+        let transaction_id = base64url_encode(&checkout_bytes);
+        let intent_hash = jcs_sha256_hex(&json!({ "intentFor": tx_seed, "iat": issued_at_unix }))?;
+        let payment_hash =
+            jcs_sha256_hex(&json!({ "paymentFor": tx_seed, "iat": issued_at_unix }))?;
+        let idempotency_key = format!("idem-{tx_seed}");
+        let merchant_origin = "https://seller.example.com".to_string();
+        let state_version = 1_u64;
+        let payment_rail = if currency == "USDC" {
+            SalesPaymentRail::UsdcX402
+        } else {
+            SalesPaymentRail::CardNetworkAp2
+        };
+        let hitl_ticket_hash_sha256: Option<String> = None;
+
+        let audit_payload = json!({
+            "transactionId": transaction_id,
+            "intentHashSha256": intent_hash,
+            "checkoutHashSha256": checkout_hash,
+            "paymentHashSha256": payment_hash,
+            "hitlTicketHashSha256": hitl_ticket_hash_sha256,
+            "merchantId": merchant_id,
+            "merchantOrigin": merchant_origin,
+            "buyerAgentId": buyer_agent_id,
+            "buyerCompanyId": buyer_company_id,
+            "stateVersion": state_version,
+            "totalAmountMinor": amount_minor,
+            "currency": currency,
+            "paymentRail": payment_rail,
+            "idempotencyKey": idempotency_key,
+        });
+        let audit_receipt = SignedAuditReceipt::seal_json_and_sign_sequenced(
+            1,
+            issued_at_unix,
+            "invoke_gated_sales_tool",
+            buyer_agent_id,
+            &merchant_origin,
+            Some("complete_checkout"),
+            false,
+            true,
+            &audit_payload,
+            None,
+            gate_signer,
+        )?;
+        Ok(SalesSettlementReceipt {
+            transaction_id,
+            intent_hash_sha256: intent_hash,
+            checkout_hash_sha256: checkout_hash,
+            payment_hash_sha256: payment_hash,
+            hitl_ticket_hash_sha256,
+            merchant_id: merchant_id.to_string(),
+            merchant_origin,
+            buyer_agent_id: buyer_agent_id.to_string(),
+            buyer_company_id: buyer_company_id.to_string(),
+            state_version,
+            total_amount_minor: amount_minor,
+            currency: currency.to_string(),
+            payment_rail,
+            idempotency_key,
+            human_present: false,
+            audit_receipt,
+        })
+    }
+
+    #[test]
+    fn rt29_detects_4node_and_6node_wash_rings_and_respects_30d_window_and_25pct_conservation()
+    -> Result<(), WebMcpGateError> {
+        // Exact 75.00% (`min * 10_000 >= max * 7_500`) flow-conservation helper boundaries.
+        assert!(!flows_within_conservation_tolerance(0, 10_000));
+        assert!(!flows_within_conservation_tolerance(10_000, 0));
+        assert!(flows_within_conservation_tolerance(7_500, 10_000));
+        assert!(!flows_within_conservation_tolerance(7_499, 10_000));
+        assert!(flows_within_conservation_tolerance(
+            u128::from(u64::MAX),
+            u128::from(u64::MAX)
+        ));
+
+        let gate = derive_identity("rt29-k6-gate");
+        let policy = ReputationTrustPolicy::default();
+
+        // 1. 4-Node Wash Ring (`w4-a -> w4-b -> w4-c -> w4-d -> w4-a`, $1000 -> $950 -> $900 -> $850).
+        let mut ledger_4 = make_ledger_with_gate(&gate)?;
+        let n4 = ["w4-a", "w4-b", "w4-c", "w4-d"];
+        let mut k4 = Vec::new();
+        for name in n4 {
+            let key = derive_identity(name);
+            ledger_4.register_agent(make_binding(
+                name,
+                &format!("{name}_co"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &key,
+            ))?;
+            k4.push(key);
+        }
+        let amounts_4 = [100_000_u64, 95_000, 90_000, 85_000];
+        for idx in 0..4_usize {
+            let buyer = n4[idx];
+            let seller = n4[(idx + 1) % 4];
+            let rec = make_sequenced_settlement_receipt(
+                &format!("tx-w4-{idx}"),
+                buyer,
+                &format!("{buyer}_co"),
+                seller,
+                amounts_4[idx],
+                "USD",
+                1_700_500_000 + (idx as u64) * 60,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-w4-{idx}"),
+                seller,
+                ReputationRole::Seller,
+                1,
+                buyer,
+                &rec,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                1_700_500_000 + (idx as u64) * 60 + 5,
+                &k4[idx],
+            )?;
+            ledger_4.record_receipt_backed_attestation(
+                att,
+                &rec,
+                &k4[idx].verifying_key_bytes(),
+            )?;
+        }
+        for name in n4 {
+            let bd = ledger_4.evaluate_agent_reputation(name)?;
+            assert!(bd.wash_trading_flagged);
+            assert_eq!(
+                bd.wash_trading_cycles,
+                vec![vec![
+                    "w4-a".to_string(),
+                    "w4-b".to_string(),
+                    "w4-c".to_string(),
+                    "w4-d".to_string(),
+                    "w4-a".to_string(),
+                ]]
+            );
+            assert_eq!(bd.score, 40); // 60 KYB prior + 0 circular gain - 20 wash penalty
+            assert_eq!(
+                policy.effective_max_autonomous_discount_bps(name, 1_000, &ledger_4),
+                0
+            );
+            assert!(matches!(
+                policy.require_minimum_reputation(name, 10, &ledger_4),
+                Err(WebMcpGateError::ReputationInsufficient { .. })
+            ));
+        }
+
+        // 2. 6-Node Wash Ring (`w6-1 -> w6-2 -> w6-3 -> w6-4 -> w6-5 -> w6-6 -> w6-1`, 80% flow conserved).
+        let mut ledger_6 = make_ledger_with_gate(&gate)?;
+        let n6 = ["w6-1", "w6-2", "w6-3", "w6-4", "w6-5", "w6-6"];
+        let mut k6 = Vec::new();
+        for name in n6 {
+            let key = derive_identity(name);
+            ledger_6.register_agent(make_binding(
+                name,
+                &format!("{name}_co"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &key,
+            ))?;
+            k6.push(key);
+        }
+        let amounts_6 = [50_000_u64, 48_000, 46_000, 44_000, 42_000, 40_000];
+        for idx in 0..6_usize {
+            let buyer = n6[idx];
+            let seller = n6[(idx + 1) % 6];
+            let rec = make_sequenced_settlement_receipt(
+                &format!("tx-w6-{idx}"),
+                buyer,
+                &format!("{buyer}_co"),
+                seller,
+                amounts_6[idx],
+                "USD",
+                1_700_600_000 + (idx as u64) * 300,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-w6-{idx}"),
+                seller,
+                ReputationRole::Seller,
+                1,
+                buyer,
+                &rec,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                1_700_600_000 + (idx as u64) * 300 + 10,
+                &k6[idx],
+            )?;
+            ledger_6.record_receipt_backed_attestation(
+                att,
+                &rec,
+                &k6[idx].verifying_key_bytes(),
+            )?;
+        }
+        for name in n6 {
+            let bd = ledger_6.evaluate_agent_reputation(name)?;
+            assert!(bd.wash_trading_flagged);
+            assert_eq!(bd.wash_trading_cycles.len(), 1);
+            assert_eq!(bd.wash_trading_cycles[0].len(), 7); // 6 unique nodes + closing start node
+            assert_eq!(bd.score, 40);
+        }
+
+        // 3. Legitimate 3-node commerce spaced 45 days apart (> 30d = 2_592_000s window) is NOT flagged!
+        let mut ledger_spaced = make_ledger_with_gate(&gate)?;
+        let ns = ["legit-a", "legit-b", "legit-c"];
+        let mut ks = Vec::new();
+        for name in ns {
+            let key = derive_identity(name);
+            ledger_spaced.register_agent(make_binding(
+                name,
+                &format!("{name}_co"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &key,
+            ))?;
+            ks.push(key);
+        }
+        let forty_five_days = 45 * 86_400_u64;
+        for idx in 0..3_usize {
+            let buyer = ns[idx];
+            let seller = ns[(idx + 1) % 3];
+            let ts = 1_700_000_000 + (idx as u64) * forty_five_days;
+            let rec = make_sequenced_settlement_receipt(
+                &format!("tx-spaced-{idx}"),
+                buyer,
+                &format!("{buyer}_co"),
+                seller,
+                50_000,
+                "USD",
+                ts,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-spaced-{idx}"),
+                seller,
+                ReputationRole::Seller,
+                1,
+                buyer,
+                &rec,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                ts + 10,
+                &ks[idx],
+            )?;
+            ledger_spaced.record_receipt_backed_attestation(
+                att,
+                &rec,
+                &ks[idx].verifying_key_bytes(),
+            )?;
+        }
+        for name in ns {
+            let bd = ledger_spaced.evaluate_agent_reputation(name)?;
+            assert!(!bd.wash_trading_flagged);
+            assert!(bd.wash_trading_cycles.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rt29_catches_split_parallel_5x200_vs_1000_wash_cross_currency_usd_usdc_and_backdated_attestations()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt29-split-gate");
+
+        // 1. Split parallel edges: `split-a -> split-b` sends 5 x $200.00 (`20_000` minor USD) within 30d
+        //    while `split-b -> split-a` returns 1 x $1,000.00 (`100_000` minor USD) -> CAUGHT!
+        let mut split_ledger = make_ledger_with_gate(&gate)?;
+        let ka = derive_identity("split-a");
+        let kb = derive_identity("split-b");
+        split_ledger.register_agent(make_binding(
+            "split-a",
+            "split_a_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &ka,
+        ))?;
+        split_ledger.register_agent(make_binding(
+            "split-b",
+            "split_b_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &kb,
+        ))?;
+        for part in 1..=5_u64 {
+            let rec = make_sequenced_settlement_receipt(
+                &format!("tx-split-ab-{part}"),
+                "split-a",
+                "split_a_co",
+                "split-b",
+                20_000, // $200.00
+                "USD",
+                1_700_700_000 + part * 120,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-split-ab-{part}"),
+                "split-b",
+                ReputationRole::Seller,
+                1,
+                "split-a",
+                &rec,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                1_700_700_000 + part * 120 + 5,
+                &ka,
+            )?;
+            split_ledger.record_receipt_backed_attestation(att, &rec, &ka.verifying_key_bytes())?;
+        }
+        let rec_return = make_sequenced_settlement_receipt(
+            "tx-split-ba-return",
+            "split-b",
+            "split_b_co",
+            "split-a",
+            100_000, // $1,000.00
+            "USD",
+            1_700_701_000,
+            &gate,
+        )?;
+        let att_return = make_signed_attestation(
+            "att-split-ba-return",
+            "split-a",
+            ReputationRole::Seller,
+            1,
+            "split-b",
+            &rec_return,
+            10_000,
+            vec![ReputationTag::FulfillmentOnTime],
+            1_700_701_010,
+            &kb,
+        )?;
+        split_ledger.record_receipt_backed_attestation(
+            att_return,
+            &rec_return,
+            &kb.verifying_key_bytes(),
+        )?;
+
+        let bd_split_a = split_ledger.evaluate_agent_reputation("split-a")?;
+        let bd_split_b = split_ledger.evaluate_agent_reputation("split-b")?;
+        assert!(bd_split_a.wash_trading_flagged);
+        assert!(bd_split_b.wash_trading_flagged);
+        assert_eq!(bd_split_a.score, 40);
+        assert_eq!(bd_split_b.score, 40);
+
+        // 2. Cross-currency `USD -> USDC -> USD` 3-node wash ring + timestamp backdating rejection!
+        let mut xcurr_ledger = make_ledger_with_gate(&gate)?;
+        let xc_a = derive_identity("xc-a");
+        let xc_b = derive_identity("xc-b");
+        let xc_c = derive_identity("xc-c");
+        for (name, key) in [("xc-a", &xc_a), ("xc-b", &xc_b), ("xc-c", &xc_c)] {
+            xcurr_ledger.register_agent(make_binding(
+                name,
+                &format!("{name}_co"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                key,
+            ))?;
+        }
+        // Leg 1: xc-a -> xc-b $1,000.00 USD (`100_000` minor cents = 1_000_000_000 micro-USD)
+        let r_usd_1 = make_sequenced_settlement_receipt(
+            "tx-xc-1",
+            "xc-a",
+            "xc-a_co",
+            "xc-b",
+            100_000,
+            "USD",
+            1_700_800_100,
+            &gate,
+        )?;
+        // Backdated attestation (`issued_at_unix = 1_700_800_099 < receipt 1_700_800_100`) MUST fail closed!
+        let backdated_att = make_signed_attestation(
+            "att-xc-backdated",
+            "xc-b",
+            ReputationRole::Seller,
+            1,
+            "xc-a",
+            &r_usd_1,
+            10_000,
+            vec![],
+            1_700_800_099,
+            &xc_a,
+        )?;
+        assert!(matches!(
+            xcurr_ledger.record_receipt_backed_attestation(
+                backdated_att,
+                &r_usd_1,
+                &xc_a.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        xcurr_ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xc-1",
+                "xc-b",
+                ReputationRole::Seller,
+                1,
+                "xc-a",
+                &r_usd_1,
+                10_000,
+                vec![],
+                1_700_800_100,
+                &xc_a,
+            )?,
+            &r_usd_1,
+            &xc_a.verifying_key_bytes(),
+        )?;
+        // Leg 2: xc-b -> xc-c 950.000000 USDC (`950_000_000` minor micro-USDC = 950_000_000 micro-USD)
+        let r_usdc_2 = make_sequenced_settlement_receipt(
+            "tx-xc-2",
+            "xc-b",
+            "xc-b_co",
+            "xc-c",
+            950_000_000,
+            "USDC",
+            1_700_800_200,
+            &gate,
+        )?;
+        xcurr_ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xc-2",
+                "xc-c",
+                ReputationRole::Seller,
+                1,
+                "xc-b",
+                &r_usdc_2,
+                10_000,
+                vec![],
+                1_700_800_205,
+                &xc_b,
+            )?,
+            &r_usdc_2,
+            &xc_b.verifying_key_bytes(),
+        )?;
+        // Leg 3: xc-c -> xc-a $900.00 USD (`90_000` minor cents = 900_000_000 micro-USD; 900/1000 = 90% >= 75%)
+        let r_usd_3 = make_sequenced_settlement_receipt(
+            "tx-xc-3",
+            "xc-c",
+            "xc-c_co",
+            "xc-a",
+            90_000,
+            "USD",
+            1_700_800_300,
+            &gate,
+        )?;
+        xcurr_ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xc-3",
+                "xc-a",
+                ReputationRole::Seller,
+                1,
+                "xc-c",
+                &r_usd_3,
+                10_000,
+                vec![],
+                1_700_800_305,
+                &xc_c,
+            )?,
+            &r_usd_3,
+            &xc_c.verifying_key_bytes(),
+        )?;
+
+        for member in ["xc-a", "xc-b", "xc-c"] {
+            let bd = xcurr_ledger.evaluate_agent_reputation(member)?;
+            assert!(bd.wash_trading_flagged);
+            assert_eq!(bd.score, 40);
+        }
+
+        // 3. Multi-agent same-company wash evasion (`co_a(a1) -> co_b(b1) -> co_a(a2)` in USD/USDC) CAUGHT!
+        let mut co_wash_ledger = make_ledger_with_gate(&gate)?;
+        let a1 = derive_identity("shell-a1");
+        let a2 = derive_identity("shell-a2");
+        let b1 = derive_identity("shell-b1");
+        co_wash_ledger.register_agent(make_binding(
+            "shell-a1",
+            "shell_co_a",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &a1,
+        ))?;
+        co_wash_ledger.register_agent(make_binding(
+            "shell-a2",
+            "shell_co_a",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &a2,
+        ))?;
+        co_wash_ledger.register_agent(make_binding(
+            "shell-b1",
+            "shell_co_b",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &b1,
+        ))?;
+        let r_ca1 = make_sequenced_settlement_receipt(
+            "tx-coa-1",
+            "shell-a1",
+            "shell_co_a",
+            "shell-b1",
+            50_000,
+            "USD",
+            1_700_850_000,
+            &gate,
+        )?;
+        let r_ca2 = make_sequenced_settlement_receipt(
+            "tx-coa-2",
+            "shell-b1",
+            "shell_co_b",
+            "shell-a2",
+            500_000_000,
+            "USDC",
+            1_700_850_100,
+            &gate,
+        )?;
+        co_wash_ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-coa-1",
+                "shell-b1",
+                ReputationRole::Seller,
+                1,
+                "shell-a1",
+                &r_ca1,
+                10_000,
+                vec![],
+                1_700_850_010,
+                &a1,
+            )?,
+            &r_ca1,
+            &a1.verifying_key_bytes(),
+        )?;
+        co_wash_ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-coa-2",
+                "shell-a2",
+                ReputationRole::Seller,
+                1,
+                "shell-b1",
+                &r_ca2,
+                10_000,
+                vec![],
+                1_700_850_110,
+                &b1,
+            )?,
+            &r_ca2,
+            &b1.verifying_key_bytes(),
+        )?;
+        assert!(
+            co_wash_ledger
+                .evaluate_agent_reputation("shell-a2")?
+                .wash_trading_flagged
+        );
+        assert!(
+            co_wash_ledger
+                .evaluate_agent_reputation("shell-b1")?
+                .wash_trading_flagged
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sota12_dinic_max_flow_min_cut_and_10usd_floor_block_dust_and_unanchored_sybil_clusters()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("sota12-gate");
+        let policy = ReputationTrustPolicy::default();
+        let now = 1_700_900_000_u64;
+
+        // 1. $0.01 (`1` cent) and $9.99 (`999` cents) dust settlements are blocked by the $10.00
+        //    (`10_000_000` micro-USD) floor even when paid by VerifiedEnterpriseKyb buyers!
+        let mut dust_ledger = make_ledger_with_gate(&gate)?;
+        let dust_seller = derive_identity("dust-seller");
+        dust_ledger.register_agent(make_binding(
+            "dust-seller",
+            "dust_seller_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb, // prior 60
+            &dust_seller,
+        ))?;
+        for idx in 1..=5_u64 {
+            let bn = format!("dust-kyb-buyer-{idx}");
+            let bk = derive_identity(&bn);
+            dust_ledger.register_agent(make_binding(
+                &bn,
+                &format!("dust_kyb_co_{idx}"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &bk,
+            ))?;
+            let cents = if idx == 5 { 999 } else { 1 }; // $0.01 and $9.99 (< $10.00 floor!)
+            let r = make_sequenced_settlement_receipt(
+                &format!("tx-dust-{idx}"),
+                &bn,
+                &format!("dust_kyb_co_{idx}"),
+                "dust-seller",
+                cents,
+                "USD",
+                now + idx,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-dust-{idx}"),
+                "dust-seller",
+                ReputationRole::Seller,
+                1,
+                &bn,
+                &r,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                now + idx + 1,
+                &bk,
+            )?;
+            dust_ledger.record_receipt_backed_attestation(att, &r, &bk.verifying_key_bytes())?;
+        }
+        let dust_pid = PrincipalId::parse("dust-seller")?;
+        assert_eq!(
+            dust_ledger.compute_max_flow_trust_cap(&dust_pid, now + 100),
+            0
+        );
+        let dust_bd = dust_ledger.evaluate_agent_reputation("dust-seller")?;
+        assert_eq!(dust_bd.score, 60); // 0 gain above prior!
+        assert_eq!(dust_bd.unique_counterparties, 0); // 0 diversity farmed!
+        assert!(matches!(
+            policy.evaluate_seller_for_buyer("dust-seller", true, &dust_ledger)?,
+            SellerTrustDecision::RequireHitlApproval { score: 60, .. }
+        ));
+
+        // 2. Unanchored Sybil DAG: 5 distinct `Unverified` sockpuppet companies trade $50,000 (`5_000_000` minor)
+        //    non-circularly into `sybil-boss` -> Dinic Max-Flow = 0 -> ZERO positive gain (`score == 35`)!
+        let mut sybil_ledger = make_ledger_with_gate(&gate)?;
+        let boss_key = derive_identity("sybil-boss");
+        sybil_ledger.register_agent(make_binding(
+            "sybil-boss",
+            "sybil_boss_co",
+            KyaVerificationTier::Unverified, // prior 35
+            &boss_key,
+        ))?;
+        for idx in 1..=5_u64 {
+            let sn = format!("sockpuppet-{idx}");
+            let sk = derive_identity(&sn);
+            sybil_ledger.register_agent(make_binding(
+                &sn,
+                &format!("sockpuppet_co_{idx}"),
+                KyaVerificationTier::Unverified,
+                &sk,
+            ))?;
+            let r = make_sequenced_settlement_receipt(
+                &format!("tx-sock-{idx}"),
+                &sn,
+                &format!("sockpuppet_co_{idx}"),
+                "sybil-boss",
+                1_000_000, // $10,000.00 each ($50,000 total!)
+                "USD",
+                now + idx * 10,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-sock-{idx}"),
+                "sybil-boss",
+                ReputationRole::Seller,
+                1,
+                &sn,
+                &r,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                now + idx * 10 + 2,
+                &sk,
+            )?;
+            sybil_ledger.record_receipt_backed_attestation(att, &r, &sk.verifying_key_bytes())?;
+        }
+        let boss_pid = PrincipalId::parse("sybil-boss")?;
+        assert_eq!(
+            sybil_ledger.compute_max_flow_trust_cap(&boss_pid, now + 200),
+            0
+        );
+        let unanchored_bd = sybil_ledger.evaluate_agent_reputation("sybil-boss")?;
+        assert_eq!(unanchored_bd.score, 35); // ZERO gain above Unverified base prior 35!
+
+        // 3. Min-Cut Bottleneck Proof: Connect a real `VerifiedEnterpriseKyb` anchor paying ONLY $12.00
+        //    (`1_200` minor USD = `12_000_000` micro-USD) into `sybil-hub` (`Unverified`), which fans out
+        //    $5,000 each through `sockpuppet-1..5 -> sybil-boss`.
+        //    By Max-Flow Min-Cut, flow into `sybil-boss` is strictly bounded by the $12.00 (`12`-point)
+        //    cut `(anchor -> sybil-hub)`, yielding `score = 35 + 12 = 47` (< 80 HNP threshold)!
+        let anchor_key = derive_identity("kyb-anchor");
+        let hub_key = derive_identity("sybil-hub");
+        sybil_ledger.register_agent(make_binding(
+            "kyb-anchor",
+            "kyb_anchor_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &anchor_key,
+        ))?;
+        sybil_ledger.register_agent(make_binding(
+            "sybil-hub",
+            "sybil_hub_co",
+            KyaVerificationTier::Unverified,
+            &hub_key,
+        ))?;
+        let r_bottleneck = make_sequenced_settlement_receipt(
+            "tx-anchor-bottleneck",
+            "kyb-anchor",
+            "kyb_anchor_co",
+            "sybil-hub",
+            1_200, // $12.00 (`12_000_000` micro-USD -> 12 points max!)
+            "USD",
+            now + 300,
+            &gate,
+        )?;
+        sybil_ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-anchor-bottleneck",
+                "sybil-hub",
+                ReputationRole::Seller,
+                1,
+                "kyb-anchor",
+                &r_bottleneck,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                now + 301,
+                &anchor_key,
+            )?,
+            &r_bottleneck,
+            &anchor_key.verifying_key_bytes(),
+        )?;
+        for idx in 1..=5_u64 {
+            let sn = format!("sockpuppet-{idx}");
+            let r_fan = make_sequenced_settlement_receipt(
+                &format!("tx-hub-fan-{idx}"),
+                "sybil-hub",
+                "sybil_hub_co",
+                &sn,
+                500_000, // $5,000.00 each
+                "USD",
+                now + 310 + idx,
+                &gate,
+            )?;
+            sybil_ledger.record_receipt_backed_attestation(
+                make_signed_attestation(
+                    &format!("att-hub-fan-{idx}"),
+                    &sn,
+                    ReputationRole::Seller,
+                    1,
+                    "sybil-hub",
+                    &r_fan,
+                    10_000,
+                    vec![],
+                    now + 320 + idx,
+                    &hub_key,
+                )?,
+                &r_fan,
+                &hub_key.verifying_key_bytes(),
+            )?;
+        }
+        assert_eq!(
+            sybil_ledger.compute_max_flow_trust_cap(&boss_pid, now + 400),
+            12
+        );
+        let bottlenecked_bd = sybil_ledger.evaluate_agent_reputation("sybil-boss")?;
+        assert_eq!(bottlenecked_bd.score, 35 + 12); // Strictly capped at 47 by $12 min-cut!
+
+        // 4. Direct KYB-anchored commerce: `honest-kyb-seller` funded by 3 independent KYB/TAP buyers
+        //    achieves full positive gain (60 + 30 = 90) and unlocks AllowAutonomousHnp!
+        let mut honest_ledger = make_ledger_with_gate(&gate)?;
+        let honest_seller = derive_identity("honest-kyb-seller");
+        honest_ledger.register_agent(make_binding(
+            "honest-kyb-seller",
+            "honest_kyb_seller_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &honest_seller,
+        ))?;
+        for idx in 1..=3_u64 {
+            let an = format!("enterprise-anchor-{idx}");
+            let ak = derive_identity(&an);
+            honest_ledger.register_agent(make_binding(
+                &an,
+                &format!("enterprise_anchor_co_{idx}"),
+                KyaVerificationTier::NetworkTokenizedTap,
+                &ak,
+            ))?;
+            let r = make_sequenced_settlement_receipt(
+                &format!("tx-honest-flow-{idx}"),
+                &an,
+                &format!("enterprise_anchor_co_{idx}"),
+                "honest-kyb-seller",
+                100_000, // $1,000.00
+                "USD",
+                now + idx,
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("att-honest-flow-{idx}"),
+                "honest-kyb-seller",
+                ReputationRole::Seller,
+                1,
+                &an,
+                &r,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                now + idx + 5,
+                &ak,
+            )?;
+            honest_ledger.record_receipt_backed_attestation(att, &r, &ak.verifying_key_bytes())?;
+        }
+        let honest_pid = PrincipalId::parse("honest-kyb-seller")?;
+        assert!(honest_ledger.compute_max_flow_trust_cap(&honest_pid, now + 50) >= 75);
+        assert_eq!(
+            policy.evaluate_seller_for_buyer("honest-kyb-seller", true, &honest_ledger)?,
+            SellerTrustDecision::AllowAutonomousHnp {
+                score: 90,
+                ceiling_multiplier_bps: 12_500,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rt29_dual_signed_owner_epoch_transfer_proof_resets_kya_tier_and_preserves_wash_and_dispute_debt()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt29-xfer-gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
+        let policy = ReputationTrustPolicy::default();
+        let now = 1_701_000_000_u64;
+
+        let old_owner = derive_identity("merchant-epoch1-key");
+        let new_owner = derive_identity("merchant-epoch2-key");
+        let rogue_signer = derive_identity("rogue-xfer-key");
+        let buyer_1 = derive_identity("xfer-buyer-1");
+        let buyer_2 = derive_identity("xfer-buyer-2");
+        let wash_peer = derive_identity("xfer-wash-peer");
+
+        ledger.register_agent(make_binding(
+            "debt-merchant",
+            "debt_merchant_v1_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb, // prior 60
+            &old_owner,
+        ))?;
+        for (name, key) in [
+            ("xfer-buyer-1", &buyer_1),
+            ("xfer-buyer-2", &buyer_2),
+            ("xfer-wash-peer", &wash_peer),
+        ] {
+            ledger.register_agent(make_binding(
+                name,
+                &format!("{name}_co"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                key,
+            ))?;
+        }
+
+        // Accumulate +10 positive boost from `xfer-buyer-1`, a -25 `DisputeLost` from `xfer-buyer-2`,
+        // AND a 2-node reciprocal wash trade (-20) with `xfer-wash-peer` during epoch 1!
+        let r_pos = make_sequenced_settlement_receipt(
+            "tx-xf-pos",
+            "xfer-buyer-1",
+            "xfer-buyer-1_co",
+            "debt-merchant",
+            50_000,
+            "USD",
+            now + 10,
+            &gate,
+        )?;
+        ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xf-pos",
+                "debt-merchant",
+                ReputationRole::Seller,
+                1,
+                "xfer-buyer-1",
+                &r_pos,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                now + 12,
+                &buyer_1,
+            )?,
+            &r_pos,
+            &buyer_1.verifying_key_bytes(),
+        )?;
+
+        let r_disp = make_sequenced_settlement_receipt(
+            "tx-xf-disp",
+            "xfer-buyer-2",
+            "xfer-buyer-2_co",
+            "debt-merchant",
+            50_000,
+            "USD",
+            now + 20,
+            &gate,
+        )?;
+        ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xf-disp",
+                "debt-merchant",
+                ReputationRole::Seller,
+                1,
+                "xfer-buyer-2",
+                &r_disp,
+                2_500, // negative rating (-5 pts) + DisputeLost (-25 pts) = -30 pts!
+                vec![ReputationTag::DisputeLost],
+                now + 22,
+                &buyer_2,
+            )?,
+            &r_disp,
+            &buyer_2.verifying_key_bytes(),
+        )?;
+
+        let r_w1 = make_sequenced_settlement_receipt(
+            "tx-xf-w1",
+            "debt-merchant",
+            "debt_merchant_v1_co",
+            "xfer-wash-peer",
+            40_000,
+            "USD",
+            now + 30,
+            &gate,
+        )?;
+        let r_w2 = make_sequenced_settlement_receipt(
+            "tx-xf-w2",
+            "xfer-wash-peer",
+            "xfer-wash-peer_co",
+            "debt-merchant",
+            40_000,
+            "USD",
+            now + 35,
+            &gate,
+        )?;
+        ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xf-w1",
+                "xfer-wash-peer",
+                ReputationRole::Seller,
+                1,
+                "debt-merchant",
+                &r_w1,
+                10_000,
+                vec![],
+                now + 31,
+                &old_owner,
+            )?,
+            &r_w1,
+            &old_owner.verifying_key_bytes(),
+        )?;
+        ledger.record_receipt_backed_attestation(
+            make_signed_attestation(
+                "att-xf-w2",
+                "debt-merchant",
+                ReputationRole::Seller,
+                1,
+                "xfer-wash-peer",
+                &r_w2,
+                10_000,
+                vec![],
+                now + 36,
+                &wash_peer,
+            )?,
+            &r_w2,
+            &wash_peer.verifying_key_bytes(),
+        )?;
+
+        let pre_xfer = ledger.evaluate_agent_reputation("debt-merchant")?;
+        assert!(pre_xfer.wash_trading_flagged);
+        // Epoch 1: wash-flagged principal has flow_cap == 0 -> pre_penalty = 60, minus (5 + 25 + 20 = 50) = 10!
+        assert_eq!(pre_xfer.score, 10);
+
+        // Negative transfer proof validation checks:
+        // (a) Same-key no-op bump rejected.
+        assert!(matches!(
+            OwnerEpochTransferProof::seal_dual_signed(
+                "debt-merchant",
+                1,
+                "debt_merchant_v2_co",
+                now + 100,
+                &old_owner,
+                &old_owner,
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+        // (b) Forged old_owner signature rejected.
+        let forged_old = OwnerEpochTransferProof::seal_dual_signed(
+            "debt-merchant",
+            1,
+            "debt_merchant_v2_co",
+            now + 100,
+            &rogue_signer,
+            &new_owner,
+        )?;
+        assert!(
+            ledger
+                .transfer_principal_owner_signed(&forged_old, now + 105)
+                .is_err()
+        );
+        // (c) Wrong JWS `typ` on new_owner signature rejected with `JwsTypMismatch`.
+        let mut wrong_typ_proof = OwnerEpochTransferProof::seal_dual_signed(
+            "debt-merchant",
+            1,
+            "debt_merchant_v2_co",
+            now + 100,
+            &old_owner,
+            &new_owner,
+        )?;
+        assert_eq!(wrong_typ_proof.compute_proof_hash_sha256()?.len(), 64);
+        wrong_typ_proof.new_owner_detached_jws = new_owner.sign_detached_jws_typed(
+            &wrong_typ_proof.unsigned_claims(&wrong_typ_proof.new_verifying_key_hex),
+            JwsArtifactTyp::Erc8004ReputationAttestation,
+        )?;
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(&wrong_typ_proof, now + 105),
+            Err(WebMcpGateError::JwsTypMismatch { .. })
+        ));
+        // (d) Future-dated and expired proofs rejected.
+        let valid_proof = OwnerEpochTransferProof::seal_dual_signed(
+            "debt-merchant",
+            1,
+            "debt_merchant_v2_co",
+            now + 100,
+            &old_owner,
+            &new_owner,
+        )?;
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(&valid_proof, now + 99),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(
+                &valid_proof,
+                now + 100 + MAX_EPOCH_TRANSFER_PROOF_TTL_SECS + 1
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        // Execute valid dual-signed transfer (`epoch 1 -> 2`):
+        let proof_json = serde_json::to_string(&valid_proof)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let parsed_proof: OwnerEpochTransferProof = serde_json::from_str(&proof_json)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let epoch_2 = ledger.transfer_principal_owner_signed(&parsed_proof, now + 110)?;
+        assert_eq!(epoch_2, 2);
+
+        // Replay of the exact same epoch-1 proof fails closed (`old_epoch 1 != active 2`).
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(&parsed_proof, now + 115),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        let updated_binding = ledger
+            .try_get_binding("debt-merchant")?
+            .ok_or_else(|| WebMcpGateError::EvalFailure("missing binding".to_string()))?;
+        assert_eq!(updated_binding.kya_tier, KyaAssuranceTier::Unverified);
+        assert!(updated_binding.a2a_card_url.is_none());
+        assert!(updated_binding.mcp_endpoint.is_none());
+        assert!(updated_binding.x402_address.is_none());
+
+        // Post-transfer evaluation: positive boost reset (`verified_receipt_count = 0`), KYA reset to
+        // Unverified (`35`), AND DisputeLost (-25) + negative rating (-5) + wash flag (-20) PERSIST!
+        let post_xfer = ledger.evaluate_agent_reputation("debt-merchant")?;
+        assert_eq!(post_xfer.owner_epoch, 2);
+        assert_eq!(post_xfer.kya_tier, KyaAssuranceTier::Unverified);
+        assert_eq!(post_xfer.verified_receipt_count, 0);
+        assert_eq!(post_xfer.unique_counterparties, 0);
+        assert!(post_xfer.wash_trading_flagged);
+        assert_eq!(post_xfer.score, 0); // 35 - 5 - 25 - 20 -> clamped at 0!
+        assert_eq!(
+            policy.effective_max_autonomous_discount_bps("debt-merchant", 1_000, &ledger),
+            0
+        );
+
+        // Snapshot serde roundtrip after key rotation verifies historical epoch-1 attestations via `historical_verifying_keys`!
+        let snap = serde_json::to_string(&ledger)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let restored: ReputationLedger =
+            serde_json::from_str(&snap).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            restored.evaluate_agent_reputation("debt-merchant")?,
+            post_xfer
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rt29_enforces_1to1_verifying_key_uniqueness_and_multi_index_tuple_revocation()
+    -> Result<(), WebMcpGateError> {
+        let mut ledger = ReputationLedger::new();
+        let k1 = derive_identity("uniq-k1");
+        let k2 = derive_identity("uniq-k2");
+        let k3 = derive_identity("uniq-k3");
+        let k4 = derive_identity("uniq-k4");
+
+        ledger.register_agent(make_binding(
+            "agent-alpha",
+            "alpha_corp",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k1,
+        ))?;
+        ledger.register_agent(make_binding(
+            "agent-beta",
+            "beta_corp",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k2,
+        ))?;
+
+        // 1:1 key uniqueness: `agent-gamma` cannot register with `k1`, and `agent-beta` cannot
+        // transfer to `k1` via either `transfer_principal_owner` or `transfer_principal_owner_signed`!
+        assert!(matches!(
+            ledger.register_agent(make_binding(
+                "agent-gamma",
+                "gamma_corp",
+                KyaVerificationTier::Unverified,
+                &k1,
+            )),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+        let collide_proof = OwnerEpochTransferProof::seal_dual_signed(
+            "agent-beta",
+            1,
+            "beta_corp_v2",
+            1_701_100_000,
+            &k2,
+            &k1,
+        )?;
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(&collide_proof, 1_701_100_005),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        // Multi-index revocation (1): revoking raw `[u8; 32]` key `k2` revokes `agent-beta` AND
+        // blocks re-registering `k2` under a fresh principal/company alias!
+        ledger.revoke_verifying_key(&k2.verifying_key_bytes(), "hsm key compromise")?;
+        assert!(ledger.is_revoked("agent-beta")?);
+        assert!(
+            ledger
+                .revoked_registry()
+                .is_verifying_key_revoked(&k2.verifying_key_bytes())
+        );
+        assert!(matches!(
+            ledger.register_agent(make_binding(
+                "fresh-alias-for-k2",
+                "fresh_corp_k2",
+                KyaVerificationTier::Unverified,
+                &k2,
+            )),
+            Err(WebMcpGateError::AgentKeyRevoked { .. })
+        ));
+
+        // Multi-index revocation (2): revoking `(agent-alpha, k1, Some(alpha_corp))` via
+        // `revoke_agent_with_company_option(..., true, ...)` blocks ANY new key `k3` from
+        // registering under `alpha_corp` OR transferring into `alpha_corp`!
+        ledger.register_agent(make_binding(
+            "clean-delta",
+            "delta_corp",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &k3,
+        ))?;
+        ledger.revoke_agent_with_company_option(
+            "agent-alpha",
+            true,
+            "sanctioned shell organization",
+        )?;
+        assert!(ledger.is_revoked("agent-alpha")?);
+        assert!(
+            ledger
+                .revoked_registry()
+                .is_company_revoked(&CompanyId::parse("alpha_corp")?)
+        );
+        assert!(matches!(
+            ledger.register_agent(make_binding(
+                "alpha-phoenix-agent",
+                "alpha_corp",
+                KyaVerificationTier::Unverified,
+                &k4,
+            )),
+            Err(WebMcpGateError::AgentKeyRevoked { .. })
+        ));
+        let into_sanctioned_co = OwnerEpochTransferProof::seal_dual_signed(
+            "clean-delta",
+            1,
+            "alpha_corp",
+            1_701_100_100,
+            &k3,
+            &k4,
+        )?;
+        assert!(matches!(
+            ledger.transfer_principal_owner_signed(&into_sanctioned_co, 1_701_100_105),
+            Err(WebMcpGateError::AgentKeyRevoked { .. })
+        ));
+
+        // Snapshot serde roundtrip preserves all 3 revocation indices (`agents`, `verifying_keys`, `companies`).
+        let snap = serde_json::to_string(&ledger)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let restored: ReputationLedger =
+            serde_json::from_str(&snap).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert!(
+            restored
+                .revoked_registry()
+                .is_company_revoked(&CompanyId::parse("alpha_corp")?)
+        );
+        assert!(
+            restored
+                .revoked_registry()
+                .is_verifying_key_revoked(&k2.verifying_key_bytes())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rt40_decouples_min_buyer_score_for_allowed_and_zeroes_discount_on_blocked_or_wash_agents()
+    -> Result<(), WebMcpGateError> {
+        let mut ledger = ReputationLedger::new();
+        let mid_agent_key = derive_identity("rt40-mid-agent");
+        ledger.register_agent(make_binding(
+            "rt40-mid-agent",
+            "rt40_mid_co",
+            KyaVerificationTier::DomainVerifiedDidWeb, // score = 50
+            &mid_agent_key,
+        ))?;
+
+        let custom_policy = ReputationTrustPolicy {
+            min_seller_score_for_hitl_allowed: 25,
+            min_buyer_score_for_allowed: 55, // Decoupled buyer floor > 50!
+            ..ReputationTrustPolicy::default()
+        };
+
+        // As Seller (score 50 >= 25 seller HITL floor): RequireHitlApproval (`StepUpRequired`).
+        assert!(matches!(
+            custom_policy.evaluate_seller_for_buyer("rt40-mid-agent", false, &ledger)?,
+            SellerTrustDecision::RequireHitlApproval { score: 50, .. }
+        ));
+        // As Buyer (score 50 < 55 buyer allowed floor): BlockBuyer (`TrustGateDecision::HardBlocked`)
+        // AND autonomous discount MUST be 0 bps!
+        assert!(matches!(
+            custom_policy.evaluate_buyer_for_seller(
+                "rt40-mid-agent",
+                SalesPaymentRail::CardNetworkAp2,
+                &ledger
+            )?,
+            BuyerCreditDecision::BlockBuyer { score: 50, .. }
+        ));
+        assert!(matches!(
+            custom_policy.evaluate_trust_gate(
+                "rt40-mid-agent",
+                ReputationRole::Buyer,
+                false,
+                SalesPaymentRail::CardNetworkAp2,
+                &ledger
+            )?,
+            TrustGateDecision::HardBlocked {
+                role: ReputationRole::Buyer,
+                score: 50,
+                ..
+            }
+        ));
+        assert_eq!(
+            custom_policy.try_effective_max_autonomous_discount_bps(
+                "rt40-mid-agent",
+                1_000,
+                &ledger
+            )?,
+            0
+        );
+        assert_eq!(
+            custom_policy.effective_max_autonomous_discount_bps("rt40-mid-agent", 1_000, &ledger),
+            0
+        );
+
+        // Revoked agent also gets 0 autonomous discount.
+        ledger.revoke_agent("rt40-mid-agent", "policy violation")?;
+        assert_eq!(
+            ReputationTrustPolicy::default().try_effective_max_autonomous_discount_bps(
+                "rt40-mid-agent",
+                1_000,
+                &ledger
+            )?,
+            0
+        );
         Ok(())
     }
 }
