@@ -56,6 +56,8 @@ jobs:
           cargo clippy --no-default-features -p webmcp-gate --features "core-verify,producer" --all-targets -- -D warnings
 
       - name: Run Rust unit, integration, E2E & security regression tests across workspace
+        env:
+          WEBMCP_REQUIRE_DRIFT_CHECK: "1"
         run: cargo test --workspace --all-targets
 
       - name: Verify wasm32 edge verifier targets (wasip1 & unknown-unknown)
@@ -73,6 +75,9 @@ jobs:
         shell: bash
         run: |
           node --check plugin/scripts/webmcp-gate-launcher.mjs
+          node --test --experimental-test-coverage --test-coverage-lines=80 \
+            scripts/test_sign_release_manifest.mjs \
+            scripts/test_webmcp_gate_launcher.mjs
           node -e '
             const fs = require("node:fs");
             for (const f of [
@@ -121,3 +126,25 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses sources
+
+  code-coverage:
+    name: Rust & Node.js Code Coverage Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain (llvm-tools-preview)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Enforce workspace Rust line coverage floor (>= 80%)
+        run: |
+          cargo llvm-cov --workspace --all-features --ignore-filename-regex '(tests/|tests\.rs$|benches/|examples/)' --fail-under-lines 80 --summary-only

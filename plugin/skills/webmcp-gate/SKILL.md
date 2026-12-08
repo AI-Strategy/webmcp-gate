@@ -1,6 +1,6 @@
 ---
 name: webmcp-gate
-description: "Zero-trust W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) isolated-world progressive discovery, 8-field JCS+BLAKE3 rug-pull pinning, controlled origin re-pinning, 252-theorem Lean 4 Verified Security Kernel, SEP-2640 MCP skills delivery, Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales gating, server-sealed Behavioral-DP B2B negotiation arbitration, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation across any Antigravity workspace."
+description: "Zero-trust W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) isolated-world progressive discovery, 8-field JCS+BLAKE3 rug-pull pinning, controlled origin re-pinning, 261-theorem Lean 4 Verified Security Kernel, SEP-2640 MCP skills delivery, Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales gating, server-sealed Behavioral-DP B2B negotiation arbitration, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation across any Antigravity workspace."
 license: Apache-2.0
 compatibility: W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) + MCP 2024-11-05 to 2025-11-25 + Google A2A v1.0 + UCP-E-000006 AP2 v0.2
 allowed-tools:
@@ -29,7 +29,7 @@ metadata:
 
 # WebMCP Gate Zero-Trust, Verified Kernel, Negotiation & Reputation Playbook (`v0.5.1`)
 
-Operate W3C WebMCP `document.modelContext` pages (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, `@w3c/webmcp-polyfill`) over loopback CDP and execute deterministic Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales, server-sealed Behavioral-DP multi-round B2B negotiations, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation checks mediated by a **252-theorem Lean 4 Verified Security Kernel** (`verified_kernel::capabilities::*`).
+Operate W3C WebMCP `document.modelContext` pages (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, `@w3c/webmcp-polyfill`) over loopback CDP and execute deterministic Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales, server-sealed Behavioral-DP multi-round B2B negotiations, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation checks mediated by a **261-theorem Lean 4 Verified Security Kernel** (`verified_kernel::capabilities::*`).
 
 ## Configuration (Environment Variables)
 - `WEBMCP_GATE_CDP_URL`: Loopback WebSocket URL (default `ws://127.0.0.1:9222/devtools/browser`; enforces `/devtools/(browser|page/<id>)` grammar and pins `/json/list` `(host, port)`).

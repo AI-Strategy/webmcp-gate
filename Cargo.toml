@@ -109,6 +109,14 @@ name = "mcp_protocol_e2e"
 required-features = ["full"]
 
 [[test]]
+name = "cli_subcommands_e2e"
+required-features = ["full"]
+
+[[test]]
+name = "security_boundary_coverage"
+required-features = ["http-server"]
+
+[[test]]
 name = "security_regression_v040"
 required-features = ["full"]
 
@@ -127,6 +135,10 @@ required-features = ["gemini-decision-core"]
 [[test]]
 name = "owasp_genai_hardening"
 required-features = ["gemini-decision-core"]
+
+[[test]]
+name = "repo_drift_check"
+required-features = ["full"]
 
 [[bench]]
 name = "hotpath_microbench"

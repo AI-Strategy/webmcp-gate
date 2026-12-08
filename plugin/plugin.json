@@ -2,7 +2,7 @@
   "name": "webmcp-gate",
   "displayName": "WebMCP Gate",
   "version": "0.5.1",
-  "description": "Zero-trust W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) isolated-world consumer & seller producer bridge, 252-theorem Lean 4 Verified Security Kernel, SEP-2640 MCP skills server (2024-11-05 to 2025-11-25), Google A2A v1.0 + DPoP + UCP/AP2 v0.2 cryptographic sales gate, server-sealed Behavioral-DP B2B negotiation arbiter, and Dinic max-flow KYA/ERC-8004 reputation ledger.",
+  "description": "Zero-trust W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) isolated-world consumer & seller producer bridge, 261-theorem Lean 4 Verified Security Kernel, SEP-2640 MCP skills server (2024-11-05 to 2025-11-25), Google A2A v1.0 + DPoP + UCP/AP2 v0.2 cryptographic sales gate, server-sealed Behavioral-DP B2B negotiation arbiter, and Dinic max-flow KYA/ERC-8004 reputation ledger.",
   "logo": "assets/logo.svg",
   "author": "Crispin Courtenay and Gemini",
   "repository": "https://github.com/AI-Strategy/webmcp-gate",

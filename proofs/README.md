@@ -1,13 +1,13 @@
-# Formal Verification & Differential Assurance for `webmcp-gate v0.4.0`
+# Formal Verification & Differential Assurance for `webmcp-gate v0.5.1`
 
 This directory contains the machine-checked **Lean 4 (`leanprover/lean4:v4.20.0`)** verified
 security reference monitor (`WebMcpKernel`), commercial invariants (`ArbiterInvariants`), and the
 high-speed `--batch-jsonl` executable specification (`webmcp-spec-oracle`) backing
-`webmcp-gate v0.4.0`.
+`webmcp-gate v0.5.1`.
 
 Across **7 pure Lean 4 proof modules** (`Init` only — zero Mathlib, zero external Lake packages,
 zero `sorry`, zero `admit`, zero `partial`/`unsafe`, zero `native_decide`, and zero custom axioms),
-`proofs/` mechanizes **252 kernel-verified theorems** aligned 1-to-1 with `src/verified_kernel.rs`
+`proofs/` mechanizes **261 kernel-verified theorems** aligned 1-to-1 with `src/verified_kernel.rs`
 and continuously cross-checked via **10,500+ randomized & boundary `proptest` JSONL vectors**
 (`tests/lean_differential_oracle.rs`) and **8 bit-precise Kani CBMC harnesses**.
 
@@ -42,7 +42,7 @@ and continuously cross-checked via **10,500+ randomized & boundary `proptest` JS
 
 ---
 
-## Mechanized Theorem Inventory (252 Zero-`sorry` Theorems)
+## Mechanized Theorem Inventory (261 Zero-`sorry` Theorems)
 
 | Module | Theorems | Key Mechanized Invariants & Intercepted Classes | 1:1 Rust Counterpart |
 |---|---:|---|---|
@@ -52,9 +52,9 @@ and continuously cross-checked via **10,500+ randomized & boundary `proptest` JS
 | [`WebMcpKernel/MandateAndA2aGate.lean`](./WebMcpKernel/MandateAndA2aGate.lean) | **28** | 18-variant `JwsArtifactTyp` injectivity & `webMcpSimulationReceipt` exclusion (`RT-30`, `RT-45`); PCI-DSS positive instrument token grammar & `< 13` digit / zero-SAD soundness (`RT-20`); `x402` v1/v2 header parity, `resourceUri` binding, `+30s` clock-skew guard & single-use nonce anti-replay (`RT-36`); principal-pinned AP2 Mandate Triplet `kid` equality (`RT-02`), pre-HITL `IntentMandate` ceiling & HITL rail/hash parity (`RT-18`), cumulative HNP anti-smurfing & `total > 0` (`RT-19`), mid-chain failure taint ("Pizza Coupon Guard", `RT-21`), tenant-scoped commit-after-seal idempotency (`RT-37`); absorbing A2A terminal states, tenant/context isolation (`RT-16`), irreversible `UCP-E-000006` `contextSecurityLocks` latch (`RT-17`), `<= 8` pause cap (`RT-35`), and anchored WORM chain verification (`RT-31`). | `src/sales/`, `src/a2a/`, `src/attestation.rs`, `src/verified_kernel.rs` |
 | [`WebMcpKernel/NegotiationNonInterference.lean`](./WebMcpKernel/NegotiationNonInterference.lean) | **37** | True GAAP gross-margin ceiling `ceil((cost * 10000) / (10000 - m))` soundness, minimality & `cost = 0` guard (`RT-23`); 5-level gross-list DoA 2D monotonicity proving discounts never downgrade HITL approval (`RT-28`, `RT-41`); 1-indexed `(10000 - decayBps)` concession decay (`(1000, 2000, r=2) = 800`, `RT-28`); Goguen-Meseguer `batna_zero_oracle_non_interference` leaking 0 bits of private BATNA (`RT-26`, `SOTA-08`); `<= 3` per-round retry lockout (`RT-26`); `(sku, currencySpec)` session invariance (`RT-07`); conjunctive `AllOf` Give-Get & Seller `<= maxWarranty` (`RT-24`); split-key bilateral single-spend deal compilation (`RT-04`, `RT-25`). | `src/negotiation/`, `src/yaml_safe.rs`, `src/verified_kernel.rs` |
 | [`WebMcpKernel/SybilAndSlashing.lean`](./WebMcpKernel/SybilAndSlashing.lean) | **22** | Rule #1 gate-signed production `webMcpAuditReceipt` & cross-company KYA attestor prerequisite (`RT-05`, `RT-45`); quotient `PrincipalId` lookup blocking trailing-space slash evasion (`RT-06`); counterparty `SecurityViolation*` quarantine DoS ban (`RT-29`); anti-reputation-armor `min 100` pre-penalty cap (`RT-29`); Dinic max-flow zero-anchor Sybil bound (`SOTA-12`); unconditional gate security slash zero dominance (`score = 0, quarantined = true`, `RT-29`); dual-signed epoch transfer quarantine block, `kyaTier = .unverified` reset & debt preservation (`RT-29`); zero autonomous discount when quarantined/wash-flagged (`RT-40`). | `src/reputation/`, `src/verified_kernel.rs` |
-| [`ArbiterInvariants.lean`](./ArbiterInvariants.lean) | **56** | Reconciled v0.4.0 foundational commercial theorems: GAAP ceiling equivalences, multi-line `CartMandate` conservation, tax-adjusted ZOPA soundness, bilateral single-spend admission, 1-indexed concession-decay termination, pairwise anti-Sybil saturation (`<= 185` across unbounded trades), 8-state A2A terminal irreversibility + persisted `UCP-E-000006` latch, and 4-tier gross-list DoA monotonicity. | `src/negotiation/`, `src/sales/`, `src/reputation/`, `src/a2a/` |
+| [`ArbiterInvariants.lean`](./ArbiterInvariants.lean) | **65** | Reconciled v0.4.0 foundational commercial theorems: GAAP ceiling equivalences, multi-line `CartMandate` conservation, tax-adjusted ZOPA soundness, bilateral single-spend admission, 1-indexed concession-decay termination, pairwise anti-Sybil saturation (`<= 185` across unbounded trades), 8-state A2A terminal irreversibility + persisted `UCP-E-000006` latch, and 4-tier gross-list DoA monotonicity. | `src/negotiation/`, `src/sales/`, `src/reputation/`, `src/a2a/` |
 | [`WebMcpKernel.lean`](./WebMcpKernel.lean) & [`WebMcpKernel/OracleMain.lean`](./WebMcpKernel/OracleMain.lean) | *(exe)* | Umbrella kernel export and `--batch-jsonl` differential/co-signer executable (`webmcp-spec-oracle`) with pure FIPS 180-4 SHA-256 `decision_digest_hex` commitment across `health`, `types_probe`, `tool_guard`, `sanitizer`, `mandate_a2a`, `negotiation`, and `reputation`. | `src/lean_cosigner.rs`, `tests/lean_differential_oracle.rs` |
-| **Total** | **252** | **0 `sorry` / `sorryAx`, 0 custom axioms, 100% kernel `#print axioms` audited** | |
+| **Total** | **261** | **0 `sorry` / `sorryAx`, 0 custom axioms, 100% kernel `#print axioms` audited** | |
 
 ---
 

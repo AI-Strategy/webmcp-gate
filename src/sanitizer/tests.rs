@@ -4,7 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::json;
 
-use super::scrub::{neutralize_markdown_and_zero_html_inner, scrub_secrets_inner};
+use super::markdown_exfil::neutralize_markdown_and_zero_html_inner;
+use super::secret_scrub::scrub_secrets_inner;
 use super::*;
 use crate::policy::{WebMcpToolAnnotations, WebMcpToolSourceKind};
 use crate::unicode_guard::has_invisible_bidi_or_control;

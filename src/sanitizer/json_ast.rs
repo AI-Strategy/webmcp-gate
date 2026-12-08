@@ -14,7 +14,8 @@ use crate::policy::WebMcpGatePolicy;
 use crate::unicode_guard::{has_invisible_bidi_or_control, is_any_control_char};
 use crate::verified_kernel::{capabilities, mint_sanitized_output_envelope};
 
-use super::scrub::{neutralize_markdown_and_zero_html, scrub_secrets_inner};
+use super::markdown_exfil::neutralize_markdown_and_zero_html;
+use super::secret_scrub::scrub_secrets_inner;
 use super::{
     ADAPTIVE_BASE64_ESCALATION_MIN_BPS, AstSanitizeStats, ERROR_CHANNEL_SCRUB_LOOKAHEAD_BYTES,
     MAX_OUTPUT_JSON_DEPTH, MAX_RAW_OUTPUT_BYTE_CAP, MAX_UNTRUSTED_ERROR_CHANNEL_BYTES,
