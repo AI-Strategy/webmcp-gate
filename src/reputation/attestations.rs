@@ -732,15 +732,44 @@ impl<'de> Deserialize<'de> for SecurityIncidentSlash {
     }
 }
 
+/// Settlement-time `(company_id, owner_epoch)` binding captured at AP2/x402 settlement execution
+/// so post-settlement ownership transfers can neither launder intra-company self-dealing nor
+/// inherit old-epoch positive boosts (`RT2-31`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettlementEpochBinding {
+    #[serde(alias = "buyer_company_id")]
+    pub buyer_company_id: String,
+    #[serde(alias = "merchant_company_id")]
+    pub merchant_company_id: String,
+    #[serde(alias = "buyer_owner_epoch")]
+    pub buyer_owner_epoch: u64,
+    #[serde(alias = "seller_owner_epoch")]
+    pub seller_owner_epoch: u64,
+}
+
+impl SettlementEpochBinding {
+    /// Validates canonical [`CompanyId`] formatting on both settlement-time company identifiers.
+    pub fn validate(&self) -> Result<(CompanyId, CompanyId), WebMcpGateError> {
+        let buyer_co = CompanyId::parse(&self.buyer_company_id)?;
+        let merchant_co = CompanyId::parse(&self.merchant_company_id)?;
+        Ok((buyer_co, merchant_co))
+    }
+}
+
 /// Directed settlement trade edge (`buyer_agent_id -> seller_agent_id`) used for deterministic
-/// rolling-window `2 <= k <= 6` flow-conserving wash-trading cycle detection and `SOTA-12` Dinic
-/// Max-Flow Min-Cut Sybil trust bounding.
+/// rolling-window `2 <= k <= 6` flow-conserving wash-trading cycle detection, Tarjan SCC
+/// screening, and `SOTA-12` / `RT2-30` Hop-Decayed Dinic Max-Flow Min-Cut Sybil trust bounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SettlementEdge {
     pub(super) transaction_id: String,
     pub(super) buyer_agent_id: String,
     pub(super) seller_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) buyer_company_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) seller_company_id: Option<String>,
     pub(super) buyer_owner_epoch: Option<u64>,
     pub(super) seller_owner_epoch: Option<u64>,
     pub(super) amount_minor: u64,
@@ -754,6 +783,12 @@ impl SettlementEdge {
         validate_strict_ascii_token("TransactionId", &self.transaction_id)?;
         let _ = PrincipalId::parse(&self.buyer_agent_id)?;
         let _ = PrincipalId::parse(&self.seller_agent_id)?;
+        if let Some(co) = self.buyer_company_id.as_deref() {
+            let _ = CompanyId::parse(co)?;
+        }
+        if let Some(co) = self.seller_company_id.as_deref() {
+            let _ = CompanyId::parse(co)?;
+        }
         let _ = CurrencyCode::from_str(&self.currency)?;
         Ok(())
     }
@@ -773,6 +808,10 @@ impl<'de> Deserialize<'de> for SettlementEdge {
             buyer_agent_id: String,
             #[serde(alias = "seller_agent_id")]
             seller_agent_id: String,
+            #[serde(default, alias = "buyer_company_id")]
+            buyer_company_id: Option<String>,
+            #[serde(default, alias = "seller_company_id")]
+            seller_company_id: Option<String>,
             #[serde(default, alias = "buyer_owner_epoch")]
             buyer_owner_epoch: Option<u64>,
             #[serde(default, alias = "seller_owner_epoch")]
@@ -789,6 +828,8 @@ impl<'de> Deserialize<'de> for SettlementEdge {
             transaction_id: raw.transaction_id,
             buyer_agent_id: raw.buyer_agent_id,
             seller_agent_id: raw.seller_agent_id,
+            buyer_company_id: raw.buyer_company_id,
+            seller_company_id: raw.seller_company_id,
             buyer_owner_epoch: raw.buyer_owner_epoch,
             seller_owner_epoch: raw.seller_owner_epoch,
             amount_minor: raw.amount_minor,
