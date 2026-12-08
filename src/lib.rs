@@ -38,16 +38,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdp::{LoopbackCdpClient, resolve_active_page_cdp_endpoint};
 use crate::error::WebMcpGateError;
+pub use crate::policy::ToolSurfaceDiff;
 use crate::policy::{
     PinnedToolRegistry, PinnedToolSummary, ProjectedWebMcpTool, WebMcpCapabilityToken,
     WebMcpGatePolicy,
 };
 use crate::sanitizer::{
-    CatalogFilterSpec, SanitizedToolOutput, SpotlightingMode, SpotlightingNonce,
-    filter_sales_catalog_value, sanitize_and_scrub_tool_output_with_nonce, validate_projected_tool,
+    CatalogFilterSpec, SanitizedToolOutput, SpotlightingNonce, filter_sales_catalog_value,
+    sanitize_and_scrub_tool_output_with_nonce, validate_projected_tool,
     validate_value_against_output_schema,
 };
 use crate::types::CanonicalOrigin;
+pub use crate::types::{
+    WEBMCP_SPEC_MAX_TOOL_NAME_CHARS, WebMcpToolName, is_valid_webmcp_tool_name_charset,
+};
 
 /// Default loopback CDP WebSocket timeout used by live discovery and invocation helpers.
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -236,7 +240,9 @@ pub fn invoke_live_readonly_cdp_tool(
     let exec =
         client.execute_webmcp_tool(tool, input_object, policy, DEFAULT_TOOL_EXEC_TIMEOUT_MS)?;
 
-    if let Some(output_schema) = tool.output_schema.as_ref() {
+    if !(exec.navigation_triggered && exec.result.is_null())
+        && let Some(output_schema) = tool.output_schema.as_ref()
+    {
         validate_value_against_output_schema(&tool.name, output_schema, &exec.result)?;
     }
 
@@ -246,15 +252,17 @@ pub fn invoke_live_readonly_cdp_tool(
     // RT-08 & SOTA-02: Unconditionally enforce untrusted spotlighting (`true`) with a fresh
     // 128-bit CSPRNG `SpotlightingNonce` and kernel `SanitizedOutputEnvelope` witness.
     let spotlight_nonce = SpotlightingNonce::from_csprng()?;
-    let sanitized = sanitize_and_scrub_tool_output_with_nonce(
+    let mut sanitized = sanitize_and_scrub_tool_output_with_nonce(
         &tool.origin,
         &tool.name,
         &raw_output,
         true,
-        SpotlightingMode::XmlDelimiter,
+        policy.untrusted_spotlighting_mode,
         policy,
         Some(&spotlight_nonce),
     )?;
+    sanitized.navigation_triggered = exec.navigation_triggered;
+    sanitized.tainted_context = true;
     let receipt = WebMcpAuditReceipt::seal(
         "invoke_readonly_tool",
         caller_id,
@@ -306,7 +314,9 @@ pub fn invoke_pinned_readonly_cdp_tool(
         DEFAULT_TOOL_EXEC_TIMEOUT_MS,
     )?;
 
-    if let Some(output_schema) = pinned_tool.output_schema.as_ref() {
+    if !(exec.navigation_triggered && exec.result.is_null())
+        && let Some(output_schema) = pinned_tool.output_schema.as_ref()
+    {
         validate_value_against_output_schema(&pinned_tool.name, output_schema, &exec.result)?;
     }
 
@@ -320,15 +330,17 @@ pub fn invoke_pinned_readonly_cdp_tool(
     // RT-08 & SOTA-02: Unconditionally enforce untrusted spotlighting (`true`) with a fresh
     // 128-bit CSPRNG `SpotlightingNonce` and kernel `SanitizedOutputEnvelope` witness.
     let spotlight_nonce = SpotlightingNonce::from_csprng()?;
-    let sanitized = sanitize_and_scrub_tool_output_with_nonce(
+    let mut sanitized = sanitize_and_scrub_tool_output_with_nonce(
         &pinned_tool.origin,
         &pinned_tool.name,
         &raw_output,
         true,
-        SpotlightingMode::XmlDelimiter,
+        policy.untrusted_spotlighting_mode,
         policy,
         Some(&spotlight_nonce),
     )?;
+    sanitized.navigation_triggered = exec.navigation_triggered;
+    sanitized.tainted_context = true;
     let receipt = WebMcpAuditReceipt::seal(
         "invoke_pinned_readonly_tool",
         caller_id,
@@ -403,15 +415,18 @@ pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
     let spotlight_nonce = SpotlightingNonce::from_csprng()?;
-    let sanitized = sanitize_and_scrub_tool_output_with_nonce(
+    let mut sanitized = sanitize_and_scrub_tool_output_with_nonce(
         &pinned_tool.origin,
         &pinned_tool.name,
         &raw_output,
         true,
-        SpotlightingMode::XmlDelimiter,
+        policy.untrusted_spotlighting_mode,
         policy,
         Some(&spotlight_nonce),
     )?;
+    registry.mark_context_tainted(&pinned_tool.origin);
+    sanitized.navigation_triggered = exec.navigation_triggered;
+    sanitized.tainted_context = registry.is_context_tainted();
     let receipt = WebMcpAuditReceipt::seal(
         "invoke_pinned_readonly_tool",
         caller_id,
@@ -570,6 +585,7 @@ mod tests {
             origin: "https://portal.example.com".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: crate::policy::WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }

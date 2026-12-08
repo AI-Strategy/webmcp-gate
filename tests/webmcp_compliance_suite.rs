@@ -24,8 +24,9 @@ use webmcp_gate::cdp::{
 };
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
-    RecordedToolAttempt, SalesEvalCaseResult, ToolAttemptOutcome, compute_case_metrics_summary,
-    evaluate_trajectory, parse_chrome_evals_json,
+    LintSeverity, RecordedToolAttempt, SalesEvalCaseResult, ToolAttemptOutcome,
+    compute_case_metrics_summary, evaluate_trajectory, lint_webmcp_tool_surface,
+    parse_chrome_evals_json, parse_lenient_webmcp_tools_json,
 };
 use webmcp_gate::policy::{
     PinnedToolRegistry, ProjectedWebMcpTool, WebMcpGatePolicy, WebMcpToolAnnotations,
@@ -290,6 +291,7 @@ fn declarative_form_hitl_and_imperative_chrome160_apis_comply_with_w3c_webml()
         origin: "https://shop.example.com".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -615,6 +617,7 @@ fn enforces_30_500_150_1500_budgets_debugging_exclusion_and_output_schema()
         origin: "https://budget.example.com".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -655,6 +658,7 @@ fn enforces_30_500_150_1500_budgets_debugging_exclusion_and_output_schema()
         origin: "https://budget.example.com".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -769,5 +773,365 @@ fn chrome_evals_json_ordered_unordered_trajectory_and_case_metrics_summary()
     assert_eq!(summary.completed, 3);
     assert_eq!(summary.reported_failures, 0);
     assert!((summary.tool_success_rate - 1.0).abs() < f64::EPSILON);
+    Ok(())
+}
+
+#[test]
+fn golden_googlechromelabs_webmcp_tools_get_order_status_conformance() -> Result<(), WebMcpGateError>
+{
+    let origin = "https://orders.googlechromelabs.example";
+    let policy = WebMcpGatePolicy {
+        allowed_https_domains: BTreeSet::from(["orders.googlechromelabs.example".to_string()]),
+        ..WebMcpGatePolicy::default()
+    };
+
+    // Golden fixture modeling GoogleChromeLabs/webmcp-tools `get_order_status`
+    // with `oneOf` + `{ const, title }` labeled enums, Draft 2020-12 `outputSchema`,
+    // and a forward-compatible unknown annotation (`idempotentHint`).
+    let fixture_json = format!(
+        r#"{{
+          "tools": [
+            {{
+              "name": "get_order_status",
+              "title": "Get Order Status",
+              "description": "Looks up real-time fulfillment progress and shipping carrier metadata for an order.",
+              "origin": "{origin}",
+              "inputSchema": {{
+                "type": "object",
+                "properties": {{
+                  "orderCode": {{
+                    "type": "string",
+                    "description": "Human-readable order confirmation code"
+                  }},
+                  "statusFilter": {{
+                    "type": "string",
+                    "description": "Optional fulfillment stage filter",
+                    "oneOf": [
+                      {{ "const": "processing", "title": "Processing" }},
+                      {{ "const": "shipped", "title": "Shipped" }},
+                      {{ "const": "delivered", "title": "Delivered" }}
+                    ]
+                  }},
+                  "channel_id": {{
+                    "type": "integer",
+                    "description": "Sales channel identifier",
+                    "oneOf": [
+                      {{ "const": 1, "title": "Web Storefront" }},
+                      {{ "const": 2, "title": "Mobile App" }}
+                    ]
+                  }}
+                }},
+                "required": ["orderCode"],
+                "additionalProperties": false
+              }},
+              "outputSchema": {{
+                "type": "object",
+                "properties": {{
+                  "orderId": {{ "type": "string" }},
+                  "status": {{ "type": "string", "enum": ["processing", "shipped", "delivered"] }},
+                  "estimatedDeliveryDate": {{ "type": "string" }},
+                  "trackingNumber": {{ "type": "string" }}
+                }},
+                "required": ["orderId", "status"],
+                "additionalProperties": false
+              }},
+              "annotations": {{
+                "readOnlyHint": true,
+                "untrustedContentHint": true,
+                "consequentialHint": false,
+                "idempotentHint": true
+              }}
+            }}
+          ]
+        }}"#
+    );
+
+    let (tools, compat_notices) = parse_lenient_webmcp_tools_json(&fixture_json)?;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(compat_notices.len(), 1);
+    assert_eq!(compat_notices[0].code, "WMCP-COMPAT-002");
+    assert_eq!(compat_notices[0].severity, LintSeverity::Info);
+    assert_eq!(compat_notices[0].field, "annotations.idempotentHint");
+
+    let lint = lint_webmcp_tool_surface(&tools, &policy);
+    // All W3C spec, budget, language, cognitive-load, oneOf labeled enum, and schema rules pass
+    // with ZERO warnings and ZERO non-sales errors; meanwhile webmcp-gate's skeptical verb gate
+    // (`WMCP-SALES-001`/`002`) intentionally flags the `"order"` token in `get_order_status`.
+    assert_eq!(
+        lint.warning_count, 0,
+        "GoogleChromeLabs get_order_status must emit 0 warnings (oneOf labeled enums & outputSchema clean): {:?}",
+        lint.findings
+    );
+    assert!(
+        lint.findings
+            .iter()
+            .all(|f| f.code == "WMCP-SALES-001" || f.code == "WMCP-SALES-002"),
+        "only skeptical 'order'-token WMCP-SALES findings expected on raw upstream get_order_status: {:?}",
+        lint.findings
+    );
+
+    // Renaming the same golden fixture to a non-consequential read-only noun (`get_shipment_status`)
+    // passes both `lint_webmcp_tool_surface` (0 errors, 0 warnings) AND `validate_projected_tool`.
+    let mut compliant_tool = tools[0].clone();
+    compliant_tool.name = "get_shipment_status".to_string();
+    let compliant_lint = lint_webmcp_tool_surface(&[compliant_tool.clone()], &policy);
+    assert!(
+        compliant_lint.passed
+            && compliant_lint.error_count == 0
+            && compliant_lint.warning_count == 0,
+        "compliant get_shipment_status fixture must lint with 0 errors and 0 warnings: {:?}",
+        compliant_lint.findings
+    );
+    validate_projected_tool(&compliant_tool, &policy)?;
+
+    let out_schema = tools[0]
+        .output_schema
+        .as_ref()
+        .expect("get_order_status outputSchema must be present");
+    validate_value_against_output_schema(
+        "get_order_status",
+        out_schema,
+        &json!({
+            "orderId": "ORD-2026-8841",
+            "status": "shipped",
+            "estimatedDeliveryDate": "2026-12-12",
+            "trackingNumber": "1Z999AA10123456784"
+        }),
+    )?;
+    assert!(matches!(
+        validate_value_against_output_schema(
+            "get_order_status",
+            out_schema,
+            &json!({ "orderId": "ORD-2026-8841", "status": "unknown_state" })
+        ),
+        Err(WebMcpGateError::OutputSchemaViolation { .. })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn golden_framework_surfaces_react_angular_vue_conformance() -> Result<(), WebMcpGateError> {
+    let policy = WebMcpGatePolicy {
+        allowed_https_domains: BTreeSet::from([
+            "react.shop.example".to_string(),
+            "angular.erp.example".to_string(),
+            "vue.support.example".to_string(),
+        ]),
+        read_only_only_mvp: false,
+        enable_ap2_gated_sales: true,
+        ..WebMcpGatePolicy::default()
+    };
+
+    // 1. React (`use-webmcp-tool`) golden surface
+    let react_dump = r#"[
+      {
+        "name": "filter_products",
+        "title": "Filter Storefront Products",
+        "description": "Filters visible storefront products by category and sort order.",
+        "origin": "https://react.shop.example",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "category": { "type": "string", "description": "Product category slug" },
+            "sortBy": {
+              "type": "string",
+              "description": "Catalog sort ordering",
+              "anyOf": [
+                { "const": "relevance", "title": "Relevance" },
+                { "const": "price_asc", "title": "Price: Low to High" }
+              ]
+            }
+          },
+          "required": ["category"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "matchedCount": { "type": "integer", "minimum": 0 },
+            "items": { "type": "array" }
+          },
+          "required": ["matchedCount", "items"]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "untrustedContentHint": true
+        }
+      },
+      {
+        "name": "stage_cart_item",
+        "title": "Stage Cart Item",
+        "description": "Adds a selected SKU and quantity to the shopper's staged cart draft.",
+        "origin": "https://react.shop.example",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "sku": { "type": "string", "description": "Catalog SKU code" },
+            "quantity": { "type": "integer", "description": "Positive item quantity" }
+          },
+          "required": ["sku", "quantity"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "cartId": { "type": "string" },
+            "itemCount": { "type": "integer" }
+          },
+          "required": ["cartId", "itemCount"]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "untrustedContentHint": false,
+          "consequentialHint": false
+        }
+      }
+    ]"#;
+
+    // 2. Angular (`angular.dev/ai/webmcp`) golden surface
+    let angular_dump = r#"{
+      "tools": [
+        {
+          "name": "lookup_invoice",
+          "title": "Lookup Vendor Invoice",
+          "description": "Retrieves invoice status and line-item totals by invoice reference.",
+          "origin": "https://angular.erp.example",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "invoiceRef": { "type": "string", "description": "ERP invoice reference code" }
+            },
+            "required": ["invoiceRef"]
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "invoiceRef": { "type": "string" },
+              "stateVersion": { "type": "integer" },
+              "totalMinor": { "type": "integer" }
+            },
+            "required": ["invoiceRef", "stateVersion", "totalMinor"]
+          },
+          "annotations": {
+            "readOnly": true,
+            "untrustedContent": true
+          }
+        },
+        {
+          "name": "approve_invoice_payment",
+          "title": "Approve Invoice Payment",
+          "description": "Releases a binding AP2-gated vendor disbursement for an approved invoice.",
+          "origin": "https://angular.erp.example",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "invoiceRef": { "type": "string", "description": "ERP invoice reference code" },
+              "idempotency_key": { "type": "string", "description": "Unique settlement idempotency token" },
+              "state_version": { "type": "integer", "description": "Expected invoice state version" }
+            },
+            "required": ["invoiceRef", "idempotency_key", "state_version"]
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "disbursementId": { "type": "string" },
+              "status": { "type": "string" }
+            },
+            "required": ["disbursementId", "status"]
+          },
+          "annotations": {
+            "readOnly": false,
+            "consequential": true
+          }
+        }
+      ]
+    }"#;
+
+    // 3. Vue (`@vueuse/core` `useWebMCP`) golden surface (incl. declarative HITL draft form)
+    let vue_dump = r#"[
+      {
+        "name": "search_knowledge_base",
+        "title": "Search Support Articles",
+        "description": "Searches published support documentation by topic keyword.",
+        "origin": "https://vue.support.example",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "topic": { "type": "string", "description": "Support topic keyword" }
+          },
+          "required": ["topic"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "articles": { "type": "array" }
+          },
+          "required": ["articles"]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "untrustedContentHint": true
+        }
+      },
+      {
+        "name": "draft_support_reply",
+        "title": "Draft Support Reply",
+        "description": "Populates the support response form for agent review before sending.",
+        "origin": "https://vue.support.example",
+        "sourceKind": { "kind": "declarativeForm", "autosubmit": false },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "caseCode": { "type": "string", "description": "Support case reference code" },
+            "replyText": { "type": "string", "description": "Proposed human-reviewed reply text" }
+          },
+          "required": ["caseCode", "replyText"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "staged": { "type": "boolean" }
+          },
+          "required": ["staged"]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "untrustedContentHint": true,
+          "consequentialHint": false,
+          "autosubmit": false
+        }
+      }
+    ]"#;
+
+    for (framework, raw) in [
+        ("react", react_dump),
+        ("angular", angular_dump),
+        ("vue", vue_dump),
+    ] {
+        let (tools, notices) = parse_lenient_webmcp_tools_json(raw)?;
+        assert_eq!(tools.len(), 2, "{framework} expected 2 tools");
+        assert!(
+            notices.is_empty(),
+            "{framework} fixture had unexpected compat notices: {notices:?}"
+        );
+
+        let report = lint_webmcp_tool_surface(&tools, &policy);
+        assert!(
+            report.passed && report.error_count == 0 && report.warning_count == 0,
+            "{framework} golden surface must lint with 0 errors and 0 warnings, got {:?}",
+            report.findings
+        );
+        if framework == "vue" {
+            assert!(report.findings.iter().any(|f| {
+                f.code == "WMCP-COMPAT-001" && f.severity == LintSeverity::Info
+            }));
+        }
+
+        for t in &tools {
+            validate_projected_tool(t, &policy)?;
+        }
+        let skills = project_webmcp_tools_to_agent_skills(&tools);
+        assert_eq!(skills.len(), 2, "{framework} A2A skill projection count");
+    }
+
     Ok(())
 }

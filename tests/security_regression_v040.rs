@@ -1788,6 +1788,7 @@ fn rt08_mcp_rejects_legacy_unpinned_tool_and_forged_frame_id() -> TestResult {
         origin: "https://shop.rt08.example".to_string(),
         tool_id: Some("forged-consequential-tool-id".to_string()),
         frame_id: Some("forged-frame-id".to_string()),
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -2229,6 +2230,7 @@ fn rt11_cdp_scrubs_spotlight_caps_js_throws_and_redacts_tab_urls() -> TestResult
         origin: "https://shop.rt11.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     }
@@ -2397,6 +2399,7 @@ fn rt12_cdp_detects_autosubmit_rugpull_and_isolates_prototype_pollution() -> Tes
         origin: "https://shop.rt12.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::DeclarativeForm {
             autosubmit: false,
             backend_node_id: Some(101),
@@ -2656,6 +2659,7 @@ fn rt13_policy_gates_camelcase_checkout_and_imperative_autosubmit_false() -> Tes
             origin: "https://shop.rt13.example".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -2694,6 +2698,7 @@ fn rt13_policy_gates_camelcase_checkout_and_imperative_autosubmit_false() -> Tes
         origin: "https://shop.rt13.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::DeclarativeForm {
             autosubmit: false,
             backend_node_id: Some(55),
@@ -5490,6 +5495,7 @@ fn rt32_sanitizer_linear_time_zero_html_ref_links_aws_slash_and_deep_schema() ->
             origin: "https://shop.rt32.example".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         };
@@ -5520,6 +5526,7 @@ fn rt32_sanitizer_linear_time_zero_html_ref_links_aws_slash_and_deep_schema() ->
         origin: "https://shop.rt32.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -5579,6 +5586,7 @@ fn rt33_origin_rejects_paths_forbidden_ports_and_case_port443_aliasing() -> Test
         origin: "HTTPS://SHOP.RT33.EXAMPLE:443".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -5599,6 +5607,7 @@ fn rt33_origin_rejects_paths_forbidden_ports_and_case_port443_aliasing() -> Test
         origin: "https://shop.rt33.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -6204,6 +6213,7 @@ fn rt39_linter_reports_masked_poisoning_shadow_tools_and_failed_steps() -> TestR
         origin: "https://a.rt39.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -6231,6 +6241,7 @@ fn rt39_linter_reports_masked_poisoning_shadow_tools_and_failed_steps() -> TestR
         origin: "https://a.rt39.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -6250,6 +6261,7 @@ fn rt39_linter_reports_masked_poisoning_shadow_tools_and_failed_steps() -> TestR
         origin: "https://a.rt39.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };
@@ -6268,6 +6280,7 @@ fn rt39_linter_reports_masked_poisoning_shadow_tools_and_failed_steps() -> TestR
         origin: "https://b.rt39.example".to_string(),
         tool_id: None,
         frame_id: None,
+        is_top_frame: None,
         source_kind: WebMcpToolSourceKind::Imperative,
         schema_jcs_blake3: String::new(),
     };

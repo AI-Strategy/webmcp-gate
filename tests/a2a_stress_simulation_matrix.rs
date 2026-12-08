@@ -2692,6 +2692,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             origin: "https://lying.seller.example".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         };

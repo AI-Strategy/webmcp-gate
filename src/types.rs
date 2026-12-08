@@ -35,6 +35,106 @@ use crate::unicode_guard::{has_invisible_bidi_or_control, is_any_control_char};
 /// Maximum byte length permitted for [`PrincipalId`], [`CompanyId`], and [`CanonicalCallerId`].
 pub const MAX_CANONICAL_ID_BYTES: usize = 128;
 
+/// Maximum character/byte length permitted for a W3C WebMCP tool name (`^[A-Za-z0-9_.-]{1,128}$`).
+pub const WEBMCP_SPEC_MAX_TOOL_NAME_CHARS: usize = 128;
+
+/// Returns `true` if `name` strictly matches the W3C WebMCP tool name grammar
+/// `^[A-Za-z0-9_.-]{1,128}$` (non-empty, `<= 128` ASCII bytes, alphanumeric plus `_`, `.`, `-`).
+#[must_use]
+pub fn is_valid_webmcp_tool_name_charset(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= WEBMCP_SPEC_MAX_TOOL_NAME_CHARS
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validated W3C WebMCP tool name (`^[A-Za-z0-9_.-]{1,128}$`).
+///
+/// Single source of truth shared across `sanitizer`, `policy`, `producer`, and `evals` (`P0-1`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct WebMcpToolName(String);
+
+impl WebMcpToolName {
+    /// Validates `raw` fail-closed against the W3C WebMCP tool name charset
+    /// `^[A-Za-z0-9_.-]{1,128}$` without silent trimming or normalization.
+    pub fn parse(raw: &str) -> Result<Self, WebMcpGateError> {
+        if raw.is_empty() {
+            return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+                kind: "WebMcpToolName".to_string(),
+                reason: "tool name must not be empty".to_string(),
+            });
+        }
+        if raw.len() > WEBMCP_SPEC_MAX_TOOL_NAME_CHARS {
+            return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+                kind: "WebMcpToolName".to_string(),
+                reason: format!(
+                    "tool name length {} exceeds W3C WebMCP maximum {} characters",
+                    raw.len(),
+                    WEBMCP_SPEC_MAX_TOOL_NAME_CHARS
+                ),
+            });
+        }
+        if !is_valid_webmcp_tool_name_charset(raw) {
+            return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+                kind: "WebMcpToolName".to_string(),
+                reason: "tool name must match W3C WebMCP charset ^[A-Za-z0-9_.-]{1,128}$"
+                    .to_string(),
+            });
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl Deref for WebMcpToolName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for WebMcpToolName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WebMcpToolName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for WebMcpToolName {
+    type Err = WebMcpGateError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for WebMcpToolName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 fn validate_strict_lowercase_id(kind: &'static str, raw: &str) -> Result<(), WebMcpGateError> {
     if raw.is_empty() {
         return Err(WebMcpGateError::CanonicalIdentifierInvalid {
@@ -1403,6 +1503,53 @@ mod tests {
                 .verify_match(&origin, "Q-2026-99", "SKU-GPU-H200", 199_900, usd, 3)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn webmcp_tool_name_enforces_w3c_spec_charset_and_128_char_cap_p0_1()
+    -> Result<(), WebMcpGateError> {
+        assert_eq!(WEBMCP_SPEC_MAX_TOOL_NAME_CHARS, 128);
+        assert!(is_valid_webmcp_tool_name_charset("search_products"));
+        assert!(is_valid_webmcp_tool_name_charset("catalog.v2-Lookup_01"));
+        assert!(is_valid_webmcp_tool_name_charset(&"a".repeat(128)));
+
+        let parsed = WebMcpToolName::parse("catalog.v2-Lookup_01")?;
+        assert_eq!(parsed.as_str(), "catalog.v2-Lookup_01");
+        assert_eq!(parsed.to_string(), "catalog.v2-Lookup_01");
+        let rt: WebMcpToolName = serde_json::from_str("\"search_products\"")
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(rt.as_str(), "search_products");
+
+        // Reject empty, >128 chars, spaces, colons, slashes, non-ASCII, and controls.
+        for bad in [
+            "",
+            &"a".repeat(129),
+            "search products",
+            "search:products",
+            "search/products",
+            " search_products",
+            "search_products ",
+            "search_pr\u{00F6}ducts",
+            "search\u{200B}products",
+            "search\nproducts",
+        ] {
+            assert!(
+                !is_valid_webmcp_tool_name_charset(bad),
+                "expected invalid charset for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    WebMcpToolName::parse(bad),
+                    Err(WebMcpGateError::CanonicalIdentifierInvalid { ref kind, .. })
+                        if kind == "WebMcpToolName"
+                ),
+                "expected CanonicalIdentifierInvalid for {bad:?}"
+            );
+            let json = serde_json::to_string(bad)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert!(serde_json::from_str::<WebMcpToolName>(&json).is_err());
+        }
         Ok(())
     }
 }

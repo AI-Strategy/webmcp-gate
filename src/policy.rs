@@ -45,6 +45,7 @@ use zeroize::Zeroizing;
 
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_blake3_hex;
+use crate::sanitizer::SpotlightingMode;
 use crate::types::{CanonicalCallerId, CanonicalHex64, CanonicalOrigin};
 use crate::verified_kernel::{
     self, KernelSafetyTier, KernelToolSourceKind, ToolInvocationDecisionInput,
@@ -107,6 +108,14 @@ const fn default_max_param_name_chars() -> usize {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_untrusted_spotlighting_mode() -> SpotlightingMode {
+    SpotlightingMode::XmlDelimiter
+}
+
+const fn default_max_tools_per_origin() -> usize {
+    16
 }
 
 /// Distinguishes imperative JS `document.modelContext.registerTool` tools from declarative HTML
@@ -172,6 +181,8 @@ pub struct ProjectedWebMcpTool {
     pub tool_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_top_frame: Option<bool>,
     #[serde(default)]
     pub source_kind: WebMcpToolSourceKind,
     #[serde(default)]
@@ -182,9 +193,10 @@ impl ProjectedWebMcpTool {
     /// Computes the deterministic 64-character lowercase hex BLAKE3 digest over the RFC 8785 JCS
     /// canonicalized semantic tool descriptor.
     ///
-    /// Ephemeral tab handles (`tool_id`, `frame_id`) and `schema_jcs_blake3` itself are excluded
-    /// so digest computation is idempotent and reproducible across discovery and pre-invocation
-    /// TOCTOU checks.
+    /// Ephemeral tab handles (`tool_id`, `frame_id`, `is_top_frame`) and `schema_jcs_blake3` itself
+    /// are excluded so the 8-field canonical projection and
+    /// `ToolAndOriginGuard.lean::Full8FieldToolProjection` remain 100% bit-identical across
+    /// discovery and pre-invocation TOCTOU checks.
     pub fn compute_schema_jcs_blake3(&self) -> Result<String, WebMcpGateError> {
         let projection = CanonicalToolSchemaProjection {
             origin: &self.origin,
@@ -405,6 +417,10 @@ pub struct WebMcpGatePolicy {
     pub enable_ap2_gated_sales: bool,
     #[serde(default = "default_true")]
     pub oversize_output_reject: bool,
+    #[serde(default = "default_untrusted_spotlighting_mode")]
+    pub untrusted_spotlighting_mode: SpotlightingMode,
+    #[serde(default = "default_max_tools_per_origin")]
+    pub max_tools_per_origin: usize,
 }
 
 impl Default for WebMcpGatePolicy {
@@ -424,6 +440,8 @@ impl Default for WebMcpGatePolicy {
             allow_loopback_http_testing: false,
             enable_ap2_gated_sales: false,
             oversize_output_reject: true,
+            untrusted_spotlighting_mode: SpotlightingMode::XmlDelimiter,
+            max_tools_per_origin: 16,
         }
     }
 }
@@ -1114,13 +1132,27 @@ fn canonicalize_registry_origin(raw: &str) -> Result<String, WebMcpGateError> {
     CanonicalOrigin::parse(raw).map(|c| c.as_str().to_string())
 }
 
+/// Deterministic diff emitted by [`PinnedToolRegistry::diff_and_repin_origin`] (`P1-3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolSurfaceDiff {
+    pub origin: String,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+    pub previous_epoch: u64,
+    pub new_epoch: u64,
+}
+
 /// Session-scoped WebMCP tool registry enforcing JCS+BLAKE3 schema pinning against mid-session
-/// rug-pulls (CVE-2025-54136 / TOCTOU), progressive tool disclosure, and `nav_epoch`-bound
-/// [`WebMcpCapabilityToken`] issuance/verification (`SOTA-06`).
+/// rug-pulls (CVE-2025-54136 / TOCTOU), progressive tool disclosure, `nav_epoch`-bound
+/// [`WebMcpCapabilityToken`] issuance/verification (`SOTA-06`), and untrusted-output taint
+/// tracking (`P1-5`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PinnedToolRegistry {
     by_origin_and_name: BTreeMap<(String, String), ProjectedWebMcpTool>,
     nav_epochs_by_origin: BTreeMap<String, u64>,
+    tainted_origins: BTreeSet<String>,
     session_mac_key: Zeroizing<[u8; 32]>,
 }
 
@@ -1135,6 +1167,7 @@ impl fmt::Debug for PinnedToolRegistry {
         f.debug_struct("PinnedToolRegistry")
             .field("by_origin_and_name", &self.by_origin_and_name)
             .field("nav_epochs_by_origin", &self.nav_epochs_by_origin)
+            .field("tainted_origins", &self.tainted_origins)
             .field("session_mac_key", &"[REDACTED]")
             .finish()
     }
@@ -1147,6 +1180,7 @@ impl PinnedToolRegistry {
         Self {
             by_origin_and_name: BTreeMap::new(),
             nav_epochs_by_origin: BTreeMap::new(),
+            tainted_origins: BTreeSet::new(),
             session_mac_key: generate_session_mac_key(),
         }
     }
@@ -1167,6 +1201,7 @@ impl PinnedToolRegistry {
         Ok(Self {
             by_origin_and_name: BTreeMap::new(),
             nav_epochs_by_origin: BTreeMap::new(),
+            tainted_origins: BTreeSet::new(),
             session_mac_key: key,
         })
     }
@@ -1181,8 +1216,36 @@ impl PinnedToolRegistry {
         Ok(Self {
             by_origin_and_name: BTreeMap::new(),
             nav_epochs_by_origin: BTreeMap::new(),
+            tainted_origins: BTreeSet::new(),
             session_mac_key: Zeroizing::new(mac_key),
         })
+    }
+
+    /// Records that untrusted browser tool output from `origin` has entered the active session
+    /// context (`P1-5`).
+    pub fn mark_context_tainted(&mut self, origin: &str) {
+        let norm =
+            canonicalize_registry_origin(origin).unwrap_or_else(|_| origin.trim().to_string());
+        if !norm.is_empty() {
+            self.tainted_origins.insert(norm);
+        }
+    }
+
+    /// Returns `true` if any untrusted browser tool output has tainted this session (`P1-5`).
+    #[must_use]
+    pub fn is_context_tainted(&self) -> bool {
+        !self.tainted_origins.is_empty()
+    }
+
+    /// Returns the canonical origins whose untrusted tool outputs have tainted this session (`P1-5`).
+    #[must_use]
+    pub fn tainted_origins(&self) -> &BTreeSet<String> {
+        &self.tainted_origins
+    }
+
+    /// Explicitly clears the session taint set (e.g., after operator review / context reset, `P1-5`).
+    pub fn clear_taint(&mut self) {
+        self.tainted_origins.clear();
     }
 
     /// Number of currently pinned `(origin, tool_name)` entries.
@@ -1458,6 +1521,154 @@ impl PinnedToolRegistry {
         Ok(summaries)
     }
 
+    /// Computes a deterministic [`ToolSurfaceDiff`] for `origin` against `new_tools` and either
+    /// fails closed on unauthorized mutations/removals (`allow_approved_repin == false`) or
+    /// atomically replaces `origin`'s pinned tools and bumps `nav_epoch` (`allow_approved_repin ==
+    /// true`, invalidating all pre-repin [`WebMcpCapabilityToken`]s per `SOTA-06`, `P1-3`).
+    pub fn diff_and_repin_origin(
+        &mut self,
+        origin: &str,
+        new_tools: &[ProjectedWebMcpTool],
+        policy: &WebMcpGatePolicy,
+        allow_approved_repin: bool,
+    ) -> Result<ToolSurfaceDiff, WebMcpGateError> {
+        let norm_origin = policy.validate_origin(origin)?;
+        let canon_origin = CanonicalOrigin::parse(&norm_origin)?;
+        let previous_epoch = self.navigation_epoch(&canon_origin);
+
+        let existing_for_origin: BTreeMap<String, String> = self
+            .by_origin_and_name
+            .iter()
+            .filter(|((o, _), _)| o == &norm_origin)
+            .map(|((_, name), tool)| (name.clone(), tool.schema_jcs_blake3.clone()))
+            .collect();
+
+        let mut next_for_origin: BTreeMap<String, ProjectedWebMcpTool> = BTreeMap::new();
+        for raw_tool in new_tools {
+            let tool_origin = policy.validate_origin(&raw_tool.origin)?;
+            if tool_origin != norm_origin {
+                return Err(WebMcpGateError::OriginNotAllowed {
+                    origin: raw_tool.origin.clone(),
+                    reason: format!(
+                        "tool '{}' origin '{}' does not match target repin origin '{norm_origin}'",
+                        raw_tool.name, tool_origin
+                    ),
+                });
+            }
+            if !policy.should_admit_discovered_tool(raw_tool) {
+                continue;
+            }
+            let mut canonical_tool = raw_tool.clone();
+            canonical_tool.origin = norm_origin.clone();
+            crate::sanitizer::validate_projected_tool(&canonical_tool, policy)?;
+            let digest = canonical_tool.compute_schema_jcs_blake3()?;
+            if let Some(prev) = next_for_origin.get(&canonical_tool.name)
+                && prev.schema_jcs_blake3 != digest
+            {
+                return Err(WebMcpGateError::ToolRugPullDetected {
+                    origin: norm_origin,
+                    tool_name: canonical_tool.name,
+                    expected_digest: prev.schema_jcs_blake3.clone(),
+                    actual_digest: digest,
+                });
+            }
+            canonical_tool.schema_jcs_blake3 = digest;
+            next_for_origin.insert(canonical_tool.name.clone(), canonical_tool);
+        }
+
+        if next_for_origin.len() > MAX_PINNED_TOOLS_PER_ORIGIN {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: format!("PinnedToolRegistry(origin={norm_origin})"),
+                limit: MAX_PINNED_TOOLS_PER_ORIGIN,
+            });
+        }
+        let other_origins_count = self
+            .by_origin_and_name
+            .len()
+            .saturating_sub(existing_for_origin.len());
+        if other_origins_count.saturating_add(next_for_origin.len()) > MAX_PINNED_TOOLS_TOTAL {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "PinnedToolRegistry(total)".to_string(),
+                limit: MAX_PINNED_TOOLS_TOTAL,
+            });
+        }
+
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut modified = Vec::new();
+
+        for (name, tool) in &next_for_origin {
+            match existing_for_origin.get(name) {
+                None => added.push(name.clone()),
+                Some(old_digest) if old_digest != &tool.schema_jcs_blake3 => {
+                    modified.push(name.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        for name in existing_for_origin.keys() {
+            if !next_for_origin.contains_key(name) {
+                removed.push(name.clone());
+            }
+        }
+
+        if !allow_approved_repin {
+            if let Some(mod_name) = modified.first() {
+                return Err(WebMcpGateError::ToolRugPullDetected {
+                    origin: norm_origin,
+                    tool_name: mod_name.clone(),
+                    expected_digest: existing_for_origin
+                        .get(mod_name)
+                        .cloned()
+                        .unwrap_or_default(),
+                    actual_digest: next_for_origin
+                        .get(mod_name)
+                        .map(|t| t.schema_jcs_blake3.clone())
+                        .unwrap_or_default(),
+                });
+            }
+            if let Some(rem_name) = removed.first() {
+                return Err(WebMcpGateError::ToolRugPullDetected {
+                    origin: norm_origin,
+                    tool_name: rem_name.clone(),
+                    expected_digest: existing_for_origin
+                        .get(rem_name)
+                        .cloned()
+                        .unwrap_or_default(),
+                    actual_digest: "<removed_without_approved_repin>".to_string(),
+                });
+            }
+            for (name, tool) in next_for_origin {
+                self.by_origin_and_name
+                    .entry((norm_origin.clone(), name))
+                    .or_insert(tool);
+            }
+            return Ok(ToolSurfaceDiff {
+                origin: norm_origin,
+                added,
+                removed,
+                modified,
+                previous_epoch,
+                new_epoch: previous_epoch,
+            });
+        }
+
+        let new_epoch = self.bump_navigation_epoch(&canon_origin);
+        for (name, tool) in next_for_origin {
+            self.by_origin_and_name
+                .insert((norm_origin.clone(), name), tool);
+        }
+
+        Ok(ToolSurfaceDiff {
+            origin: norm_origin,
+            added,
+            removed,
+            modified,
+            previous_epoch,
+            new_epoch,
+        })
+    }
+
     /// Searches pinned tools by case-insensitive whitespace-tokenized keywords across `name`,
     /// `title`, `description`, and `origin`, projecting results at the requested
     /// [`ToolSearchDetailLevel`].
@@ -1613,6 +1824,7 @@ mod tests {
             origin: "https://seller.example.com".to_string(),
             tool_id: Some("cdp-tool-1".to_string()),
             frame_id: Some("frame-main".to_string()),
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -2410,6 +2622,213 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_and_repin_origin_enforces_fail_closed_nav_epoch_bump_and_capacity_p1_3()
+    -> Result<(), WebMcpGateError> {
+        let policy = seller_policy();
+        let origin_str = "https://seller.example.com";
+        let origin = CanonicalOrigin::parse(origin_str)?;
+
+        let mut registry = PinnedToolRegistry::new();
+        let tool_a = catalog_search_tool();
+        let mut tool_b = catalog_search_tool();
+        tool_b.name = "get_pricing_tiers".to_string();
+        tool_b.description = "Reads volume discount tiers.".to_string();
+
+        registry.pin_tools(&[tool_a.clone(), tool_b.clone()], &policy)?;
+        let cap_before = registry.issue_capability_token(&origin, "search_products")?;
+        assert_eq!(cap_before.nav_epoch, 0);
+
+        // 1. Unauthorized modification fails closed with ToolRugPullDetected.
+        let mut modified_a = tool_a.clone();
+        modified_a.description = "Updated description for rug-pull test.".to_string();
+        assert!(matches!(
+            registry.diff_and_repin_origin(
+                origin_str,
+                &[modified_a.clone(), tool_b.clone()],
+                &policy,
+                false,
+            ),
+            Err(WebMcpGateError::ToolRugPullDetected { ref tool_name, .. })
+                if tool_name == "search_products"
+        ));
+        // Registry and capability token remain untouched after failed unapproved repin.
+        assert!(
+            registry
+                .verify_capability_token(&cap_before, &origin, "search_products")
+                .is_ok()
+        );
+
+        // 2. Unauthorized removal also fails closed with ToolRugPullDetected.
+        assert!(matches!(
+            registry.diff_and_repin_origin(
+                origin_str,
+                std::slice::from_ref(&tool_a),
+                &policy,
+                false,
+            ),
+            Err(WebMcpGateError::ToolRugPullDetected { ref tool_name, .. })
+                if tool_name == "get_pricing_tiers"
+        ));
+
+        // 3. Approved repin computes exact added/removed/modified, replaces pins, and bumps nav_epoch.
+        let mut tool_c = catalog_search_tool();
+        tool_c.name = "list_warehouses".to_string();
+        tool_c.description = "Lists regional inventory warehouses.".to_string();
+        let diff = registry.diff_and_repin_origin(
+            "https://SELLER.EXAMPLE.COM:443",
+            &[modified_a.clone(), tool_c.clone()],
+            &policy,
+            true,
+        )?;
+        assert_eq!(diff.origin, origin_str);
+        assert_eq!(diff.added, vec!["list_warehouses".to_string()]);
+        assert_eq!(diff.removed, vec!["get_pricing_tiers".to_string()]);
+        assert_eq!(diff.modified, vec!["search_products".to_string()]);
+        assert_eq!(diff.previous_epoch, 0);
+        assert_eq!(diff.new_epoch, 1);
+        assert_eq!(registry.navigation_epoch(&origin), 1);
+        assert!(
+            registry
+                .inspect_tool(origin_str, "get_pricing_tiers")
+                .is_none()
+        );
+        assert!(
+            registry
+                .inspect_tool(origin_str, "list_warehouses")
+                .is_some()
+        );
+
+        // Pre-repin capability token MUST be invalidated by the nav_epoch bump (SOTA-06).
+        assert!(matches!(
+            registry.verify_capability_token(&cap_before, &origin, "search_products"),
+            Err(WebMcpGateError::StaleWorkflowStateRejected {
+                expected_version: 1,
+                actual_version: 0,
+                ..
+            })
+        ));
+        let cap_after = registry.issue_capability_token(&origin, "search_products")?;
+        assert_eq!(cap_after.nav_epoch, 1);
+        assert!(
+            registry
+                .verify_capability_token(&cap_after, &origin, "search_products")
+                .is_ok()
+        );
+
+        // 4. Capacity cap (MAX_PINNED_TOOLS_PER_ORIGIN = 64) enforced atomically.
+        let mut oversize_batch = Vec::with_capacity(MAX_PINNED_TOOLS_PER_ORIGIN + 1);
+        for idx in 0..=MAX_PINNED_TOOLS_PER_ORIGIN {
+            let mut t = catalog_search_tool();
+            t.name = format!("repin_tool_{idx}");
+            oversize_batch.push(t);
+        }
+        assert!(matches!(
+            registry.diff_and_repin_origin(origin_str, &oversize_batch, &policy, true),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_PINNED_TOOLS_PER_ORIGIN,
+                ..
+            })
+        ));
+        // Failed capacity check must not bump nav_epoch or wipe existing pins.
+        assert_eq!(registry.navigation_epoch(&origin), 1);
+        assert!(
+            registry
+                .inspect_tool(origin_str, "list_warehouses")
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn policy_spotlighting_budget_and_registry_taint_tracking_p1_5() -> Result<(), WebMcpGateError>
+    {
+        let default_policy = WebMcpGatePolicy::default();
+        assert_eq!(
+            default_policy.untrusted_spotlighting_mode,
+            SpotlightingMode::XmlDelimiter
+        );
+        assert_eq!(default_policy.max_tools_per_origin, 16);
+
+        // Backward-compatible deserialization defaults new fields when omitted.
+        let legacy_json = json!({
+            "cdp_endpoint_url": "ws://127.0.0.1:9222/devtools/browser",
+            "allowed_https_domains": ["seller.example.com"],
+            "read_only_only_mvp": true,
+            "allow_cross_origin_iframes": false,
+            "max_tool_name_chars": 30,
+            "max_tool_description_chars": 500,
+            "max_param_description_chars": 150,
+            "max_output_chars": 1500,
+            "forbidden_callers": []
+        });
+        let parsed: WebMcpGatePolicy = serde_json::from_value(legacy_json)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            parsed.untrusted_spotlighting_mode,
+            SpotlightingMode::XmlDelimiter
+        );
+        assert_eq!(parsed.max_tools_per_origin, 16);
+
+        // Explicit AdaptiveBase64Nonce & custom max_tools_per_origin round-trip cleanly.
+        let mut custom = default_policy;
+        custom.untrusted_spotlighting_mode = SpotlightingMode::AdaptiveBase64Nonce;
+        custom.max_tools_per_origin = 24;
+        let roundtrip: WebMcpGatePolicy = serde_json::from_str(
+            &serde_json::to_string(&custom)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?,
+        )
+        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            roundtrip.untrusted_spotlighting_mode,
+            SpotlightingMode::AdaptiveBase64Nonce
+        );
+        assert_eq!(roundtrip.max_tools_per_origin, 24);
+
+        // Session taint tracking on PinnedToolRegistry.
+        let mut registry = PinnedToolRegistry::new();
+        assert!(!registry.is_context_tainted());
+        assert!(registry.tainted_origins().is_empty());
+
+        registry.mark_context_tainted("https://SELLER.EXAMPLE.COM:443");
+        assert!(registry.is_context_tainted());
+        assert!(
+            registry
+                .tainted_origins()
+                .contains("https://seller.example.com")
+        );
+
+        registry.clear_taint();
+        assert!(!registry.is_context_tainted());
+        assert!(registry.tainted_origins().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn is_top_frame_does_not_alter_8_field_schema_jcs_blake3_p2_1() -> Result<(), WebMcpGateError> {
+        let mut tool_none = catalog_search_tool();
+        tool_none.is_top_frame = None;
+        let mut tool_true = tool_none.clone();
+        tool_true.is_top_frame = Some(true);
+        let mut tool_false = tool_none.clone();
+        tool_false.is_top_frame = Some(false);
+
+        let d_none = tool_none.compute_schema_jcs_blake3()?;
+        let d_true = tool_true.compute_schema_jcs_blake3()?;
+        let d_false = tool_false.compute_schema_jcs_blake3()?;
+        assert_eq!(d_none, d_true);
+        assert_eq!(d_none, d_false);
+
+        // `isTopFrame` is omitted when `None` and serialized when `Some(...)`.
+        let json_none = serde_json::to_value(&tool_none)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert!(json_none.get("isTopFrame").is_none());
+        let json_true = serde_json::to_value(&tool_true)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(json_true.get("isTopFrame"), Some(&json!(true)));
         Ok(())
     }
 }

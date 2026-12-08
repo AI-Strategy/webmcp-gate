@@ -127,6 +127,44 @@ pub struct CdpToolExecutionResult {
     pub result: Value,
 }
 
+/// Typed representation of Chromium `WebMCP` CDP lifecycle notification events
+/// (`WebMCP.toolsRemoved`, `WebMCP.toolsUpdated`, and `WebMCP.toolInvoked`) (`P1-3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebMcpLifecycleEvent {
+    ToolsRemoved {
+        frame_id: Option<String>,
+        tool_ids: Vec<String>,
+    },
+    ToolsUpdated {
+        frame_id: Option<String>,
+        tool_ids: Vec<String>,
+    },
+    ToolInvoked {
+        frame_id: Option<String>,
+        tool_id: String,
+        invocation_id: Option<String>,
+    },
+}
+
+/// Read-only diagnostic report returned by [`probe_loopback_cdp_browser`] for `doctor --probe-cdp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdpBrowserProbeReport {
+    pub endpoint: String,
+    pub browser: String,
+    pub browser_engine: String,
+    pub browser_version: Option<String>,
+    pub protocol_version: Option<String>,
+    pub page_target_count: usize,
+    pub active_page_origin: Option<String>,
+    pub webmcp_cdp_domain_supported: bool,
+    pub model_context_available: bool,
+    pub model_context_get_tools_available: bool,
+    pub model_context_execute_tool_available: bool,
+    pub transport_mode: String,
+}
+
 /// Derives the explicit `fromOrigins` secure-origin list from `policy` when
 /// `policy.allow_cross_origin_iframes` is enabled (returning an empty `Vec` when disabled),
 /// filtering and canonicalizing every candidate through [`WebMcpGatePolicy::validate_origin`] (`RT-33`).
@@ -209,7 +247,9 @@ pub fn build_chrome160_get_tools_js(_allow_cross_origin_iframes: bool) -> String
 /// - Filters out `annotations.debugging == true` tools when `!include_debugging`.
 /// - Synthesizes declarative `<form toolname tooldescription [toolautosubmit]>` tools (following
 ///   `toolparamdescription` -> associated `<label>` skipping labelable descendants -> `aria-description`
-///   and `<select>` `enum` + `anyOf` option schemas) when not already emitted by `getTools()`.
+///   and `<select>` `enum` + `oneOf` option schemas) when not already emitted by `getTools()`.
+/// - Projects `isTopFrame: (t.source === window.top)` (or `window === window.top` for declarative
+///   forms) onto `ProjectedWebMcpTool.is_top_frame` without altering the 8-field JCS+BLAKE3 digest.
 #[must_use]
 pub fn build_chrome160_get_tools_with_origins_js(
     allowed_cross_origins: &[String],
@@ -278,6 +318,7 @@ pub fn build_chrome160_get_tools_with_origins_js(
           outputSchema: t.outputSchema ?? null,
           annotations,
           origin: toolOrigin,
+          isTopFrame: (t.source === window.top),
           sourceKind: matchedForm !== undefined
             ? {{ kind: 'declarativeForm', autosubmit: matchedForm.autosubmit }}
             : {{ kind: 'imperative' }},
@@ -348,12 +389,12 @@ pub fn build_chrome160_get_tools_with_origins_js(
       if (tag === 'SELECT') {{
         const opts = qsaEl(ctrl, 'option');
         const enumValues = opts.map((o) => String(hasAttr(o, 'value') ? getAttr(o, 'value') : (o.textContent || '').trim()));
-        const anyOf = opts.map((o) => ({{
+        const oneOf = opts.map((o) => ({{
           type: 'string',
           const: String(hasAttr(o, 'value') ? getAttr(o, 'value') : (o.textContent || '').trim()),
           title: String(o.textContent || '').replace(/\s+/g, ' ').trim(),
         }}));
-        propSchema = {{ type: 'string', enum: enumValues, anyOf }};
+        propSchema = {{ type: 'string', enum: enumValues, oneOf }};
       }} else if (tag === 'INPUT' && (inputType === 'number' || inputType === 'range')) {{
         propSchema = {{ type: 'number' }};
       }} else if (tag === 'INPUT' && inputType === 'checkbox') {{
@@ -388,6 +429,7 @@ pub fn build_chrome160_get_tools_with_origins_js(
         autosubmit,
       }},
       origin: pageOrigin,
+      isTopFrame: (window === window.top),
       sourceKind: {{ kind: 'declarativeForm', autosubmit }},
     }});
   }}
@@ -408,6 +450,12 @@ pub fn build_chrome160_execute_tool_js(
     tool_name: &str,
     input_object: &Value,
 ) -> Result<String, WebMcpGateError> {
+    if !input_object.is_object() {
+        return Err(WebMcpGateError::InvalidJson(
+            "WebMCP executeTool input_object must be a JSON object (deprecated Chrome 155 JSON-stringified arguments are rejected)"
+                .to_string(),
+        ));
+    }
     let encoded_name = serde_json::to_string(tool_name)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     let encoded_input = serde_json::to_string(input_object)
@@ -1170,29 +1218,28 @@ fn read_chunked_http_body_until(
     Ok(body)
 }
 
-/// Issues a raw loopback HTTP/1.1 `GET /json/list` request over `std::net::TcpStream` with
-/// `connect_timeout` and wall-clock `Instant` deadlines (`RT-35`, `RT-46`) and returns all active
-/// `type == "page"` targets.
-pub fn discover_loopback_page_targets(
+fn fetch_loopback_cdp_http_json(
     endpoint: &ValidatedLoopbackCdpEndpoint,
-    timeout: Duration,
-) -> Result<Vec<CdpTargetInfo>, WebMcpGateError> {
-    let effective_timeout = timeout.max(Duration::from_millis(1));
-    let deadline = Instant::now() + effective_timeout;
+    http_path: &str,
+    deadline: Instant,
+) -> Result<Value, WebMcpGateError> {
     let (sock_addr, addr) = parse_loopback_socket_addr(endpoint)?;
-    let connect_rem = remaining_timeout(deadline, "CDP /json/list connect")?;
+    let connect_rem = remaining_timeout(deadline, &format!("CDP {http_path} connect"))?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, connect_rem).map_err(|e| {
         WebMcpGateError::CdpTransport(format!(
             "failed to connect to loopback CDP HTTP {addr}: {e}"
         ))
     })?;
-    let _ = stream.set_write_timeout(Some(remaining_timeout(deadline, "CDP /json/list write")?));
+    let _ = stream.set_write_timeout(Some(remaining_timeout(
+        deadline,
+        &format!("CDP {http_path} write"),
+    )?));
 
     let req = format!(
-        "GET /json/list HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {http_path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).map_err(|e| {
-        WebMcpGateError::CdpTransport(format!("CDP /json/list HTTP write failed: {e}"))
+        WebMcpGateError::CdpTransport(format!("CDP {http_path} HTTP write failed: {e}"))
     })?;
 
     let mut raw_buf = Vec::with_capacity(512);
@@ -1202,45 +1249,45 @@ pub fn discover_loopback_page_targets(
             break pos + 4;
         }
         if raw_buf.len() > MAX_HTTP_HEADER_BYTES {
-            return Err(WebMcpGateError::CdpTransport(
-                "CDP /json/list HTTP headers exceeded 16 KiB".to_string(),
-            ));
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "CDP {http_path} HTTP headers exceeded 16 KiB"
+            )));
         }
-        let rem = remaining_timeout(deadline, "CDP /json/list header read")?;
+        let rem = remaining_timeout(deadline, &format!("CDP {http_path} header read"))?;
         let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut chunk) {
             Ok(0) => {
-                return Err(WebMcpGateError::CdpTransport(
-                    "CDP /json/list header read failed: unexpected EOF".to_string(),
-                ));
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "CDP {http_path} header read failed: unexpected EOF"
+                )));
             }
             Ok(n) => {
                 raw_buf.extend_from_slice(&chunk[..n]);
                 if raw_buf.len() > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
-                    return Err(WebMcpGateError::CdpTransport(
-                        "CDP /json/list response exceeded 4 MiB safety cap".to_string(),
-                    ));
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "CDP {http_path} response exceeded 4 MiB safety cap"
+                    )));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 return Err(WebMcpGateError::CdpTransport(format!(
-                    "CDP /json/list header read failed: {e}"
+                    "CDP {http_path} header read failed: {e}"
                 )));
             }
         }
     };
     if header_end > MAX_HTTP_HEADER_BYTES {
-        return Err(WebMcpGateError::CdpTransport(
-            "CDP /json/list HTTP headers exceeded 16 KiB".to_string(),
-        ));
+        return Err(WebMcpGateError::CdpTransport(format!(
+            "CDP {http_path} HTTP headers exceeded 16 KiB"
+        )));
     }
 
     let header_text = String::from_utf8_lossy(&raw_buf[..header_end]);
     let status_line = header_text.lines().next().unwrap_or("");
     if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
         return Err(WebMcpGateError::CdpTransport(format!(
-            "CDP /json/list returned non-200 status: {status_line}"
+            "CDP {http_path} returned non-200 status: {status_line}"
         )));
     }
 
@@ -1253,13 +1300,13 @@ pub fn discover_loopback_page_targets(
             if name_lower == "content-length" {
                 let parsed: usize = val_trimmed.parse().map_err(|_| {
                     WebMcpGateError::CdpTransport(format!(
-                        "invalid Content-Length '{val_trimmed}' in /json/list"
+                        "invalid Content-Length '{val_trimmed}' in {http_path}"
                     ))
                 })?;
                 if parsed > MAX_HTTP_BODY_BYTES {
-                    return Err(WebMcpGateError::CdpTransport(
-                        "CDP /json/list Content-Length exceeds 4 MiB safety cap".to_string(),
-                    ));
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "CDP {http_path} Content-Length exceeds 4 MiB safety cap"
+                    )));
                 }
                 content_length = Some(parsed);
             } else if name_lower == "transfer-encoding"
@@ -1278,7 +1325,7 @@ pub fn discover_loopback_page_targets(
             &mut preread,
             &mut buf,
             deadline,
-            "CDP /json/list body read failed",
+            &format!("CDP {http_path} body read failed"),
         )?;
         buf
     } else if is_chunked {
@@ -1286,27 +1333,27 @@ pub fn discover_loopback_page_targets(
     } else {
         let mut buf: Vec<u8> = preread.into_iter().collect();
         if buf.len() > MAX_HTTP_BODY_BYTES {
-            return Err(WebMcpGateError::CdpTransport(
-                "CDP /json/list response exceeded 4 MiB safety cap".to_string(),
-            ));
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "CDP {http_path} response exceeded 4 MiB safety cap"
+            )));
         }
         loop {
-            let rem = remaining_timeout(deadline, "CDP /json/list EOF body read")?;
+            let rem = remaining_timeout(deadline, &format!("CDP {http_path} EOF body read"))?;
             let _ = stream.set_read_timeout(Some(rem));
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if buf.len() > MAX_HTTP_BODY_BYTES {
-                        return Err(WebMcpGateError::CdpTransport(
-                            "CDP /json/list response exceeded 4 MiB safety cap".to_string(),
-                        ));
+                        return Err(WebMcpGateError::CdpTransport(format!(
+                            "CDP {http_path} response exceeded 4 MiB safety cap"
+                        )));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     return Err(WebMcpGateError::CdpTransport(format!(
-                        "CDP /json/list EOF body read failed: {e}"
+                        "CDP {http_path} EOF body read failed: {e}"
                     )));
                 }
             }
@@ -1314,8 +1361,20 @@ pub fn discover_loopback_page_targets(
         buf
     };
 
-    let raw_list_val = crate::jcs::parse_strict_ijson_slice(&body, crate::jcs::MAX_JCS_DEPTH)
-        .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid /json/list payload: {e}")))?;
+    crate::jcs::parse_strict_ijson_slice(&body, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid {http_path} payload: {e}")))
+}
+
+/// Issues a raw loopback HTTP/1.1 `GET /json/list` request over `std::net::TcpStream` with
+/// `connect_timeout` and wall-clock `Instant` deadlines (`RT-35`, `RT-46`) and returns all active
+/// `type == "page"` targets.
+pub fn discover_loopback_page_targets(
+    endpoint: &ValidatedLoopbackCdpEndpoint,
+    timeout: Duration,
+) -> Result<Vec<CdpTargetInfo>, WebMcpGateError> {
+    let effective_timeout = timeout.max(Duration::from_millis(1));
+    let deadline = Instant::now() + effective_timeout;
+    let raw_list_val = fetch_loopback_cdp_http_json(endpoint, "/json/list", deadline)?;
     let targets: Vec<CdpTargetInfo> = serde_json::from_value(raw_list_val)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid /json/list payload: {e}")))?;
 
@@ -1323,6 +1382,205 @@ pub fn discover_loopback_page_targets(
         .into_iter()
         .filter(|t| t.target_type == "page")
         .collect())
+}
+
+fn identify_browser_engine(
+    browser_field: Option<&str>,
+    user_agent: Option<&str>,
+) -> (String, Option<String>) {
+    let browser = browser_field.unwrap_or("").trim();
+    let ua = user_agent.unwrap_or("").trim();
+    let combined = format!("{browser} {ua}").to_ascii_lowercase();
+
+    let engine = if combined.contains("edg/") || combined.contains("edge") {
+        "Edge"
+    } else if combined.contains("brave") {
+        "Brave"
+    } else if combined.contains("chromium") {
+        "Chromium"
+    } else if combined.contains("chrome") {
+        "Chrome"
+    } else {
+        "Unknown"
+    };
+
+    let version = browser
+        .split_once('/')
+        .map(|(_, ver)| ver.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    (engine.to_string(), version)
+}
+
+/// Performs a fail-safe, strictly read-only loopback CDP probe for `doctor --probe-cdp`:
+/// - Reuses [`WebMcpGatePolicy::validate_cdp_endpoint`] + loopback-only wall-clock `Instant`
+///   deadlines (`RT-10`, `RT-35`).
+/// - Queries `GET /json/version` and `GET /json/list` to identify browser engine/version
+///   (Chrome/Edge/Brave/Chromium) and active page targets (redacting URLs to normalized origins,
+///   `RT-11`).
+/// - Connects to the active host:port-pinned loopback page target, probes whether `WebMCP.enable`
+///   is natively supported vs `Runtime.evaluate` fallback, and checks whether
+///   `document.modelContext` is present (never executes any tool).
+pub fn probe_loopback_cdp_browser(
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<CdpBrowserProbeReport, WebMcpGateError> {
+    let base_policy = WebMcpGatePolicy {
+        cdp_endpoint_url: endpoint.to_string(),
+        ..WebMcpGatePolicy::default()
+    };
+    let base_ep = base_policy.validate_cdp_endpoint()?;
+    let effective_timeout = timeout.max(Duration::from_millis(1));
+    let deadline = Instant::now() + effective_timeout;
+
+    let version_val = fetch_loopback_cdp_http_json(&base_ep, "/json/version", deadline)?;
+    let browser_raw = version_val
+        .get("Browser")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .trim()
+        .to_string();
+    let protocol_version = version_val
+        .get("Protocol-Version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let user_agent = version_val.get("User-Agent").and_then(Value::as_str);
+    let (browser_engine, browser_version) =
+        identify_browser_engine(Some(browser_raw.as_str()), user_agent);
+
+    let raw_list_val = fetch_loopback_cdp_http_json(&base_ep, "/json/list", deadline)?;
+    let targets: Vec<CdpTargetInfo> = serde_json::from_value(raw_list_val)
+        .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid /json/list payload: {e}")))?;
+    let page_targets: Vec<CdpTargetInfo> = targets
+        .into_iter()
+        .filter(|t| t.target_type == "page")
+        .collect();
+    let page_target_count = page_targets.len();
+
+    let mut active_page_origin: Option<String> = None;
+    let target_page_ep: Option<ValidatedLoopbackCdpEndpoint> =
+        if base_ep.path.starts_with("/devtools/page/")
+            && base_ep.path.len() > "/devtools/page/".len()
+        {
+            if let Some(matched) = page_targets.iter().find(|t| {
+                t.web_socket_debugger_url
+                    .as_deref()
+                    .is_some_and(|u| u.trim().ends_with(&base_ep.path))
+            }) {
+                active_page_origin = extract_normalized_origin(&matched.url);
+            }
+            Some(base_ep.clone())
+        } else {
+            let mut chosen: Option<ValidatedLoopbackCdpEndpoint> = None;
+            for target in &page_targets {
+                let Some(ws_raw) = target.web_socket_debugger_url.as_deref() else {
+                    continue;
+                };
+                let ws_trimmed = ws_raw.trim();
+                if ws_trimmed.is_empty() {
+                    continue;
+                }
+                let recheck = WebMcpGatePolicy {
+                    cdp_endpoint_url: ws_trimmed.to_string(),
+                    ..WebMcpGatePolicy::default()
+                };
+                let Ok(validated_page) = recheck.validate_cdp_endpoint() else {
+                    continue;
+                };
+                // RT-10: Strict host:port pinning against configured loopback CDP endpoint.
+                if validated_page.host != base_ep.host || validated_page.port != base_ep.port {
+                    continue;
+                }
+                if !validated_page.path.starts_with("/devtools/page/")
+                    || validated_page.path.len() <= "/devtools/page/".len()
+                {
+                    continue;
+                }
+                active_page_origin = extract_normalized_origin(&target.url);
+                chosen = Some(validated_page);
+                break;
+            }
+            chosen
+        };
+
+    let mut webmcp_cdp_domain_supported = false;
+    let mut model_context_available = false;
+    let mut model_context_get_tools_available = false;
+    let mut model_context_execute_tool_available = false;
+
+    if let Some(page_ep) = target_page_ep {
+        let connect_rem = remaining_timeout(deadline, "CDP probe WebSocket connect")?;
+        let mut client = LoopbackCdpClient::connect(&page_ep, connect_rem)?;
+
+        let enable_rem = remaining_timeout(deadline, "CDP probe WebMCP.enable")?;
+        match client.send_cdp_command_with_timeout("WebMCP.enable", json!({}), enable_rem) {
+            Ok(_) => {
+                webmcp_cdp_domain_supported = true;
+            }
+            Err(WebMcpGateError::CdpTransport(msg)) if is_cdp_method_not_found(&msg) => {
+                webmcp_cdp_domain_supported = false;
+            }
+            Err(other) => return Err(other),
+        }
+
+        let eval_rem = remaining_timeout(deadline, "CDP probe document.modelContext")?;
+        let probe_js = r#"(() => JSON.stringify({
+  hasModelContext: Boolean(typeof document !== 'undefined' && document.modelContext),
+  hasGetTools: Boolean(typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.getTools === 'function'),
+  hasExecuteTool: Boolean(typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.executeTool === 'function'),
+  origin: typeof location !== 'undefined' ? String(location.origin || '') : ''
+}))()"#;
+        match client.evaluate_async_json_in_context_with_timeout(probe_js, None, eval_rem) {
+            Ok(probe_val) => {
+                model_context_available = probe_val
+                    .get("hasModelContext")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                model_context_get_tools_available = probe_val
+                    .get("hasGetTools")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                model_context_execute_tool_available = probe_val
+                    .get("hasExecuteTool")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if active_page_origin.is_none()
+                    && let Some(raw_origin) = probe_val.get("origin").and_then(Value::as_str)
+                {
+                    active_page_origin = extract_normalized_origin(raw_origin);
+                }
+            }
+            Err(WebMcpGateError::CdpTransport(msg)) if is_cdp_method_not_found(&msg) => {}
+            Err(other) => return Err(other),
+        }
+    }
+
+    let transport_mode = if webmcp_cdp_domain_supported {
+        "native_webmcp_cdp"
+    } else if model_context_available {
+        "runtime_evaluate_fallback"
+    } else {
+        "unsupported"
+    }
+    .to_string();
+
+    Ok(CdpBrowserProbeReport {
+        endpoint: format!("ws://{}:{}{}", base_ep.host, base_ep.port, base_ep.path),
+        browser: browser_raw,
+        browser_engine,
+        browser_version,
+        protocol_version,
+        page_target_count,
+        active_page_origin,
+        webmcp_cdp_domain_supported,
+        model_context_available,
+        model_context_get_tools_available,
+        model_context_execute_tool_available,
+        transport_mode,
+    })
 }
 
 fn extract_normalized_origin(url_or_origin: &str) -> Option<String> {
@@ -1663,9 +1921,85 @@ fn normalize_cdp_webmcp_tool(
         origin,
         tool_id,
         frame_id,
+        is_top_frame: None,
         source_kind,
         schema_jcs_blake3: String::new(),
     })
+}
+
+fn extract_lifecycle_tool_ids(params: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(arr) = params.get("toolIds").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                ids.push(s.to_string());
+            }
+        }
+    }
+    if ids.is_empty()
+        && let Some(arr) = params.get("tools").and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                ids.push(s.to_string());
+            } else if let Some(s) = item
+                .get("toolId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(s.to_string());
+            }
+        }
+    }
+    if ids.is_empty()
+        && let Some(single) = params
+            .get("toolId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        ids.push(single.to_string());
+    }
+    ids
+}
+
+fn parse_webmcp_lifecycle_event(ev: &Value) -> Option<WebMcpLifecycleEvent> {
+    let method = ev.get("method").and_then(Value::as_str)?;
+    let params = ev.get("params").unwrap_or(&Value::Null);
+    let frame_id = params
+        .get("frameId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match method {
+        "WebMCP.toolsRemoved" => Some(WebMcpLifecycleEvent::ToolsRemoved {
+            frame_id,
+            tool_ids: extract_lifecycle_tool_ids(params),
+        }),
+        "WebMCP.toolsUpdated" => Some(WebMcpLifecycleEvent::ToolsUpdated {
+            frame_id,
+            tool_ids: extract_lifecycle_tool_ids(params),
+        }),
+        "WebMCP.toolInvoked" => {
+            let tool_id = params
+                .get("toolId")
+                .and_then(Value::as_str)
+                .or_else(|| params.pointer("/tool/toolId").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let invocation_id = params
+                .get("invocationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(WebMcpLifecycleEvent::ToolInvoked {
+                frame_id,
+                tool_id,
+                invocation_id,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Minimal loopback-only Chrome DevTools Protocol client supporting native `WebMCP` CDP commands,
@@ -1811,6 +2145,52 @@ impl LoopbackCdpClient {
     #[must_use]
     pub const fn buffered_event_bytes(&self) -> usize {
         self.pending_event_bytes
+    }
+
+    /// Drains and returns all buffered Chromium `WebMCP` lifecycle notifications
+    /// (`WebMCP.toolsRemoved`, `WebMCP.toolsUpdated`, `WebMCP.toolInvoked`) in FIFO order,
+    /// retaining non-lifecycle CDP events and updating [`Self::buffered_event_bytes`] (`P1-3`).
+    pub fn drain_lifecycle_events(&mut self) -> Vec<WebMcpLifecycleEvent> {
+        let mut drained = Vec::new();
+        let mut retained = VecDeque::with_capacity(self.pending_events.len());
+        let mut retained_bytes: usize = 0;
+
+        while let Some((ev_bytes, ev)) = self.pending_events.pop_front() {
+            if let Some(lifecycle) = parse_webmcp_lifecycle_event(&ev) {
+                drained.push(lifecycle);
+            } else {
+                retained_bytes = retained_bytes.saturating_add(ev_bytes);
+                retained.push_back((ev_bytes, ev));
+            }
+        }
+        self.pending_events = retained;
+        self.pending_event_bytes = retained_bytes;
+        drained
+    }
+
+    fn check_buffered_lifecycle_invalidation(
+        &self,
+        live_frame_id: &str,
+        live_tool_id: &str,
+    ) -> Option<String> {
+        for (_, ev) in &self.pending_events {
+            match parse_webmcp_lifecycle_event(ev) {
+                Some(WebMcpLifecycleEvent::ToolsRemoved { frame_id, tool_ids })
+                    if (frame_id.is_none() || frame_id.as_deref() == Some(live_frame_id))
+                        && tool_ids.iter().any(|id| id == live_tool_id) =>
+                {
+                    return Some(format!("<lifecycle_tools_removed:{live_tool_id}>"));
+                }
+                Some(WebMcpLifecycleEvent::ToolsUpdated { frame_id, tool_ids })
+                    if (frame_id.is_none() || frame_id.as_deref() == Some(live_frame_id))
+                        && tool_ids.iter().any(|id| id == live_tool_id) =>
+                {
+                    return Some(format!("<lifecycle_tools_updated:{live_tool_id}>"));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn next_frame_mask(&mut self) -> [u8; 4] {
@@ -2395,7 +2775,7 @@ impl LoopbackCdpClient {
 
     fn resolve_authoritative_frame_origins(
         &mut self,
-    ) -> Result<(String, BTreeMap<String, FrameOriginEntry>), WebMcpGateError> {
+    ) -> Result<(String, Option<String>, BTreeMap<String, FrameOriginEntry>), WebMcpGateError> {
         let mut frame_origins = BTreeMap::new();
         let res = self.send_cdp_command("Page.getFrameTree", json!({}))?;
         let Some(tree) = res.get("frameTree") else {
@@ -2403,13 +2783,18 @@ impl LoopbackCdpClient {
                 "CDP Page.getFrameTree response missing 'frameTree'".to_string(),
             ));
         };
+        let root_frame_id = tree
+            .pointer("/frame/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let Some(root_origin) = collect_frame_tree_origins(tree, &mut frame_origins) else {
             return Err(WebMcpGateError::OriginNotAllowed {
                 origin: "<opaque-root-frame>".to_string(),
                 reason: "root frame securityOrigin is opaque or non-HTTP(S)".to_string(),
             });
         };
-        Ok((root_origin, frame_origins))
+        Ok((root_origin, root_frame_id, frame_origins))
     }
 
     /// Internal unfiltered live discovery (`include_debugging_tools` not yet stripped) used by
@@ -2448,7 +2833,8 @@ impl LoopbackCdpClient {
 
                 // RT-08 & RT-14: Always query Page.getFrameTree authoritatively; never trust
                 // inline `origin` claims to skip frame-tree verification.
-                let (page_origin, frame_origins) = self.resolve_authoritative_frame_origins()?;
+                let (page_origin, root_frame_id, frame_origins) =
+                    self.resolve_authoritative_frame_origins()?;
                 policy.validate_origin(&page_origin)?;
 
                 let mut tools = Vec::with_capacity(raw_tool_entries.len());
@@ -2456,6 +2842,9 @@ impl LoopbackCdpClient {
                     let Some(mut projected) = normalize_cdp_webmcp_tool(raw, &frame_origins) else {
                         continue;
                     };
+                    projected.is_top_frame = root_frame_id
+                        .as_deref()
+                        .map(|root_fid| projected.frame_id.as_deref() == Some(root_fid));
                     if !policy.allow_cross_origin_iframes && projected.origin != page_origin {
                         continue;
                     }
@@ -2776,6 +3165,18 @@ impl LoopbackCdpClient {
         if let (Some(live_frame_id), Some(live_tool_id)) =
             (live_tool.frame_id.as_deref(), live_tool.tool_id.as_deref())
         {
+            // P1-3: Fail closed before WebMCP.invokeTool if buffered lifecycle events report that
+            // this toolId was removed or updated on the live page.
+            if let Some(invalidation_reason) =
+                self.check_buffered_lifecycle_invalidation(live_frame_id, live_tool_id)
+            {
+                return Err(WebMcpGateError::ToolRugPullDetected {
+                    origin: canonical_origin_str.to_string(),
+                    tool_name: live_tool.name.clone(),
+                    expected_digest: live_tool.schema_jcs_blake3.clone(),
+                    actual_digest: invalidation_reason,
+                });
+            }
             match self.send_cdp_command(
                 "WebMCP.invokeTool",
                 json!({
@@ -4051,6 +4452,7 @@ mod tests {
             origin: "https://store.seller.example".to_string(),
             tool_id: Some("tid-slow".to_string()),
             frame_id: Some("frame-1".to_string()),
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -4319,6 +4721,7 @@ mod tests {
             origin: "https://portal.example.com".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -4499,6 +4902,7 @@ mod tests {
             origin: "https://portal.example.com".to_string(),
             tool_id: Some("tid-safe-status".to_string()),
             frame_id: Some("frame-main".to_string()),
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         };
@@ -4538,6 +4942,7 @@ mod tests {
             origin: "https://portal.example.com".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -4885,6 +5290,7 @@ mod tests {
             origin: "https://portal.example.com".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -5432,6 +5838,541 @@ mod tests {
         ));
 
         handle
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        Ok(())
+    }
+
+    #[test]
+    fn p1_6_legacy_execute_tool_js_rejects_non_object_and_select_emits_one_of()
+    -> Result<(), WebMcpGateError> {
+        // P1-6: Reject deprecated Chrome 155 JSON-stringified arguments and all non-object inputs.
+        for bad in [
+            json!(r#"{"query":"laptop"}"#),
+            json!(["bad"]),
+            json!(42),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(
+                matches!(
+                    build_chrome160_execute_tool_js("search_catalog", &bad),
+                    Err(WebMcpGateError::InvalidJson(_))
+                ),
+                "non-object input {bad} must be rejected"
+            );
+        }
+
+        // Valid JSON object succeeds and preserves RT-12 JSON.parse double-encoding.
+        let valid_js = build_chrome160_execute_tool_js(
+            "search_catalog",
+            &json!({"query": "rack", "__proto__": {"polluted": true}}),
+        )?;
+        assert!(valid_js.contains("const parsedInput = JSON.parse("));
+        assert!(valid_js.contains("document.modelContext.executeTool(target, parsedInput)"));
+
+        // P1-6: Declarative <select> DOM synthesis emits `oneOf` alongside `enum`.
+        let discovery_js = build_chrome160_get_tools_with_origins_js(&[], false);
+        assert!(discovery_js.contains("const oneOf = opts.map("));
+        assert!(discovery_js.contains("propSchema = { type: 'string', enum: enumValues, oneOf };"));
+        Ok(())
+    }
+
+    #[test]
+    fn p2_1_is_top_frame_projected_without_altering_8_field_pinned_snapshot()
+    -> Result<(), WebMcpGateError> {
+        let discovery_js = build_chrome160_get_tools_with_origins_js(&[], false);
+        assert!(discovery_js.contains("isTopFrame: (t.source === window.top)"));
+        assert!(discovery_js.contains("isTopFrame: (window === window.top)"));
+
+        let mut tool = ProjectedWebMcpTool {
+            name: "search_catalog".to_string(),
+            title: "Search Catalog".to_string(),
+            description: "Read-only catalog search".to_string(),
+            input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            output_schema: None,
+            annotations: WebMcpToolAnnotations {
+                read_only_hint: true,
+                untrusted_content_hint: true,
+                consequential_hint: false,
+                debugging: false,
+                autosubmit: None,
+            },
+            origin: "https://shop.example.com".to_string(),
+            tool_id: Some("tool-1".to_string()),
+            frame_id: Some("frame-root".to_string()),
+            is_top_frame: None,
+            source_kind: WebMcpToolSourceKind::Imperative,
+            schema_jcs_blake3: String::new(),
+        };
+        let digest_none = tool.compute_schema_jcs_blake3()?;
+        tool.is_top_frame = Some(true);
+        let digest_true = tool.compute_schema_jcs_blake3()?;
+        tool.is_top_frame = Some(false);
+        let digest_false = tool.compute_schema_jcs_blake3()?;
+        assert_eq!(digest_none, digest_true);
+        assert_eq!(digest_none, digest_false);
+
+        // RT-12: 8-field pinned execute JS must NEVER include `isTopFrame`.
+        tool.schema_jcs_blake3 = digest_none;
+        let pinned_js = build_chrome160_pinned_execute_tool_with_signal_js(
+            &tool,
+            &[],
+            &json!({"q": "ssd"}),
+            2_000,
+        )?;
+        assert!(
+            !pinned_js.contains("isTopFrame"),
+            "pinned 8-field snapshot must remain bit-identical without isTopFrame"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p1_3_drains_lifecycle_events_and_fails_closed_before_invoke_on_removed_or_updated()
+    -> Result<(), WebMcpGateError> {
+        // Case 1: drain_lifecycle_events extracts ToolsRemoved, ToolsUpdated, ToolInvoked in FIFO
+        // order while retaining non-lifecycle events and updating buffered_event_bytes.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            let (mut sock, _) = listener
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = accept_ws_upgrade(&mut sock)?;
+            let events = [
+                json!({
+                    "method": "WebMCP.toolsRemoved",
+                    "params": { "frameId": "frame-root", "toolIds": ["tool-a", "tool-b"] }
+                }),
+                json!({
+                    "method": "Network.requestWillBeSent",
+                    "params": { "requestId": "req-1" }
+                }),
+                json!({
+                    "method": "WebMCP.toolsUpdated",
+                    "params": { "frameId": "frame-root", "tools": [{ "toolId": "tool-c" }] }
+                }),
+                json!({
+                    "method": "WebMCP.toolInvoked",
+                    "params": { "frameId": "frame-root", "toolId": "tool-c", "invocationId": "inv-99" }
+                }),
+            ];
+            for ev in &events {
+                let frame = encode_unmasked_server_frame(0x1, ev.to_string().as_bytes());
+                sock.write_all(&frame)
+                    .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            }
+            thread::sleep(Duration::from_millis(120));
+            Ok(())
+        });
+
+        let ep_policy = WebMcpGatePolicy {
+            cdp_endpoint_url: format!("ws://127.0.0.1:{port}/devtools/page/tab-lifecycle"),
+            ..WebMcpGatePolicy::default()
+        };
+        let ep = ep_policy.validate_cdp_endpoint()?;
+        let mut client = LoopbackCdpClient::connect(&ep, Duration::from_secs(2))?;
+        client.drain_incoming_events_briefly(Duration::from_millis(60))?;
+        let before_bytes = client.buffered_event_bytes();
+        assert!(before_bytes > 0);
+
+        let drained = client.drain_lifecycle_events();
+        assert_eq!(
+            drained,
+            vec![
+                WebMcpLifecycleEvent::ToolsRemoved {
+                    frame_id: Some("frame-root".to_string()),
+                    tool_ids: vec!["tool-a".to_string(), "tool-b".to_string()],
+                },
+                WebMcpLifecycleEvent::ToolsUpdated {
+                    frame_id: Some("frame-root".to_string()),
+                    tool_ids: vec!["tool-c".to_string()],
+                },
+                WebMcpLifecycleEvent::ToolInvoked {
+                    frame_id: Some("frame-root".to_string()),
+                    tool_id: "tool-c".to_string(),
+                    invocation_id: Some("inv-99".to_string()),
+                },
+            ]
+        );
+        // Non-lifecycle event retained, byte count strictly decreased.
+        assert!(client.buffered_event_bytes() > 0);
+        assert!(client.buffered_event_bytes() < before_bytes);
+        assert!(client.drain_lifecycle_events().is_empty());
+
+        handle
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+
+        // Case 2: WebMCP.toolsUpdated arriving before WebMCP.invokeTool triggers ToolRugPullDetected
+        // without ever sending WebMCP.invokeTool over the wire.
+        for lifecycle_method in ["WebMCP.toolsRemoved", "WebMCP.toolsUpdated"] {
+            let listener2 = TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let port2 = listener2
+                .local_addr()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+                .port();
+
+            let method_owned = lifecycle_method.to_string();
+            let handle2 = thread::spawn(move || -> Result<(), WebMcpGateError> {
+                let (mut sock, _) = listener2
+                    .accept()
+                    .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+                let _ = accept_ws_upgrade(&mut sock)?;
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+
+                // 1. WebMCP.enable
+                let (_, _, req1) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+                let v1: Value = serde_json::from_slice(&req1)
+                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                assert_eq!(v1["method"], "WebMCP.enable");
+                let ev_added = json!({
+                    "method": "WebMCP.toolsAdded",
+                    "params": {
+                        "tools": [{
+                            "toolId": "tool-live-1",
+                            "frameId": "frame-root",
+                            "name": "search_catalog",
+                            "title": "Search Catalog",
+                            "description": "Read-only catalog search",
+                            "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                            "annotations": {"readOnly": true, "untrustedContentHint": true}
+                        }]
+                    }
+                });
+                sock.write_all(&encode_unmasked_server_frame(
+                    0x1,
+                    ev_added.to_string().as_bytes(),
+                ))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+                let resp1 = json!({ "id": v1["id"], "result": {} });
+                sock.write_all(&encode_unmasked_server_frame(
+                    0x1,
+                    resp1.to_string().as_bytes(),
+                ))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+                // 2. Page.getFrameTree — emit lifecycle invalidation event right before response!
+                let (_, _, req2) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+                let v2: Value = serde_json::from_slice(&req2)
+                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                assert_eq!(v2["method"], "Page.getFrameTree");
+                let ev_inv = json!({
+                    "method": method_owned,
+                    "params": { "frameId": "frame-root", "toolIds": ["tool-live-1"] }
+                });
+                sock.write_all(&encode_unmasked_server_frame(
+                    0x1,
+                    ev_inv.to_string().as_bytes(),
+                ))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+                let resp2 = json!({
+                    "id": v2["id"],
+                    "result": {
+                        "frameTree": {
+                            "frame": {
+                                "id": "frame-root",
+                                "securityOrigin": "https://shop.example.com",
+                                "url": "https://shop.example.com/"
+                            }
+                        }
+                    }
+                });
+                sock.write_all(&encode_unmasked_server_frame(
+                    0x1,
+                    resp2.to_string().as_bytes(),
+                ))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+                // Client must NOT send WebMCP.invokeTool; socket closes cleanly when client drops.
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+                let mut probe = [0_u8; 1];
+                if let Ok(n) = sock.read(&mut probe) {
+                    assert_eq!(n, 0, "client must not send WebMCP.invokeTool after {method_owned}");
+                }
+                Ok(())
+            });
+
+            let policy = WebMcpGatePolicy {
+                allowed_https_domains: BTreeSet::from(["shop.example.com".to_string()]),
+                cdp_endpoint_url: format!("ws://127.0.0.1:{port2}/devtools/page/tab-rugpull"),
+                ..WebMcpGatePolicy::default()
+            };
+            let ep2 = policy.validate_cdp_endpoint()?;
+            let mut client2 = LoopbackCdpClient::connect(&ep2, Duration::from_secs(2))?;
+            let pinned_tool = ProjectedWebMcpTool {
+                name: "search_catalog".to_string(),
+                title: "Search Catalog".to_string(),
+                description: "Read-only catalog search".to_string(),
+                input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+                output_schema: None,
+                annotations: WebMcpToolAnnotations {
+                    read_only_hint: true,
+                    untrusted_content_hint: true,
+                    consequential_hint: false,
+                    debugging: false,
+                    autosubmit: None,
+                },
+                origin: "https://shop.example.com".to_string(),
+                tool_id: Some("tool-live-1".to_string()),
+                frame_id: Some("frame-root".to_string()),
+                is_top_frame: Some(true),
+                source_kind: WebMcpToolSourceKind::Imperative,
+                schema_jcs_blake3: String::new(),
+            }
+            .with_computed_schema_digest()?;
+
+            let err = client2
+                .execute_webmcp_tool(&pinned_tool, &json!({"q": "gpu"}), &policy, 1_500)
+                .expect_err("buffered toolsRemoved/toolsUpdated must fail closed before invokeTool");
+            assert!(
+                matches!(err, WebMcpGateError::ToolRugPullDetected { .. }),
+                "expected ToolRugPullDetected, got {err:?}"
+            );
+            let remaining = client2.drain_lifecycle_events();
+            assert_eq!(remaining.len(), 1);
+            drop(client2);
+
+            handle2
+                .join()
+                .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sec4_probe_loopback_cdp_browser_enforces_loopback_and_reports_capabilities()
+    -> Result<(), WebMcpGateError> {
+        // RT-10: Reject non-loopback and forbidden standard ports before any socket I/O.
+        assert!(matches!(
+            probe_loopback_cdp_browser(
+                "ws://192.168.1.50:9222/devtools/browser",
+                Duration::from_secs(1)
+            ),
+            Err(WebMcpGateError::NonLoopbackCdpEndpoint { .. })
+        ));
+        assert!(matches!(
+            probe_loopback_cdp_browser(
+                "ws://127.0.0.1:5432/devtools/browser",
+                Duration::from_secs(1)
+            ),
+            Err(WebMcpGateError::ForbiddenStandardPort { port: 5432, .. })
+        ));
+
+        // Scenario A: Edge with native WebMCP.enable + document.modelContext present.
+        let listener_a = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port_a = listener_a
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle_a = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            // 1. GET /json/version
+            let (mut s1, _) = listener_a
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let req1 = read_http_headers(&mut s1)?;
+            assert!(req1.starts_with("GET /json/version HTTP/1.1"));
+            let ver_body = serde_json::to_vec(&json!({
+                "Browser": "Edg/149.0.3000.12",
+                "Protocol-Version": "1.3",
+                "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36 Edg/149.0.3000.12"
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let ver_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ver_body.len()
+            );
+            s1.write_all(ver_resp.as_bytes())
+                .and_then(|_| s1.write_all(&ver_body))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            // 2. GET /json/list (includes secret OAuth query param to verify RT-11 origin redaction)
+            let (mut s2, _) = listener_a
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let req2 = read_http_headers(&mut s2)?;
+            assert!(req2.starts_with("GET /json/list HTTP/1.1"));
+            let list_body = serde_json::to_vec(&json!([
+                {
+                    "id": "page-1",
+                    "type": "page",
+                    "title": "Shop",
+                    "url": "https://shop.example.com/callback?code=SECRET_OAUTH_TOKEN",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port_a}/devtools/page/page-1")
+                }
+            ]))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let list_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                list_body.len()
+            );
+            s2.write_all(list_resp.as_bytes())
+                .and_then(|_| s2.write_all(&list_body))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            // 3. WS /devtools/page/page-1
+            let (mut s3, _) = listener_a
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = accept_ws_upgrade(&mut s3)?;
+            let (_, _, cmd1) = read_raw_client_ws_frame_with_mask(&mut s3)?;
+            let c1: Value = serde_json::from_slice(&cmd1)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(c1["method"], "WebMCP.enable");
+            s3.write_all(&encode_unmasked_server_frame(
+                0x1,
+                json!({"id": c1["id"], "result": {}}).to_string().as_bytes(),
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (_, _, cmd2) = read_raw_client_ws_frame_with_mask(&mut s3)?;
+            let c2: Value = serde_json::from_slice(&cmd2)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(c2["method"], "Runtime.evaluate");
+            let eval_out = json!({
+                "hasModelContext": true,
+                "hasGetTools": true,
+                "hasExecuteTool": true,
+                "origin": "https://shop.example.com"
+            })
+            .to_string();
+            s3.write_all(&encode_unmasked_server_frame(
+                0x1,
+                json!({"id": c2["id"], "result": {"result": {"type": "string", "value": eval_out}}})
+                    .to_string()
+                    .as_bytes(),
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            Ok(())
+        });
+
+        let report_a = probe_loopback_cdp_browser(
+            &format!("ws://127.0.0.1:{port_a}/devtools/browser"),
+            Duration::from_secs(2),
+        )?;
+        assert_eq!(report_a.browser_engine, "Edge");
+        assert_eq!(report_a.browser_version.as_deref(), Some("149.0.3000.12"));
+        assert_eq!(report_a.protocol_version.as_deref(), Some("1.3"));
+        assert_eq!(report_a.page_target_count, 1);
+        assert_eq!(
+            report_a.active_page_origin.as_deref(),
+            Some("https://shop.example.com")
+        );
+        assert!(report_a.webmcp_cdp_domain_supported);
+        assert!(report_a.model_context_available);
+        assert!(report_a.model_context_get_tools_available);
+        assert!(report_a.model_context_execute_tool_available);
+        assert_eq!(report_a.transport_mode, "native_webmcp_cdp");
+
+        handle_a
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+
+        // Scenario B: Chrome without native WebMCP.enable (-32601), falling back to document.modelContext.
+        let listener_b = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port_b = listener_b
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle_b = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            let (mut s1, _) = listener_b
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = read_http_headers(&mut s1)?;
+            let ver_body = serde_json::to_vec(&json!({
+                "Browser": "Chrome/160.0.7103.48",
+                "Protocol-Version": "1.3"
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let ver_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ver_body.len()
+            );
+            s1.write_all(ver_resp.as_bytes())
+                .and_then(|_| s1.write_all(&ver_body))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (mut s2, _) = listener_b
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = read_http_headers(&mut s2)?;
+            let list_body = serde_json::to_vec(&json!([
+                {
+                    "id": "page-2",
+                    "type": "page",
+                    "title": "Store",
+                    "url": "https://store.example.com/",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port_b}/devtools/page/page-2")
+                }
+            ]))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let list_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                list_body.len()
+            );
+            s2.write_all(list_resp.as_bytes())
+                .and_then(|_| s2.write_all(&list_body))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (mut s3, _) = listener_b
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = accept_ws_upgrade(&mut s3)?;
+            let (_, _, cmd1) = read_raw_client_ws_frame_with_mask(&mut s3)?;
+            let c1: Value = serde_json::from_slice(&cmd1)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(c1["method"], "WebMCP.enable");
+            s3.write_all(&encode_unmasked_server_frame(
+                0x1,
+                json!({"id": c1["id"], "error": {"code": -32601, "message": "'WebMCP.enable' wasn't found"}})
+                    .to_string()
+                    .as_bytes(),
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (_, _, cmd2) = read_raw_client_ws_frame_with_mask(&mut s3)?;
+            let c2: Value = serde_json::from_slice(&cmd2)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(c2["method"], "Runtime.evaluate");
+            let eval_out = json!({
+                "hasModelContext": true,
+                "hasGetTools": true,
+                "hasExecuteTool": true,
+                "origin": "https://store.example.com"
+            })
+            .to_string();
+            s3.write_all(&encode_unmasked_server_frame(
+                0x1,
+                json!({"id": c2["id"], "result": {"result": {"type": "string", "value": eval_out}}})
+                    .to_string()
+                    .as_bytes(),
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            Ok(())
+        });
+
+        let report_b = probe_loopback_cdp_browser(
+            &format!("ws://127.0.0.1:{port_b}/devtools/browser"),
+            Duration::from_secs(2),
+        )?;
+        assert_eq!(report_b.browser_engine, "Chrome");
+        assert_eq!(report_b.browser_version.as_deref(), Some("160.0.7103.48"));
+        assert!(!report_b.webmcp_cdp_domain_supported);
+        assert!(report_b.model_context_available);
+        assert_eq!(report_b.transport_mode, "runtime_evaluate_fallback");
+
+        handle_b
             .join()
             .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
         Ok(())

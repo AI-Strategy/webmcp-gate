@@ -379,6 +379,10 @@ pub struct SanitizedToolOutput {
     pub neutralized_markdown_hazards: Vec<String>,
     #[serde(default)]
     pub spotlighting_mode: SpotlightingMode,
+    #[serde(default)]
+    pub navigation_triggered: bool,
+    #[serde(default)]
+    pub tainted_context: bool,
 }
 
 /// Canonical `v0.4.0` type alias for [`SanitizedToolOutput`] (`SOTA-02`).
@@ -974,14 +978,23 @@ pub fn validate_projected_tool(
 
     reject_schema_unicode_and_controls("tool.name", &tool.name, true)?;
     budget.record_string("tool.name", &tool.name)?;
-    if tool.name.trim().is_empty() || tool.name.chars().count() > policy.max_tool_name_chars {
+    let effective_max_tool_name_chars = policy
+        .max_tool_name_chars
+        .min(crate::types::WEBMCP_SPEC_MAX_TOOL_NAME_CHARS);
+    if tool.name.trim().is_empty() || tool.name.chars().count() > effective_max_tool_name_chars {
         return Err(WebMcpGateError::SchemaLengthBudgetExceeded {
             field: "tool.name".to_string(),
             actual_chars: tool.name.chars().count(),
-            max_chars: policy.max_tool_name_chars,
+            max_chars: effective_max_tool_name_chars,
         });
     }
     reject_prompt_injection("tool.name", &tool.name)?;
+    if !crate::types::is_valid_webmcp_tool_name_charset(&tool.name) {
+        return Err(WebMcpGateError::InvalidJson(format!(
+            "WebMCP tool.name '{}' violates W3C spec charset ^[A-Za-z0-9_.-]{{1,128}}$",
+            tool.name
+        )));
+    }
 
     if !tool.title.is_empty() {
         let title_field = format!("tool({}).title", tool.name);
@@ -4763,6 +4776,8 @@ pub fn sanitize_output_pipeline_with_nonce(
         stripped_invisible_chars: stats.stripped_invisible_chars,
         neutralized_markdown_hazards: stats.neutralized_markdown_hazards,
         spotlighting_mode: spotlighting,
+        navigation_triggered: false,
+        tainted_context: false,
     })
 }
 
@@ -4954,6 +4969,8 @@ pub fn sanitize_and_scrub_tool_output(
             stripped_invisible_chars: 0,
             neutralized_markdown_hazards: Vec::new(),
             spotlighting_mode: SpotlightingMode::XmlDelimiter,
+            navigation_triggered: false,
+            tainted_context: false,
         },
     }
 }
@@ -5271,6 +5288,7 @@ mod tests {
             origin: "https://seller.example.com".to_string(),
             tool_id: None,
             frame_id: None,
+            is_top_frame: None,
             source_kind: WebMcpToolSourceKind::Imperative,
             schema_jcs_blake3: String::new(),
         }
@@ -6816,6 +6834,73 @@ mod tests {
             "expected 2,048-step combinator DoS cap to abort immediately, got: {err:?}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn validate_projected_tool_enforces_w3c_tool_name_charset_and_128_cap_p0_1() {
+        let mut policy = sample_policy();
+        policy.max_tool_name_chars = 200; // Exceeds W3C 128-char cap; must clamp to 128.
+
+        let mut valid_128 = sample_tool();
+        valid_128.name = "a".repeat(128);
+        assert!(validate_projected_tool(&valid_128, &policy).is_ok());
+
+        let mut over_128 = sample_tool();
+        over_128.name = "a".repeat(129);
+        assert!(matches!(
+            validate_projected_tool(&over_128, &policy),
+            Err(WebMcpGateError::SchemaLengthBudgetExceeded {
+                ref field,
+                actual_chars: 129,
+                max_chars: 128,
+            }) if field == "tool.name"
+        ));
+
+        for bad_name in [
+            "search catalog",
+            "catalog:search",
+            "catalog/search",
+            "catalog$search",
+            "caf\u{00E9}_search",
+        ] {
+            let mut bad_tool = sample_tool();
+            bad_tool.name = bad_name.to_string();
+            assert!(
+                matches!(
+                    validate_projected_tool(&bad_tool, &policy),
+                    Err(WebMcpGateError::InvalidJson(_))
+                ),
+                "expected invalid W3C charset rejection for {bad_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_tool_output_defaults_navigation_triggered_and_tainted_context_p0_3_p1_5()
+    -> Result<(), WebMcpGateError> {
+        let out = sanitize_and_scrub_tool_output(
+            "https://seller.example.com",
+            "search_catalog",
+            r#"{"items":[]}"#,
+            true,
+            1_500,
+        );
+        assert!(!out.navigation_triggered);
+        assert!(!out.tainted_context);
+
+        // Legacy JSON omitting new fields deserializes cleanly.
+        let legacy = json!({
+            "sanitized_text": "ok",
+            "truncated": false,
+            "wrapped_untrusted": true,
+            "scrubbed_spans": [],
+            "output_blake3_hex": "a".repeat(64)
+        });
+        let parsed: SanitizedToolOutput = serde_json::from_value(legacy)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert!(!parsed.navigation_triggered);
+        assert!(!parsed.tainted_context);
         Ok(())
     }
 }

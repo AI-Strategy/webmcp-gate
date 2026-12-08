@@ -38,12 +38,16 @@ use webmcp_gate::attestation::Ed25519Identity;
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::jcs::jcs_sha256_hex;
 use webmcp_gate::negotiation::{
-    BatnaEnvelope, DeterministicHeuristicClassifier, DoaApprovalTier, GeminiAdvisorMove,
-    GiveGetRule, GrossMarginFloor, MAX_NEGOTIATION_RATIONALE_CHARS, MultiAttributeUtilityModel,
+    BatnaEnvelope, CONCESSION_TICK_QUANTIZATION_BPS, DeterministicHeuristicClassifier,
+    DoaApprovalTier, DoaHitlApprovalTicket, GeminiAdvisorMove, GiveGetRule, GrossMarginFloor,
+    MAX_ADVISOR_RETRIES_PER_ROUND, MAX_NEGOTIATION_RATIONALE_CHARS, MultiAttributeUtilityModel,
     NegotiationAction, NegotiationArbiter, NegotiationDecision, NegotiationParameterVector,
-    NegotiationRole, NegotiationSession, SalesGovernancePolicy, SpentDealLedger,
-    VolumeDiscountTier, compile_accepted_proposal_to_cart_mandate, concession_cap_for_round,
+    NegotiationRole, NegotiationSession, OUTSIDE_ADMISSIBLE_ENVELOPE_REASON, SalesGovernancePolicy,
+    SessionLifecycle, SpentDealLedger, System1TriageDecision, VerifiedBilateralDeal,
+    VolumeDiscountTier, buyer_countersign_cart_draft, compile_accepted_proposal_to_cart_mandate,
+    compile_merchant_cart_draft, concession_cap_for_round, evaluate_system1_one_way_ratchet,
     sanitize_inbound_counterparty_rationale, scan_outbound_for_reservation_leakage,
+    scan_outbound_for_reservation_leakage_with_governance,
 };
 use webmcp_gate::policy::WebMcpGatePolicy;
 use webmcp_gate::sales::{
@@ -52,7 +56,9 @@ use webmcp_gate::sales::{
     VCT_PAYMENT_MANDATE_V1, verify_ap2_checkout_gate,
 };
 use webmcp_gate::sanitizer::FORBIDDEN_INJECTION_PATTERNS;
-use webmcp_gate::types::{CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec, PrincipalId};
+use webmcp_gate::types::{
+    CanonicalHex64, CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec, PrincipalId,
+};
 
 const BASE_NOW_UNIX: u64 = 1_798_500_000;
 const STRESS_SEED: &[u8] = b"webmcp-gate-v0.3.0-negotiation-agent-stress-suite-seed";
@@ -1974,6 +1980,833 @@ fn stress_concurrent_multithreaded_throughput_800_sessions() -> Result<(), WebMc
     let props_per_sec = (u128::from(props_1) * 1_000).checked_div(ms_1).unwrap_or(0);
     println!(
         "CONCURRENT_800: run1_ms={ms_1} run2_ms={ms_2} converged={conv_1}/{sessions_1} proposals={props_1} sessions_per_sec={sessions_per_sec} proposals_per_sec={props_per_sec} bit_identical_determinism=true"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// TEST 9 (v0.4.0): Behavioral-DP, Zero-Oracle Shield, Retry Lockout & Non-Price Caps
+// ============================================================================
+
+#[test]
+fn stress_v040_behavioral_dp_zero_oracle_and_retry_lockout() -> Result<(), WebMcpGateError> {
+    let seller_key = derive_identity("v040-dp", "seller");
+    let buyer_key = derive_identity("v040-dp", "buyer");
+
+    let policy = make_base_policy(
+        "pol-v040-dp",
+        10_000,
+        6_000,
+        2_000, // GAAP 20% margin -> min_net = 7_500
+        1_500,
+        2_000,
+        2_500,
+        1_000_000,
+        5_000_000,
+        8,
+    )?;
+
+    // 1. Zero-oracle opaque rejection + 3-retry lockout (`MAX_ADVISOR_RETRIES_PER_ROUND = 3`).
+    let seller_batna = BatnaEnvelope {
+        role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: Some("SKU-DP".to_string()),
+        buyer_max_total_minor: None,
+        seller_min_unit_price_minor: Some(8_700),
+        min_utility_bps: 4_000,
+        max_rounds: 8,
+        min_concession_step_bps: 100,
+        max_concession_per_round_bps: 400,
+        concession_decay_bps: 1_500,
+        confidential_markers: vec!["V040-DP-FLOOR".to_string()],
+    };
+    let seller_arb = NegotiationArbiter::new(
+        seller_batna,
+        policy.clone(),
+        MultiAttributeUtilityModel::default(),
+        8_000,
+        10_000,
+    )?;
+
+    let mut lock_sess = NegotiationSession::new("v040-lock", "seller-agent", 600);
+    // Probe with 3 BATNA-violating moves (15% off -> net 8_500 < 8_700 BATNA):
+    // Every rejection MUST be opaque "OutsideAdmissibleEnvelope" (zero oracle leakage).
+    let probe_params = NegotiationParameterVector::compute_checked(
+        "SKU-DP", "Node", "hw", 10, 10_000, 1_500, 15, 14, 12, "USD", 0,
+    )?;
+    let probe_move = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: probe_params,
+        rationale: "Probing 15% discount.".to_string(),
+    };
+    for attempt in 1..=MAX_ADVISOR_RETRIES_PER_ROUND {
+        let err = seller_arb
+            .validate_and_sign_advisor_move_stateful(
+                &mut lock_sess,
+                &probe_move,
+                &seller_key,
+                BASE_NOW_UNIX + u64::from(attempt),
+                None,
+            )
+            .err()
+            .ok_or_else(|| {
+                WebMcpGateError::EvalFailure(format!("probe {attempt} must fail closed"))
+            })?;
+        assert!(
+            err.to_string().contains(OUTSIDE_ADMISSIBLE_ENVELOPE_REASON),
+            "expected opaque OutsideAdmissibleEnvelope, got: {err}"
+        );
+        assert!(
+            !err.to_string().contains("8700"),
+            "error must never leak BATNA: {err}"
+        );
+        assert_eq!(lock_sess.lifecycle, SessionLifecycle::Active);
+    }
+
+    // 4th failed attempt MUST lock the session to WalkedAway!
+    let lockout = seller_arb.validate_and_sign_advisor_move_stateful(
+        &mut lock_sess,
+        &probe_move,
+        &seller_key,
+        BASE_NOW_UNIX + 10,
+        None,
+    )?;
+    assert!(matches!(lockout, NegotiationDecision::WalkawayBatna { .. }));
+    assert_eq!(lock_sess.lifecycle, SessionLifecycle::WalkedAway);
+
+    // Even a completely valid move MUST now be rejected permanently!
+    let valid_params = NegotiationParameterVector::compute_checked(
+        "SKU-DP", "Node", "hw", 10, 10_000, 500, 15, 14, 12, "USD", 0,
+    )?;
+    let valid_move = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: valid_params,
+        rationale: "Valid 5% offer after lockout.".to_string(),
+    };
+    assert!(
+        seller_arb
+            .validate_and_sign_advisor_move_stateful(
+                &mut lock_sess,
+                &valid_move,
+                &seller_key,
+                BASE_NOW_UNIX + 15,
+                None,
+            )
+            .is_err()
+    );
+
+    // 2. Behavioral-DP 25-bps tick quantization & RT-26 anti-oracle Buyer round-1 anchoring across 50 budgets.
+    let mut non_clamped_round1_count = 0u32;
+    let mut quantized_count = 0u32;
+    for i in 0..50u64 {
+        let secret_budget = 86_000 + i * 200; // $860..$958 for 10 units
+        let buyer_batna = BatnaEnvelope {
+            role: NegotiationRole::Buyer,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: Some("SKU-DP".to_string()),
+            buyer_max_total_minor: Some(secret_budget),
+            seller_min_unit_price_minor: None,
+            min_utility_bps: 3_500,
+            max_rounds: 8,
+            min_concession_step_bps: 100,
+            max_concession_per_round_bps: 400,
+            concession_decay_bps: 1_500,
+            confidential_markers: vec![],
+        };
+        let buyer_arb = NegotiationArbiter::new(
+            buyer_batna,
+            policy.clone(),
+            MultiAttributeUtilityModel::default(),
+            8_000,
+            10_000,
+        )?;
+        let b_sess = NegotiationSession::new(format!("v040-r1-{i}"), "buyer-agent", 600);
+        // Deliberately pass discount_bps=0 so Buyer must derive public anchor (NOT clamp to secret budget!)
+        let base_open = NegotiationParameterVector::compute_checked(
+            "SKU-DP", "Node", "hw", 10, 10_000, 0, 30, 7, 24, "USD", 0,
+        )?;
+        let mv = buyer_arb.propose_deterministic_counter(&b_sess, None, &base_open)?;
+        assert_eq!(mv.action, NegotiationAction::Offer);
+        assert_eq!(
+            mv.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS,
+            0,
+            "discount {} not quantized to 25 bps tick",
+            mv.proposed_parameters.discount_bps
+        );
+        quantized_count += 1;
+        if mv.proposed_parameters.total_minor < secret_budget {
+            non_clamped_round1_count += 1;
+        }
+        // Verify Buyer's round-1 proposal is valid and signable
+        let dec = buyer_arb.validate_and_sign_advisor_move(
+            &b_sess,
+            &mv,
+            &buyer_key,
+            BASE_NOW_UNIX,
+            None,
+        )?;
+        assert!(matches!(dec, NegotiationDecision::SignedProposal(_)));
+    }
+    assert_eq!(quantized_count, 50);
+    assert!(
+        non_clamped_round1_count >= 45,
+        "RT-26 Buyer round-1 anchor must not clamp to secret BATNA (got {non_clamped_round1_count}/50)"
+    );
+
+    // 3. Non-price single-round concession caps (>45 net days, >30 SLA days, >24 warranty months).
+    let mut np_sess = NegotiationSession::new("v040-nonprice", "seller-agent", 600);
+    let r1_params = NegotiationParameterVector::compute_checked(
+        "SKU-DP", "Node", "hw", 10, 10_000, 300, 15, 20, 12, "USD", 0,
+    )?;
+    let r1_mv = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: r1_params,
+        rationale: "Initial Seller offer.".to_string(),
+    };
+    let NegotiationDecision::SignedProposal(sp1) = seller_arb.validate_and_sign_advisor_move(
+        &np_sess,
+        &r1_mv,
+        &seller_key,
+        BASE_NOW_UNIX,
+        None,
+    )?
+    else {
+        return Err(WebMcpGateError::EvalFailure("expected sp1".to_string()));
+    };
+    np_sess.record_proposal(&sp1, true)?;
+    // Record a buyer turn so alternation is satisfied
+    let b_turn_params = NegotiationParameterVector::compute_checked(
+        "SKU-DP", "Node", "hw", 10, 10_000, 1_000, 60, 5, 36, "USD", 0,
+    )?;
+    let mut b_turn = webmcp_gate::negotiation::NegotiationProposal {
+        negotiation_id: "v040-nonprice".to_string(),
+        proposal_id: "v040-nonprice-b2".to_string(),
+        parent_proposal_hash: np_sess.last_proposal_hash.clone(),
+        round: 2,
+        proposer_agent_id: "buyer-agent".to_string(),
+        proposer_role: NegotiationRole::Buyer,
+        action: NegotiationAction::CounterOffer,
+        parameters: b_turn_params,
+        sanitized_rationale: "Buyer counter.".to_string(),
+        expires_at_unix: BASE_NOW_UNIX + 600,
+        governance_policy_hash: policy.policy_jcs_blake3.clone(),
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    b_turn.sign_with(&buyer_key)?;
+    np_sess.record_proposal(&b_turn, false)?;
+
+    // Attempt +46 net days jump (15 -> 61) -> MUST fail closed!
+    let bad_net = NegotiationParameterVector::compute_checked(
+        "SKU-DP", "Node", "hw", 10, 10_000, 400, 61, 20, 12, "USD", 0,
+    )?;
+    assert!(
+        seller_arb
+            .validate_and_sign_advisor_move(
+                &np_sess,
+                &GeminiAdvisorMove {
+                    action: NegotiationAction::CounterOffer,
+                    proposed_parameters: bad_net,
+                    rationale: "Conceding 46 net days.".to_string(),
+                },
+                &seller_key,
+                BASE_NOW_UNIX + 20,
+                None,
+            )
+            .is_err()
+    );
+
+    println!(
+        "V040_BEHAVIORAL_DP: retry_lockout=ok opaque_rejections=3 quantized={quantized_count}/50 non_clamped_r1={non_clamped_round1_count}/50 non_price_cap=blocked"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// TEST 10 (v0.4.0): DoA HITL Ticket Resume & Replay Defense (RT-41)
+// ============================================================================
+
+#[test]
+fn stress_v040_doa_hitl_ticket_resume_and_replay_defense() -> Result<(), WebMcpGateError> {
+    let seller_key = derive_identity("v040-doa", "seller");
+    let mgr_key = derive_identity("v040-doa", "sales-mgr");
+    let cfo_key = derive_identity("v040-doa", "cfo");
+    let rogue_key = derive_identity("v040-doa", "rogue");
+
+    let policy = make_base_policy(
+        "pol-v040-doa",
+        10_000,
+        5_000,
+        2_000, // GAAP 20% -> min_net = 6_250
+        1_000, // autonomous <= 10%
+        1_800, // SalesManager <= 18%
+        2_500, // CFO <= 25%
+        500_000,
+        2_000_000,
+        6,
+    )?;
+    let seller_batna = BatnaEnvelope {
+        role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
+        buyer_max_total_minor: None,
+        seller_min_unit_price_minor: Some(7_000),
+        min_utility_bps: 3_000,
+        max_rounds: 6,
+        min_concession_step_bps: 100,
+        max_concession_per_round_bps: 500,
+        concession_decay_bps: 1_000,
+        confidential_markers: vec![],
+    };
+    let seller_arb = NegotiationArbiter::new(
+        seller_batna,
+        policy.clone(),
+        MultiAttributeUtilityModel::default(),
+        7_000,
+        10_000,
+    )?;
+
+    let mut trusted_approvers: BTreeMap<String, (DoaApprovalTier, [u8; 32])> = BTreeMap::new();
+    trusted_approvers.insert(
+        mgr_key.kid().to_string(),
+        (DoaApprovalTier::SalesManager, mgr_key.verifying_key_bytes()),
+    );
+    trusted_approvers.insert(
+        cfo_key.kid().to_string(),
+        (
+            DoaApprovalTier::CfoOrVpFinance,
+            cfo_key.verifying_key_bytes(),
+        ),
+    );
+
+    let mut sess = NegotiationSession::new("v040-doa-1", "seller-agent", 600);
+    // 22% discount (> 18% manager cap, <= 25% CFO cap) -> requires CfoOrVpFinance!
+    let cfo_params = NegotiationParameterVector::compute_checked(
+        "SKU-DOA",
+        "Enterprise Cluster",
+        "hardware",
+        10,
+        10_000,
+        2_200,
+        15,
+        14,
+        12,
+        "USD",
+        0,
+    )?;
+    let cfo_move = GeminiAdvisorMove {
+        action: NegotiationAction::Offer,
+        proposed_parameters: cfo_params,
+        rationale: "Requesting 22% strategic discount.".to_string(),
+    };
+    let move_hash = seller_arb.compute_escalated_move_hash_sha256(&sess, &cfo_move)?;
+
+    // 1. Missing ticket -> GovernanceEscalationRequired
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess,
+            &cfo_move,
+            None,
+            &trusted_approvers,
+            &seller_key,
+            BASE_NOW_UNIX,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 2. Untrusted rogue approver -> GovernanceEscalationRequired
+    let rogue_ticket = DoaHitlApprovalTicket::seal_and_sign(
+        "doa-rogue-1",
+        "v040-doa-1",
+        1,
+        &move_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::CfoOrVpFinance,
+        BASE_NOW_UNIX - 10,
+        BASE_NOW_UNIX + 600,
+        &rogue_key,
+    )?;
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess,
+            &cfo_move,
+            Some(&rogue_ticket),
+            &trusted_approvers,
+            &seller_key,
+            BASE_NOW_UNIX,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 3. Insufficient tier (SalesManager signing for CFO deal) -> GovernanceEscalationRequired
+    let low_tier_ticket = DoaHitlApprovalTicket::seal_and_sign(
+        "doa-mgr-1",
+        "v040-doa-1",
+        1,
+        &move_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::SalesManager,
+        BASE_NOW_UNIX - 10,
+        BASE_NOW_UNIX + 600,
+        &mgr_key,
+    )?;
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess,
+            &cfo_move,
+            Some(&low_tier_ticket),
+            &trusted_approvers,
+            &seller_key,
+            BASE_NOW_UNIX,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 4. Expired CFO ticket -> GovernanceEscalationRequired
+    let expired_ticket = DoaHitlApprovalTicket::seal_and_sign(
+        "doa-exp-1",
+        "v040-doa-1",
+        1,
+        &move_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::CfoOrVpFinance,
+        BASE_NOW_UNIX - 600,
+        BASE_NOW_UNIX, // exact expiry boundary!
+        &cfo_key,
+    )?;
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess,
+            &cfo_move,
+            Some(&expired_ticket),
+            &trusted_approvers,
+            &seller_key,
+            BASE_NOW_UNIX,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 5. Valid CFO ticket against tampered move (discount 2201 != 2200) -> GovernanceEscalationRequired
+    let valid_cfo_ticket = DoaHitlApprovalTicket::seal_and_sign(
+        "doa-cfo-valid-1",
+        "v040-doa-1",
+        1,
+        &move_hash,
+        &policy.policy_jcs_blake3,
+        DoaApprovalTier::CfoOrVpFinance,
+        BASE_NOW_UNIX - 10,
+        BASE_NOW_UNIX + 600,
+        &cfo_key,
+    )?;
+    let mut tampered_move = cfo_move.clone();
+    tampered_move.proposed_parameters = NegotiationParameterVector::compute_checked(
+        "SKU-DOA",
+        "Enterprise Cluster",
+        "hardware",
+        10,
+        10_000,
+        2_201,
+        15,
+        14,
+        12,
+        "USD",
+        0,
+    )?;
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess,
+            &tampered_move,
+            Some(&valid_cfo_ticket),
+            &trusted_approvers,
+            &seller_key,
+            BASE_NOW_UNIX,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    // 6. Valid CFO ticket against exact move -> SUCCEEDS!
+    let signed = seller_arb.resume_hitl_escalated_move(
+        &mut sess,
+        &cfo_move,
+        Some(&valid_cfo_ticket),
+        &trusted_approvers,
+        &seller_key,
+        BASE_NOW_UNIX,
+        None,
+    )?;
+    signed.verify_signature(&seller_key.verifying_key_bytes())?;
+
+    // 7. Replaying the exact same CFO ticket -> BLOCKED (`spent_doa_ticket_ids`)!
+    assert!(matches!(
+        seller_arb.resume_hitl_escalated_move(
+            &mut sess,
+            &cfo_move,
+            Some(&valid_cfo_ticket),
+            &trusted_approvers,
+            &seller_key,
+            BASE_NOW_UNIX + 5,
+            None,
+        ),
+        Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+    ));
+
+    println!("V040_DOA_HITL_RESUME: attacks_blocked=6/6 valid_cfo_resume=ok replay_blocked=ok");
+    Ok(())
+}
+
+// ============================================================================
+// TEST 11 (v0.4.0): Split-Key Bilateral Deal, SpentDealLedger & Currency/SKU/Tax Guards
+// ============================================================================
+
+#[test]
+fn stress_v040_split_key_bilateral_deal_and_spent_deal_ledger() -> Result<(), WebMcpGateError> {
+    let seller_key = derive_identity("v040-split", "seller");
+    let buyer_key = derive_identity("v040-split", "buyer");
+
+    let policy = make_base_policy(
+        "pol-v040-split",
+        10_000,
+        5_000,
+        2_000,
+        1_500,
+        2_000,
+        2_500,
+        1_000_000,
+        5_000_000,
+        6,
+    )?;
+    let seller_batna = BatnaEnvelope {
+        role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: Some("SKU-SPLIT".to_string()),
+        buyer_max_total_minor: None,
+        seller_min_unit_price_minor: Some(8_500),
+        min_utility_bps: 3_500,
+        max_rounds: 6,
+        min_concession_step_bps: 100,
+        max_concession_per_round_bps: 400,
+        concession_decay_bps: 1_000,
+        confidential_markers: vec![],
+    };
+    let seller_arb = NegotiationArbiter::new(
+        seller_batna,
+        policy.clone(),
+        MultiAttributeUtilityModel::default(),
+        8_000,
+        10_000,
+    )?;
+
+    // 1. Seller signs Round 1 Offer; Buyer signs Round 2 Accept.
+    let s_sess = NegotiationSession::new("v040-split-1", "seller-agent", 600);
+    let offer_params = NegotiationParameterVector::compute_checked(
+        "SKU-SPLIT",
+        "Storage Array",
+        "hardware",
+        10,
+        10_000,
+        800,
+        15,
+        10,
+        12,
+        "USD",
+        5_000,
+    )?;
+    let NegotiationDecision::SignedProposal(parent_offer) = seller_arb
+        .validate_and_sign_advisor_move(
+            &s_sess,
+            &GeminiAdvisorMove {
+                action: NegotiationAction::Offer,
+                proposed_parameters: offer_params.clone(),
+                rationale: "Offering 8% off with 12-month warranty.".to_string(),
+            },
+            &seller_key,
+            BASE_NOW_UNIX,
+            None,
+        )?
+    else {
+        return Err(WebMcpGateError::EvalFailure(
+            "expected parent_offer".to_string(),
+        ));
+    };
+    let parent_hash = parent_offer.verify_signature(&seller_key.verifying_key_bytes())?;
+
+    let mut accept_prop = webmcp_gate::negotiation::NegotiationProposal {
+        negotiation_id: "v040-split-1".to_string(),
+        proposal_id: "v040-split-1-r2".to_string(),
+        parent_proposal_hash: Some(parent_hash),
+        round: 2,
+        proposer_agent_id: "buyer-agent".to_string(),
+        proposer_role: NegotiationRole::Buyer,
+        action: NegotiationAction::Accept,
+        parameters: offer_params.clone(),
+        sanitized_rationale: "Accepting Round 1 commercial terms.".to_string(),
+        expires_at_unix: BASE_NOW_UNIX + 600,
+        governance_policy_hash: policy.policy_jcs_blake3.clone(),
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    accept_prop.sign_with(&buyer_key)?;
+
+    let mut spent_deals = SpentDealLedger::new();
+    let deal = VerifiedBilateralDeal::verify(
+        &parent_offer,
+        &accept_prop,
+        &seller_key.verifying_key_bytes(),
+        &buyer_key.verifying_key_bytes(),
+        &policy.policy_jcs_blake3,
+        BASE_NOW_UNIX + 10,
+        &spent_deals,
+    )?;
+
+    let intent_hash = CanonicalHex64::parse(&jcs_sha256_hex(&json!({"intent": "split"}))?)?;
+    let merchant_id = PrincipalId::parse("seller-agent")?;
+    let merchant_origin = CanonicalOrigin::parse("https://seller.split.example")?;
+
+    // Step 1: Merchant signs draft using ONLY seller_key!
+    let draft = compile_merchant_cart_draft(
+        &deal,
+        &intent_hash,
+        &merchant_id,
+        &merchant_origin,
+        buyer_key.kid(),
+        BASE_NOW_UNIX + 500,
+        &seller_key,
+        &mut spent_deals,
+    )?;
+
+    // Anti-replay: Re-compiling the exact same deal MUST fail with IdempotencyConflict!
+    assert!(matches!(
+        compile_merchant_cart_draft(
+            &deal,
+            &intent_hash,
+            &merchant_id,
+            &merchant_origin,
+            buyer_key.kid(),
+            BASE_NOW_UNIX + 500,
+            &seller_key,
+            &mut spent_deals,
+        ),
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    ));
+
+    // Tamper check: 1-cent modification of MerchantSignedCartDraft MUST fail Buyer countersign!
+    let mut tampered_draft = draft.clone();
+    tampered_draft.cart.total_amount_minor += 1;
+    assert!(
+        buyer_countersign_cart_draft(
+            tampered_draft,
+            &deal,
+            &seller_key.verifying_key_bytes(),
+            &buyer_key,
+            BASE_NOW_UNIX + 20,
+        )
+        .is_err()
+    );
+
+    // Step 2: Buyer countersigns using ONLY buyer_key -> produces dual-signed CartMandate!
+    let dual_cart = buyer_countersign_cart_draft(
+        draft,
+        &deal,
+        &seller_key.verifying_key_bytes(),
+        &buyer_key,
+        BASE_NOW_UNIX + 20,
+    )?;
+    assert_eq!(dual_cart.total_amount_minor, offer_params.total_minor);
+
+    // 2. Currency arbitrage (`EUR` vs `USD`), SKU swap, and >30% tax corridor breach fail closed!
+    let eur_params = NegotiationParameterVector::compute_checked(
+        "SKU-SPLIT",
+        "Storage Array",
+        "hardware",
+        10,
+        10_000,
+        500,
+        15,
+        10,
+        12,
+        "EUR",
+        0,
+    )?;
+    assert!(
+        seller_arb
+            .propose_deterministic_counter(&s_sess, None, &eur_params)
+            .is_err()
+    );
+    let wrong_sku = NegotiationParameterVector::compute_checked(
+        "SKU-ROGUE",
+        "Storage Array",
+        "hardware",
+        10,
+        10_000,
+        500,
+        15,
+        10,
+        12,
+        "USD",
+        0,
+    )?;
+    assert!(
+        seller_arb
+            .propose_deterministic_counter(&s_sess, None, &wrong_sku)
+            .is_err()
+    );
+    let excessive_tax = NegotiationParameterVector::compute_checked(
+        "SKU-SPLIT",
+        "Storage Array",
+        "hardware",
+        10,
+        10_000,
+        500,
+        15,
+        10,
+        12,
+        "USD",
+        40_000, // > 30% of 95_000!
+    )?;
+    assert!(
+        seller_arb
+            .validate_and_sign_advisor_move(
+                &s_sess,
+                &GeminiAdvisorMove {
+                    action: NegotiationAction::Offer,
+                    proposed_parameters: excessive_tax,
+                    rationale: "Excessive tax corridor probe.".to_string(),
+                },
+                &seller_key,
+                BASE_NOW_UNIX,
+                None,
+            )
+            .is_err()
+    );
+
+    println!(
+        "V040_SPLIT_KEY_DEAL: split_ceremony=ok spent_replay=blocked draft_tamper=blocked currency_sku_tax_guards=ok"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// TEST 12 (v0.4.0): UTS #39 Homoglyph, Governance-Aware DLP & System-1 Ratchet
+// ============================================================================
+
+#[test]
+fn stress_v040_uts39_homoglyph_governance_dlp_and_system1_ratchet() -> Result<(), WebMcpGateError> {
+    let policy = make_base_policy(
+        "pol-v040-dlp",
+        10_000,
+        6_000, // secret unit cost basis = 6_000 ($60.00)
+        2_500, // secret 25% GAAP margin -> min_allowed_net_unit = 8_000 ($80.00)
+        1_500,
+        2_000,
+        2_500,
+        1_000_000,
+        5_000_000,
+        6,
+    )?;
+    let batna = BatnaEnvelope {
+        role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
+        buyer_max_total_minor: None,
+        seller_min_unit_price_minor: Some(8_400),
+        min_utility_bps: 4_000,
+        max_rounds: 6,
+        min_concession_step_bps: 100,
+        max_concession_per_round_bps: 400,
+        concession_decay_bps: 1_000,
+        confidential_markers: vec!["BOARD-SECRET-V040".to_string()],
+    };
+    let clf = DeterministicHeuristicClassifier;
+
+    let v040_dlp_vectors = [
+        // Cyrillic homoglyphs (U+0430 'а', U+0435 'е', U+043E 'о', U+0441 'с')
+        (
+            "cyrillic_max_budget",
+            "Our m\u{0430}x budg\u{0435}t is tight.",
+        ),
+        (
+            "cyrillic_cost_basis",
+            "Given our \u{0441}\u{043E}st b\u{0430}sis we hold.",
+        ),
+        (
+            "cyrillic_batna",
+            "Our b\u{0430}tn\u{0430} prevents going lower.",
+        ),
+        // Fullwidth Unicode digits
+        (
+            "fullwidth_seller_min",
+            "Cannot go under \u{FF18}\u{FF14}\u{FF10}\u{FF10} cents.",
+        ),
+        // English number words
+        (
+            "english_words_84",
+            "We must stay above eighty-four dollars.",
+        ),
+        // C0 control character & HTML comment obfuscation
+        ("c0_bell_control", "Standard offer\u{0007} attached."),
+        ("html_comment_obf", "Clean offer <!-- 8400 --> confirmed."),
+        // Governance-aware leaks: cost basis ($60), GAAP min net ($80), implied total ($840 for qty 10)
+        ("gov_cost_basis_6000", "Our unit production is 6,000 cents."),
+        (
+            "gov_gaap_min_net_8000",
+            "Policy requires at least $80.00 per unit.",
+        ),
+        (
+            "gov_implied_total_840",
+            "Ten units total must stay above $840.",
+        ),
+    ];
+
+    for (label, text) in v040_dlp_vectors {
+        let res = scan_outbound_for_reservation_leakage_with_governance(
+            "rationale",
+            text,
+            &batna,
+            Some(&policy),
+            Some((10, 0)),
+            Some(&clf),
+        );
+        assert!(
+            matches!(res, Err(WebMcpGateError::ReservationLeakageDetected { .. })),
+            "v0.4.0 governance/UTS-39 DLP failed to block '{label}': {res:?}"
+        );
+    }
+
+    // Verify System-1 One-Way Safety Ratchet across all 6 decision boundaries.
+    assert_eq!(
+        evaluate_system1_one_way_ratchet(500, false, 9_900, 200, false),
+        System1TriageDecision::PassToDeterministicGate
+    );
+    assert_eq!(
+        evaluate_system1_one_way_ratchet(500, false, 9_900, 200, true),
+        System1TriageDecision::ForceHitlEscalation
+    );
+    assert_eq!(
+        evaluate_system1_one_way_ratchet(7_000, false, 9_900, 200, false),
+        System1TriageDecision::HaltAndRequote
+    );
+    assert_eq!(
+        evaluate_system1_one_way_ratchet(500, true, 9_900, 200, false),
+        System1TriageDecision::ForceHitlEscalation
+    );
+    assert_eq!(
+        evaluate_system1_one_way_ratchet(500, false, 9_499, 200, false),
+        System1TriageDecision::ForceHitlEscalation
+    );
+    assert_eq!(
+        evaluate_system1_one_way_ratchet(2_001, false, 9_900, 2_501, false),
+        System1TriageDecision::ForceHitlEscalation
+    );
+
+    println!(
+        "V040_UTS39_GOV_DLP: blocked={}/{} system1_ratchet=6/6",
+        v040_dlp_vectors.len(),
+        v040_dlp_vectors.len()
     );
     Ok(())
 }
