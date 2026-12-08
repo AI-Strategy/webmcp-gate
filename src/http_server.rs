@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //! Pure-Rust loopback-only HTTP/1.1 server for `webmcp-gate serve` (`v0.5.0`).
 //!
 //! # Architectural Rationale & Decision Record (`v0.5.0`)
@@ -28,6 +29,7 @@
 //!      `POST /mcp` through the caller-supplied [`LoopbackHttpBackend::handle_mcp_rpc`] choke-point.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,7 +49,6 @@ use crate::policy::{FORBIDDEN_STANDARD_PORTS, ProjectedWebMcpTool, WebMcpGatePol
 use crate::producer::build_locked_down_permissions_policy_header;
 use crate::reputation::{ReputationLedger, ReputationTrustPolicy};
 use crate::sales::{IdempotencyLedger, SalesGatePolicy, X402ReplayLedger};
-use crate::types::CanonicalOrigin;
 
 /// Default loopback bind address for `webmcp-gate serve`.
 pub const DEFAULT_HTTP_BIND_ADDR: &str = "127.0.0.1:9440";
@@ -77,6 +78,8 @@ pub struct HttpServerConfig {
     pub max_body_bytes: usize,
     pub read_timeout_ms: u64,
     pub write_timeout_ms: u64,
+    /// Total wall-clock deadline across all reads/writes for a single HTTP request (`M-2`, Slowloris defense).
+    pub total_request_timeout_ms: u64,
     pub max_requests: Option<usize>,
     pub require_ap2: bool,
     pub enable_x402: bool,
@@ -93,6 +96,7 @@ impl Default for HttpServerConfig {
             max_body_bytes: MAX_HTTP_BODY_BYTES,
             read_timeout_ms: DEFAULT_HTTP_READ_TIMEOUT_MS,
             write_timeout_ms: DEFAULT_HTTP_WRITE_TIMEOUT_MS,
+            total_request_timeout_ms: 10_000,
             max_requests: None,
             require_ap2: true,
             enable_x402: true,
@@ -398,7 +402,8 @@ pub fn format_a2a_task_sse_frames(task: &A2aTask) -> Result<String, WebMcpGateEr
     });
     let status_json = serde_json::to_string(&status_payload)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
-    let mut out = format!("event: task_status\ndata: {status_json}\n\n");
+    let mut out = String::with_capacity(status_json.len() + 32 + task.artifacts.len() * 128);
+    let _ = write!(out, "event: task_status\ndata: {status_json}\n\n");
     for artifact in &task.artifacts {
         let art_payload = json!({
             "taskId": task.id,
@@ -407,7 +412,7 @@ pub fn format_a2a_task_sse_frames(task: &A2aTask) -> Result<String, WebMcpGateEr
         });
         let art_json = serde_json::to_string(&art_payload)
             .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
-        out.push_str(&format!("event: task_artifact\ndata: {art_json}\n\n"));
+        let _ = write!(out, "event: task_artifact\ndata: {art_json}\n\n");
     }
     Ok(out)
 }
@@ -497,11 +502,16 @@ impl LoopbackHttpServer {
                 eprintln!("webmcp-gate loopback HTTP set_write_timeout error: {err}");
             }
 
-            let response = match read_bounded_http_request(
+            let total_timeout_ms = self.config.total_request_timeout_ms.max(1);
+            let deadline = std::time::Instant::now() + Duration::from_millis(total_timeout_ms);
+            let per_read = Duration::from_millis(self.config.read_timeout_ms.max(1));
+
+            let response = match read_bounded_http_request_with_deadline(
                 &mut stream,
                 self.config.max_header_bytes,
                 self.config.max_body_bytes,
-                self.config.read_timeout_ms,
+                total_timeout_ms,
+                Some((deadline, per_read)),
             ) {
                 Ok(req) => route_http_request(
                     &req,
@@ -513,6 +523,11 @@ impl LoopbackHttpServer {
                 Err(err) => http_error_response(&err, None),
             };
 
+            if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+                let write_cap =
+                    remaining.min(Duration::from_millis(self.config.write_timeout_ms.max(1)));
+                let _ = stream.set_write_timeout(Some(write_cap));
+            }
             if let Err(err) = write_http_response(&mut stream, &response) {
                 eprintln!("webmcp-gate loopback HTTP write response error: {err}");
             } else if let Err(err) = stream.flush() {
@@ -616,7 +631,9 @@ fn http_error_response(err: &WebMcpGateError, allow_header: Option<&str>) -> Htt
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
     let (pp_name, pp_val) = build_locked_down_permissions_policy_header();
-    let mut head = format!(
+    let mut head = String::with_capacity(256 + resp.extra_headers.len() * 48);
+    let _ = write!(
+        head,
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
@@ -632,7 +649,7 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Resul
         pp_val,
     );
     for (k, v) in &resp.extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(head, "{k}: {v}\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -642,27 +659,95 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Resul
     Ok(())
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+fn find_header_end_from(buf: &[u8], start: usize) -> Option<usize> {
+    buf.get(start..)?
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|rel| start + rel)
 }
 
+trait DeadlineConfigurableReader: Read {
+    fn set_deadline_read_timeout(&mut self, timeout: Duration);
+}
+
+impl DeadlineConfigurableReader for TcpStream {
+    fn set_deadline_read_timeout(&mut self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+    }
+}
+
+struct PlainDeadlineReader<'a, R: Read>(&'a mut R);
+
+impl<R: Read> Read for PlainDeadlineReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<R: Read> DeadlineConfigurableReader for PlainDeadlineReader<'_, R> {
+    fn set_deadline_read_timeout(&mut self, _timeout: Duration) {}
+}
+
+#[cfg(test)]
 fn read_bounded_http_request<R: Read>(
     reader: &mut R,
     max_header_bytes: usize,
     max_body_bytes: usize,
     timeout_ms: u64,
 ) -> Result<ParsedHttpRequest, WebMcpGateError> {
+    let mut wrapped = PlainDeadlineReader(reader);
+    read_bounded_http_request_with_deadline(
+        &mut wrapped,
+        max_header_bytes,
+        max_body_bytes,
+        timeout_ms,
+        None,
+    )
+}
+
+/// Fuzz/proptest entrypoint for the bounded HTTP/1.1 parser (`V-2`).
+#[doc(hidden)]
+pub fn fuzz_read_bounded_http_request(
+    mut bytes: &[u8],
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> Result<String, WebMcpGateError> {
+    let mut wrapped = PlainDeadlineReader(&mut bytes);
+    let req = read_bounded_http_request_with_deadline(
+        &mut wrapped,
+        max_header_bytes,
+        max_body_bytes,
+        1_000,
+        None,
+    )?;
+    Ok(format!("{} {}", req.method, req.path))
+}
+
+fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
+    reader: &mut R,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+    timeout_ms: u64,
+    deadline_cfg: Option<(std::time::Instant, Duration)>,
+) -> Result<ParsedHttpRequest, WebMcpGateError> {
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
+    let mut scan_from: usize = 0;
     let header_end = loop {
-        if let Some(pos) = find_header_end(&raw) {
-            break pos;
-        }
-        if raw.len() > max_header_bytes {
-            return Err(WebMcpGateError::PayloadTooLarge {
-                observed_bytes: raw.len(),
-                max_bytes: max_header_bytes,
-            });
+        if let Some((deadline, per_read)) = deadline_cfg {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(WebMcpGateError::HttpRequestTimeout {
+                    phase: "read_headers".to_string(),
+                    timeout_ms,
+                });
+            };
+            if remaining.is_zero() {
+                return Err(WebMcpGateError::HttpRequestTimeout {
+                    phase: "read_headers".to_string(),
+                    timeout_ms,
+                });
+            }
+            reader.set_deadline_read_timeout(remaining.min(per_read));
         }
         match reader.read(&mut chunk) {
             Ok(0) => {
@@ -671,8 +756,14 @@ fn read_bounded_http_request<R: Read>(
                 ));
             }
             Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > max_header_bytes && find_header_end(&raw).is_none() {
+                if let Some(slice) = chunk.get(..n) {
+                    raw.extend_from_slice(slice);
+                }
+                if let Some(pos) = find_header_end_from(&raw, scan_from) {
+                    break pos;
+                }
+                scan_from = raw.len().saturating_sub(3);
+                if raw.len() > max_header_bytes {
                     return Err(WebMcpGateError::PayloadTooLarge {
                         observed_bytes: raw.len(),
                         max_bytes: max_header_bytes,
@@ -706,7 +797,10 @@ fn read_bounded_http_request<R: Read>(
         });
     }
 
-    let head_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
+    let head_bytes = raw.get(..header_end).ok_or_else(|| {
+        WebMcpGateError::HttpProtocolError("HTTP header boundary out of range".to_string())
+    })?;
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| {
         WebMcpGateError::HttpProtocolError("HTTP request headers must be valid UTF-8".to_string())
     })?;
     let mut lines = head_str.split("\r\n");
@@ -794,8 +888,8 @@ fn read_bounded_http_request<R: Read>(
         });
     }
 
-    let body_start = header_end + 4;
-    let already_read = &raw[body_start..];
+    let body_start = header_end.saturating_add(4);
+    let already_read = raw.get(body_start..).unwrap_or(&[]);
     if already_read.len() > max_body_bytes {
         return Err(WebMcpGateError::PayloadTooLarge {
             observed_bytes: already_read.len(),
@@ -805,19 +899,43 @@ fn read_bounded_http_request<R: Read>(
 
     let mut body = Vec::with_capacity(expected_body_len);
     let initial_take = already_read.len().min(expected_body_len);
-    body.extend_from_slice(&already_read[..initial_take]);
+    if let Some(initial_slice) = already_read.get(..initial_take) {
+        body.extend_from_slice(initial_slice);
+    }
 
     while body.len() < expected_body_len {
+        if let Some((deadline, per_read)) = deadline_cfg {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(WebMcpGateError::HttpRequestTimeout {
+                    phase: "read_body".to_string(),
+                    timeout_ms,
+                });
+            };
+            if remaining.is_zero() {
+                return Err(WebMcpGateError::HttpRequestTimeout {
+                    phase: "read_body".to_string(),
+                    timeout_ms,
+                });
+            }
+            reader.set_deadline_read_timeout(remaining.min(per_read));
+        }
         let remaining = expected_body_len - body.len();
         let mut buf = [0_u8; 4096];
         let to_read = remaining.min(buf.len());
-        match reader.read(&mut buf[..to_read]) {
+        let Some(read_buf) = buf.get_mut(..to_read) else {
+            break;
+        };
+        match reader.read(read_buf) {
             Ok(0) => {
                 return Err(WebMcpGateError::HttpProtocolError(
                     "unexpected EOF while reading HTTP body".to_string(),
                 ));
             }
-            Ok(n) => body.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                if let Some(filled) = buf.get(..n) {
+                    body.extend_from_slice(filled);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
@@ -893,6 +1011,93 @@ fn current_unix_seconds(override_val: Option<u64>) -> u64 {
         .unwrap_or(1_790_000_000)
 }
 
+fn is_loopback_host_str(host_no_port: &str) -> bool {
+    let lower = host_no_port.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+fn validate_loopback_host_header(raw_host: &str) -> Result<(), WebMcpGateError> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return Err(WebMcpGateError::OriginNotAllowed {
+            origin: "<empty Host>".to_string(),
+            reason: "HTTP Host header must be a loopback address".to_string(),
+        });
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: trimmed.to_string(),
+                reason: "malformed IPv6 Host header".to_string(),
+            });
+        };
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok())
+        {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: trimmed.to_string(),
+                reason: "invalid port in IPv6 Host header".to_string(),
+            });
+        }
+        format!("[{ipv6}]")
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: trimmed.to_string(),
+                reason: "invalid port in Host header".to_string(),
+            });
+        }
+        h.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if !is_loopback_host_str(&host_part) {
+        return Err(WebMcpGateError::OriginNotAllowed {
+            origin: trimmed.to_string(),
+            reason: "non-loopback HTTP Host header rejected (DNS-rebinding defense)".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_loopback_origin_header(raw_origin: &str) -> Result<(), WebMcpGateError> {
+    let trimmed = raw_origin.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| WebMcpGateError::OriginNotAllowed {
+            origin: raw_origin.to_string(),
+            reason: "Origin header must use http:// or https:// loopback scheme".to_string(),
+        })?;
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return Err(WebMcpGateError::OriginNotAllowed {
+            origin: raw_origin.to_string(),
+            reason: "Origin header must not contain path, query, fragment, or userinfo".to_string(),
+        });
+    }
+    validate_loopback_host_header(rest).map_err(|_| WebMcpGateError::OriginNotAllowed {
+        origin: raw_origin.to_string(),
+        reason: "non-loopback Origin header rejected on local daemon".to_string(),
+    })
+}
+
+fn require_json_content_type(req: &ParsedHttpRequest) -> Result<(), WebMcpGateError> {
+    let Some(raw_ct) = req.header("content-type") else {
+        return Err(WebMcpGateError::HttpProtocolError(
+            "POST JSON-RPC endpoint requires 'Content-Type: application/json' header".to_string(),
+        ));
+    };
+    let media_type = raw_ct.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return Err(WebMcpGateError::HttpProtocolError(format!(
+            "unsupported Content-Type '{media_type}'; expected 'application/json'"
+        )));
+    }
+    Ok(())
+}
+
 fn route_http_request<B: LoopbackHttpBackend>(
     req: &ParsedHttpRequest,
     config: &HttpServerConfig,
@@ -900,9 +1105,28 @@ fn route_http_request<B: LoopbackHttpBackend>(
     agent_card_url: &str,
     backend: &mut B,
 ) -> HttpResponse {
-    // Invariant 4: Cross-origin DNS-rebinding defense — validate Origin header whenever present.
+    // Invariant 4a: DNS-rebinding defense — strictly pin the HTTP/1.1 `Host` header to loopback.
+    match req.header("host") {
+        Some(host) => {
+            if let Err(err) = validate_loopback_host_header(host) {
+                return http_error_response(&err, None);
+            }
+        }
+        None => {
+            return http_error_response(
+                &WebMcpGateError::HttpProtocolError(
+                    "missing required HTTP/1.1 Host header".to_string(),
+                ),
+                None,
+            );
+        }
+    }
+
+    // Invariant 4b: Cross-origin CSRF defense — whenever an `Origin` header is present, require a
+    // strictly loopback origin (never conflate external WebMCP `allowed_https_domains` with local
+    // daemon authorization).
     if let Some(origin) = req.header("origin")
-        && let Err(err) = CanonicalOrigin::parse_with_policy(origin, backend.policy())
+        && let Err(err) = validate_loopback_origin_header(origin)
     {
         return http_error_response(&err, None);
     }
@@ -987,12 +1211,15 @@ fn route_http_request<B: LoopbackHttpBackend>(
                     Some("POST"),
                 );
             }
-            let parsed_body = match parse_strict_ijson_slice(&req.body, MAX_JCS_DEPTH) {
-                Ok(v) => v,
-                Err(err) => return http_error_response(&err, None),
-            };
             let dpop = match extract_dpop_bundle(req) {
                 Ok(d) => d,
+                Err(err) => return http_error_response(&err, None),
+            };
+            if let Err(err) = require_json_content_type(req) {
+                return http_error_response(&err, None);
+            }
+            let parsed_body = match parse_strict_ijson_slice(&req.body, MAX_JCS_DEPTH) {
+                Ok(v) => v,
                 Err(err) => return http_error_response(&err, None),
             };
             match backend.handle_a2a_rpc(
@@ -1017,12 +1244,15 @@ fn route_http_request<B: LoopbackHttpBackend>(
                     Some("POST"),
                 );
             }
-            let parsed_body = match parse_strict_ijson_slice(&req.body, MAX_JCS_DEPTH) {
-                Ok(v) => v,
-                Err(err) => return http_error_response(&err, None),
-            };
             let dpop = match extract_dpop_bundle(req) {
                 Ok(d) => d,
+                Err(err) => return http_error_response(&err, None),
+            };
+            if let Err(err) = require_json_content_type(req) {
+                return http_error_response(&err, None);
+            }
+            let parsed_body = match parse_strict_ijson_slice(&req.body, MAX_JCS_DEPTH) {
+                Ok(v) => v,
                 Err(err) => return http_error_response(&err, None),
             };
             let rpc_resp = match backend.handle_a2a_rpc(
@@ -1071,6 +1301,9 @@ fn route_http_request<B: LoopbackHttpBackend>(
                     },
                     Some("POST"),
                 );
+            }
+            if let Err(err) = require_json_content_type(req) {
+                return http_error_response(&err, None);
             }
             let parsed_body = match parse_strict_ijson_slice(&req.body, MAX_JCS_DEPTH) {
                 Ok(v) => v,
@@ -1228,5 +1461,61 @@ mod tests {
             manifest["ucp"]["capabilities"][0]["registryId"],
             UCP_REGISTRY_ID_AP2
         );
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos)
+                .min(self.chunk_size)
+                .min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn incremental_header_scan_handles_split_crlf_boundaries_and_combined_header_body()
+    -> Result<(), WebMcpGateError> {
+        let req_bytes =
+            b"POST /a2a HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 13\r\n\r\n{\"ok\":true  }";
+        for chunk_size in [1_usize, 2, 3, 4, 5, 7] {
+            let mut reader = ChunkedReader {
+                data: req_bytes,
+                pos: 0,
+                chunk_size,
+            };
+            let parsed = read_bounded_http_request(&mut reader, 1024, 1024, 1000)?;
+            assert_eq!(parsed.method, "POST");
+            assert_eq!(parsed.path, "/a2a");
+            assert_eq!(parsed.body, b"{\"ok\":true  }");
+        }
+
+        // Single read containing header + body where total > max_header_bytes but header_end <= max_header_bytes.
+        let body = "x".repeat(200);
+        let combined = format!(
+            "POST /a2a HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let parsed =
+            read_bounded_http_request(&mut Cursor::new(combined.as_bytes()), 100, 512, 1000)?;
+        assert_eq!(parsed.body.len(), 200);
+
+        // Header exceeding max_header_bytes must still be rejected fail-closed.
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(combined.as_bytes()), 32, 512, 1000),
+            Err(WebMcpGateError::PayloadTooLarge { .. })
+        ));
+        Ok(())
     }
 }

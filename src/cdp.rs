@@ -48,7 +48,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,6 +60,7 @@ use crate::policy::{
 };
 use crate::sanitizer::{sanitize_untrusted_error_channel, validate_value_against_output_schema};
 use crate::types::{CanonicalHex64, CanonicalOrigin};
+use crate::unicode_guard::{contains_ignore_ascii_case, starts_with_ignore_ascii_case};
 use crate::verified_kernel::capabilities::AdmittedToolInvocation;
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -1122,6 +1123,58 @@ fn remaining_timeout(deadline: Instant, context: &str) -> Result<Duration, WebMc
         .max(Duration::from_millis(1)))
 }
 
+fn refill_preread_until(
+    stream: &mut TcpStream,
+    preread: &mut VecDeque<u8>,
+    deadline: Instant,
+    context: &str,
+) -> Result<(), WebMcpGateError> {
+    let mut buf = [0_u8; 4096];
+    loop {
+        let rem = remaining_timeout(deadline, context)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "{context}: unexpected EOF"
+                )));
+            }
+            Ok(n) => {
+                preread.extend(&buf[..n]);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
+            }
+        }
+    }
+}
+
+fn read_crlf_line_until(
+    stream: &mut TcpStream,
+    preread: &mut VecDeque<u8>,
+    deadline: Instant,
+    max_len: usize,
+    context: &str,
+) -> Result<Vec<u8>, WebMcpGateError> {
+    let mut line = Vec::with_capacity(32);
+    while !line.ends_with(b"\r\n") {
+        if preread.is_empty() {
+            refill_preread_until(stream, preread, deadline, context)?;
+        }
+        if let Some(b) = preread.pop_front() {
+            line.push(b);
+            if line.len() > max_len {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "HTTP chunk header exceeded {max_len} bytes"
+                )));
+            }
+        }
+    }
+    Ok(line)
+}
+
 fn read_exact_stream_until(
     stream: &mut TcpStream,
     preread: &mut VecDeque<u8>,
@@ -1130,9 +1183,10 @@ fn read_exact_stream_until(
     context: &str,
 ) -> Result<(), WebMcpGateError> {
     while !dst.is_empty() && !preread.is_empty() {
-        if let Some(b) = preread.pop_front() {
-            dst[0] = b;
-            dst = &mut dst[1..];
+        match Read::read(preread, dst) {
+            Ok(0) => break,
+            Ok(n) => dst = &mut dst[n..],
+            Err(_) => break,
         }
     }
     while !dst.is_empty() {
@@ -1148,16 +1202,6 @@ fn read_exact_stream_until(
                 dst = &mut dst[n..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(WebMcpGateError::CdpTransport(format!(
-                    "{context} timed out (wall-clock deadline exceeded: {e})"
-                )));
-            }
             Err(e) => {
                 return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
             }
@@ -1173,23 +1217,13 @@ fn read_chunked_http_body_until(
 ) -> Result<Vec<u8>, WebMcpGateError> {
     let mut body = Vec::new();
     loop {
-        let mut line = Vec::with_capacity(32);
-        let mut byte = [0u8; 1];
-        while !line.ends_with(b"\r\n") {
-            read_exact_stream_until(
-                stream,
-                preread,
-                &mut byte,
-                deadline,
-                "failed reading HTTP chunk header",
-            )?;
-            line.push(byte[0]);
-            if line.len() > 256 {
-                return Err(WebMcpGateError::CdpTransport(
-                    "HTTP chunk header exceeded 256 bytes".to_string(),
-                ));
-            }
-        }
+        let line = read_crlf_line_until(
+            stream,
+            preread,
+            deadline,
+            256,
+            "failed reading HTTP chunk header",
+        )?;
         let line_str = String::from_utf8_lossy(&line);
         let hex_len = line_str.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|_| {
@@ -1309,9 +1343,9 @@ fn fetch_loopback_cdp_http_json(
     let mut is_chunked = false;
     for line in header_text.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
-            let name_lower = name.trim().to_ascii_lowercase();
+            let name_trimmed = name.trim();
             let val_trimmed = val.trim();
-            if name_lower == "content-length" {
+            if name_trimmed.eq_ignore_ascii_case("content-length") {
                 let parsed: usize = val_trimmed.parse().map_err(|_| {
                     WebMcpGateError::CdpTransport(format!(
                         "invalid Content-Length '{val_trimmed}' in {http_path}"
@@ -1323,8 +1357,8 @@ fn fetch_loopback_cdp_http_json(
                     )));
                 }
                 content_length = Some(parsed);
-            } else if name_lower == "transfer-encoding"
-                && val_trimmed.to_ascii_lowercase().contains("chunked")
+            } else if name_trimmed.eq_ignore_ascii_case("transfer-encoding")
+                && contains_ignore_ascii_case(val_trimmed, "chunked")
             {
                 is_chunked = true;
             }
@@ -1814,9 +1848,9 @@ fn collect_frame_tree_origins(
             Some(s)
                 if !s.is_empty()
                     && !s.eq_ignore_ascii_case("null")
-                    && !s.to_ascii_lowercase().starts_with("about:")
-                    && !s.to_ascii_lowercase().starts_with("data:")
-                    && !s.to_ascii_lowercase().starts_with("blob:") =>
+                    && !starts_with_ignore_ascii_case(s, "about:")
+                    && !starts_with_ignore_ascii_case(s, "data:")
+                    && !starts_with_ignore_ascii_case(s, "blob:") =>
             {
                 match extract_normalized_origin(s) {
                     Some(norm) => FrameOriginEntry::Valid(norm),
@@ -2056,32 +2090,22 @@ impl LoopbackCdpClient {
         )?));
 
         let mut entropy = [0_u8; 24];
-        let mask_seed = if getrandom::getrandom(&mut entropy).is_ok() {
-            u64::from_le_bytes([
-                entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6],
-                entropy[7],
-            ])
-        } else {
-            let seed_nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9e37_79b9_7f4a_7c15);
-            let local_port = stream
-                .local_addr()
-                .map(|a| u64::from(a.port()))
-                .unwrap_or(0);
-            seed_nanos ^ (local_port.rotate_left(17)) ^ u64::from(endpoint.port)
-        };
-
-        let ws_key = if entropy[8..24] != [0_u8; 16] {
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &entropy[8..24])
-        } else {
-            let ws_key_digest = blake3::hash(&mask_seed.to_le_bytes());
-            base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                &ws_key_digest.as_bytes()[..16],
-            )
-        };
+        getrandom::getrandom(&mut entropy).map_err(|e| {
+            WebMcpGateError::CdpTransport(format!(
+                "OS CSPRNG unavailable for CDP WebSocket handshake (fail-closed): {e}"
+            ))
+        })?;
+        if entropy[8..24] == [0_u8; 16] {
+            return Err(WebMcpGateError::CdpTransport(
+                "OS CSPRNG returned all-zero WebSocket key entropy (fail-closed)".to_string(),
+            ));
+        }
+        let mask_seed = u64::from_le_bytes([
+            entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6],
+            entropy[7],
+        ]);
+        let ws_key =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &entropy[8..24]);
 
         let upgrade_req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -2590,11 +2614,11 @@ impl LoopbackCdpClient {
                     .saturating_duration_since(now)
                     .max(Duration::from_millis(1));
                 let _ = self.stream.set_read_timeout(Some(rem));
-                let mut probe = [0_u8; 1];
+                let mut probe = [0_u8; 4096];
                 match self.stream.read(&mut probe) {
                     Ok(0) => break,
-                    Ok(_) => {
-                        self.preread_buf.push_back(probe[0]);
+                    Ok(n) => {
+                        self.preread_buf.extend(&probe[..n]);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err)
@@ -3010,12 +3034,9 @@ impl LoopbackCdpClient {
                 }
                 Ok(_) => {}
                 Err(WebMcpGateError::CdpTransport(ref msg))
-                    if msg.to_ascii_lowercase().contains("timed out")
-                        || msg.to_ascii_lowercase().contains("would block")
-                        || msg
-                            .to_ascii_lowercase()
-                            .contains("resource temporarily unavailable")
-                        || msg.to_ascii_lowercase().contains("wall-clock deadline")
+                    if contains_ignore_ascii_case(msg, "timed out")
+                        || contains_ignore_ascii_case(msg, "would block")
+                        || contains_ignore_ascii_case(msg, "wall-clock deadline")
                         || msg.contains("10060") =>
                 {
                     let cancel_note = match self.send_cdp_command(
@@ -3546,12 +3567,33 @@ mod tests {
 
     fn read_http_headers<R: Read>(reader: &mut R) -> Result<String, WebMcpGateError> {
         let mut buf = Vec::with_capacity(256);
-        let mut b = [0u8; 1];
-        while !buf.ends_with(b"\r\n\r\n") {
-            reader
-                .read_exact(&mut b)
-                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-            buf.push(b[0]);
+        let mut chunk = [0_u8; 1024];
+        let mut scan_from = 0_usize;
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(WebMcpGateError::CdpTransport(
+                        "unexpected EOF reading mock HTTP headers".to_string(),
+                    ));
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf
+                        .get(scan_from..)
+                        .is_some_and(|slice| slice.windows(4).any(|w| w == b"\r\n\r\n"))
+                    {
+                        break;
+                    }
+                    scan_from = buf.len().saturating_sub(3);
+                    if buf.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "mock HTTP headers exceeded MAX_HTTP_HEADER_BYTES".to_string(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(WebMcpGateError::CdpTransport(e.to_string())),
+            }
         }
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
@@ -6469,6 +6511,107 @@ mod tests {
         )?;
         assert!(!ok_res.navigation_triggered);
         assert_eq!(ok_res.result, json!({ "ok": true }));
+        Ok(())
+    }
+
+    fn loopback_tcp_pair() -> Result<(TcpStream, TcpStream), WebMcpGateError> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let client =
+            TcpStream::connect(addr).map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let (server, _) = listener
+            .accept()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        Ok((client, server))
+    }
+
+    #[test]
+    fn chunked_preread_refill_handles_multi_chunk_4k_boundaries_caps_and_deadlines()
+    -> Result<(), WebMcpGateError> {
+        // 1. Multi-chunk payload spanning multiple 4096-byte refill boundaries with pre-seeded preread.
+        let (mut client, mut server) = loopback_tcp_pair()?;
+        let part1 = vec![b'A'; 3000];
+        let part2 = vec![b'B'; 5000];
+        let part3 = vec![b'C'; 2500];
+        let mut wire = Vec::new();
+        for part in [&part1, &part2, &part3] {
+            wire.extend_from_slice(format!("{:x};ext=1\r\n", part.len()).as_bytes());
+            wire.extend_from_slice(part);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let seed_len = 17;
+        let mut preread = VecDeque::from(wire[..seed_len].to_vec());
+        let remainder = wire[seed_len..].to_vec();
+        let writer = std::thread::spawn(move || -> std::io::Result<()> {
+            server.write_all(&remainder)?;
+            server.flush()
+        });
+
+        let body = read_chunked_http_body_until(
+            &mut client,
+            &mut preread,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        writer
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("writer thread panicked".to_string()))?
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+        let mut expected = Vec::with_capacity(part1.len() + part2.len() + part3.len());
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        expected.extend_from_slice(&part3);
+        assert_eq!(body, expected);
+
+        // 2. Reject >256-byte chunk header fail-closed.
+        let (mut client_hdr, server_hdr) = loopback_tcp_pair()?;
+        let oversize_hdr = format!("{}\r\n", "a".repeat(260));
+        let mut preread_hdr = VecDeque::from(oversize_hdr.into_bytes());
+        let _ = server_hdr.shutdown(std::net::Shutdown::Both);
+        let hdr_err = read_chunked_http_body_until(
+            &mut client_hdr,
+            &mut preread_hdr,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(
+            hdr_err,
+            Err(WebMcpGateError::CdpTransport(ref msg)) if msg.contains("256")
+        ));
+
+        // 3. Reject chunk length exceeding MAX_HTTP_BODY_BYTES before allocating.
+        let (mut client_cap, server_cap) = loopback_tcp_pair()?;
+        let over_cap = format!("{:x}\r\n", MAX_HTTP_BODY_BYTES + 1);
+        let mut preread_cap = VecDeque::from(over_cap.into_bytes());
+        let _ = server_cap.shutdown(std::net::Shutdown::Both);
+        let cap_err = read_chunked_http_body_until(
+            &mut client_cap,
+            &mut preread_cap,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(
+            cap_err,
+            Err(WebMcpGateError::CdpTransport(ref msg)) if msg.contains("4 MiB")
+        ));
+
+        // 4. Reject expired wall-clock deadline when preread refill is needed.
+        let (mut client_dl, _server_dl) = loopback_tcp_pair()?;
+        let mut empty_preread = VecDeque::new();
+        let dl_err = read_chunked_http_body_until(
+            &mut client_dl,
+            &mut empty_preread,
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert!(matches!(
+            dl_err,
+            Err(WebMcpGateError::CdpTransport(ref msg)) if contains_ignore_ascii_case(msg, "deadline")
+        ));
         Ok(())
     }
 }

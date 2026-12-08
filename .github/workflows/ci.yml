@@ -88,3 +88,26 @@ jobs:
           "$BIN" eval
           "$BIN" agent-card > /dev/null
           "$BIN" simulate all > /dev/null
+
+  supply-chain-audit:
+    name: Supply-Chain Security (cargo audit + cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate Cargo.lock for supply-chain audit
+        run: cargo generate-lockfile
+
+      - name: Audit Cargo.lock against RustSec Advisory DB
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enforce deny.toml (advisories, yanked crates, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses sources

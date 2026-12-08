@@ -696,7 +696,7 @@ theorem gate_slash_unconditional_quarantine_dominance
 
 3. **Adversarial Negative-Path Test Suite Overhaul (`RT-49`, `tests/*.rs`)**:
    - Promote all 26 `v0.3.0-rt1` empirical PoC exploits plus 23 code-verified bypass vectors into `tests/security_regression_v040.rs` asserting deterministic fail-closed rejection across `RT-01`–`RT-48`.
-   - Replace unsigned `{"ticketId": "hitl-1"}` mocks in `tests/a2a_commerce_integration.rs` and `tests/mcp_protocol_e2e.rs` with cryptographically signed AP2 mandates + `HitlApprovalTicket`s; move `evaluate_jev_one_way_ratchet` out of `tests/a2a_stress_simulation_matrix.rs` into `src/negotiation.rs::evaluate_system1_one_way_ratchet`; replace `"Sec-WebSocket-Accept: mock"` in `tests/webmcp_compliance_suite.rs` with real RFC 6455 SHA-1 handshakes.
+   - Replace unsigned `{"ticketId": "hitl-1"}` mocks in `tests/a2a_commerce_integration.rs` and `tests/mcp_protocol_e2e.rs` with cryptographically signed AP2 mandates + `HitlApprovalTicket`s; move `evaluate_decision_one_way_ratchet` out of `tests/a2a_stress_simulation_matrix.rs` into `src/negotiation.rs::evaluate_system1_one_way_ratchet`; replace `"Sec-WebSocket-Accept: mock"` in `tests/webmcp_compliance_suite.rs` with real RFC 6455 SHA-1 handshakes.
 
    ```rust
    // src/reputation.rs — Gate-Verified Attestation, Dual-Signed Transfer & Dinic Max-Flow Cap

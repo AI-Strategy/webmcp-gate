@@ -7417,7 +7417,7 @@ fn rt49_no_unsigned_hitl_or_mock_ws_accepted_in_integration_suites() -> TestResu
     let tests_dir = manifest_dir.join("tests");
 
     let forbidden_mock_ws = format!("{}: {}", "Sec-WebSocket-Accept", "mock");
-    let forbidden_local_ratchet = format!("{} {}", "fn", "evaluate_jev_one_way_ratchet");
+    let forbidden_local_ratchet = format!("{} {}", "fn", "evaluate_decision_one_way_ratchet");
     let forbidden_hardcoded_seed = format!("const MCP_{}_SEED", "NEGOTIATOR");
 
     // 1. Audit EVERY `tests/*.rs` file to verify zero mock WebSocket accept bypasses and zero local toy ratchet shadows remain!
@@ -8582,7 +8582,10 @@ fn gap6_sota09_mcp_a2a_rpc_rejects_replayed_dpop_jti_across_calls() -> TestResul
         }),
     )?;
 
-    let now_unix: u64 = 1_790_000_000;
+    let now_unix: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system clock error: {e}"))?
+        .as_secs();
     let dpop_jws_1 = sign_dpop_proof(
         &buyer,
         &DpopProofClaims {
@@ -8607,7 +8610,6 @@ fn gap6_sota09_mcp_a2a_rpc_rejects_replayed_dpop_jti_across_calls() -> TestResul
                     "company_id": "acme-corp",
                     "caller_kid": "buyer-kid-gap6",
                     "dpop_proof": dpop,
-                    "now_unix": now_unix,
                     "request": {
                         "jsonrpc": "2.0",
                         "id": msg_id,

@@ -2747,7 +2747,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let mut idemp = IdempotencyLedger::new();
 
         // 1. System-1 passes cleanly (low anomaly), BUT order ($150) > HNP ceiling ($100) -> Rust STILL pauses!
-        let jev_pass = evaluate_system1_one_way_ratchet(500, false, 9_900, 100, false);
+        let decision_pass = evaluate_system1_one_way_ratchet(500, false, 9_900, 100, false);
         let (intent, cart, payment, _) = make_signed_triplet(
             &actors,
             "seller-31",
@@ -2789,20 +2789,20 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             SalesGateOutcome::PauseForHitl { .. }
         );
         // 2. Legal redline detected -> ForceHitlEscalation
-        let jev_legal = evaluate_system1_one_way_ratchet(100, true, 9_800, 100, false);
+        let decision_legal = evaluate_system1_one_way_ratchet(100, true, 9_800, 100, false);
         // 3. Uncertain confidence band (< 95%) -> ForceHitlEscalation
-        let jev_uncertain = evaluate_system1_one_way_ratchet(100, false, 8_200, 100, false);
+        let decision_uncertain = evaluate_system1_one_way_ratchet(100, false, 8_200, 100, false);
         // 4. High anomaly score (>= 0.70) -> HaltAndRequote
-        let jev_anomaly = evaluate_system1_one_way_ratchet(7_800, false, 9_900, 100, false);
+        let decision_anomaly = evaluate_system1_one_way_ratchet(7_800, false, 9_900, 100, false);
         // 5. System-1 250ms timeout -> fail-closed ForceHitlEscalation
-        let jev_timeout = evaluate_system1_one_way_ratchet(0, false, 10_000, 0, true);
+        let decision_timeout = evaluate_system1_one_way_ratchet(0, false, 10_000, 0, true);
 
-        let passed = jev_pass == System1TriageDecision::PassToDeterministicGate
+        let passed = decision_pass == System1TriageDecision::PassToDeterministicGate
             && rust_still_pauses
-            && jev_legal == System1TriageDecision::ForceHitlEscalation
-            && jev_uncertain == System1TriageDecision::ForceHitlEscalation
-            && jev_anomaly == System1TriageDecision::HaltAndRequote
-            && jev_timeout == System1TriageDecision::ForceHitlEscalation
+            && decision_legal == System1TriageDecision::ForceHitlEscalation
+            && decision_uncertain == System1TriageDecision::ForceHitlEscalation
+            && decision_anomaly == System1TriageDecision::HaltAndRequote
+            && decision_timeout == System1TriageDecision::ForceHitlEscalation
             && idemp.is_empty();
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         assert!(passed);

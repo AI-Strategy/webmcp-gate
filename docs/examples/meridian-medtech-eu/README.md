@@ -3,13 +3,13 @@
 - **Profile:** ISO-13485 / EU MDR regulated clinical diagnostics company in Munich, Germany procuring cold-chain reagents, calibrated lab sensors, and validated clinical SaaS licenses strictly in `EUR` (`€`).
 - **Role:** **Buyer / Regulated Procurement Organization**
 - **Rollout Stage:** **Phase 2A (Strict Zero-HNP)** — `allow_autonomous_hnp: false`, `hnp_spend_ceiling_minor: 0` (100% of orders require a hardware-backed `HitlApprovalTicket`)
-- **Jev Mode:** **Shadow** (30-day calibration audit comparing Jev verdicts against Clinical Ops & Compliance sign-offs before activating)
+- **Gemini Decision Mode:** **Shadow** (30-day calibration audit comparing Gemini Decision verdicts against Clinical Ops & Compliance sign-offs before activating)
 - **Lean 4 Scope:** Spec + Rust-to-Lean 4 Extraction (including `THM-MERIDIAN-01`: zero authorized settlements without a verified human `HitlApprovalTicket`)
 
 ## Configuration Bundle
 1. **[`sales-rules.md`](./sales-rules.md)** — Completed `CLIENT_SALES_RULES_FORM.md` (EUR ceilings, zero-HNP, EU/CH-only compliance, 10-year WORM retention)
 2. **[`agent-config.md`](./agent-config.md)** — Completed `AGENT_CONFIG_FORM.md` (strictly read-only discovery + quote staging; `Base64` high-assurance spotlighting)
-3. **[`jev-rules.md`](./jev-rules.md)** — Completed `JEV_DECISION_RULES_FORM.md` (Shadow-mode calibration + custom cold-chain & ISO-13485 lot compliance)
+3. **[`gemini-decision-rules.md`](./gemini-decision-rules.md)** — Completed `GEMINI_DECISION_RULES_FORM.md` (Shadow-mode calibration + custom cold-chain & ISO-13485 lot compliance)
 4. **[`lean4-invariants.md`](./lean4-invariants.md)** — Completed `LEAN4_INVARIANTS_FORM.md` (zero-HNP proof & EUR-only currency proof)
 
 ## Ready-to-Parse Safe YAML Governance Block (`src/yaml_safe.rs`)

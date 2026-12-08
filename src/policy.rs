@@ -37,8 +37,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -1067,23 +1065,12 @@ pub struct WebMcpCapabilityToken {
     pub mac_blake3_hex: String,
 }
 
-static REGISTRY_FALLBACK_NONCE: AtomicU64 = AtomicU64::new(1);
-
 fn generate_session_mac_key() -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0_u8; 32]);
     if getrandom::getrandom(&mut *key).is_ok() && *key != [0_u8; 32] {
         return key;
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x517c_c1b7_2722_0a95);
-    let seq = REGISTRY_FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed);
-    let mut h = blake3::Hasher::new_derive_key("webmcp-gate.registry-fallback-mac-key.v1");
-    h.update(&nanos.to_le_bytes());
-    h.update(&seq.to_le_bytes());
-    *key = *h.finalize().as_bytes();
-    key
+    panic!("OS CSPRNG unavailable for PinnedToolRegistry session MAC key (fail-closed)");
 }
 
 fn safety_tier_domain_tag(tier: SalesToolSafetyTier) -> u8 {

@@ -3,13 +3,13 @@
 - **Profile:** US/Global wholesale enterprise GPU/edge-compute & SaaS distributor operating a Chrome 149–162 WebMCP storefront (`portal.solstice-supply.example`) and Google A2A v1.0 Seller Agent (`/.well-known/agent-card.json`).
 - **Role:** **Seller / Merchant Storefront**
 - **Rollout Stage:** **Phase 2A** — Autonomous Two-Brain Negotiation up to `12%` Discount (Give-Get) + Strict `20%` Gross Margin Floor + Manager/CFO DoA HITL + ERC-8004 Buyer Net-Terms Gating
-- **Jev Mode:** **Active** (`jev_client`, lead qualification, negotiation concession viability & legal MSA redline detection)
+- **Gemini Decision Mode:** **Active** (`GeminiDecisionsHttpTransport`, lead qualification, negotiation concession viability & legal MSA redline detection)
 - **Lean 4 Scope:** Spec + Rust-to-Lean 4 Extraction (including `THM-MARGIN-01` floor margin soundness & `THM-SOLSTICE-01` zero `toolautosubmit` on consequential forms)
 
 ## Configuration Bundle
 1. **[`sales-rules.md`](./sales-rules.md)** — Completed `CLIENT_SALES_RULES_FORM.md` (Seller margin floor, DoA discount bands, buyer credit rules, WebMCP Origin Trial)
 2. **[`agent-config.md`](./agent-config.md)** — Completed `AGENT_CONFIG_FORM.md` (Seller Deal Desk agent identity, producer tools, Give-Get tone)
-3. **[`jev-rules.md`](./jev-rules.md)** — Completed `JEV_DECISION_RULES_FORM.md` (buyer qualification, concession viability & counterparty trust)
+3. **[`gemini-decision-rules.md`](./gemini-decision-rules.md)** — Completed `GEMINI_DECISION_RULES_FORM.md` (buyer qualification, concession viability & counterparty trust)
 4. **[`lean4-invariants.md`](./lean4-invariants.md)** — Completed `LEAN4_INVARIANTS_FORM.md` (floor margin ceiling & seller form safety proofs)
 
 ## Ready-to-Parse Safe YAML Governance Block (`src/yaml_safe.rs`)

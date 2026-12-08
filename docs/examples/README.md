@@ -23,8 +23,8 @@ Every example uses **exact integer minor units (`u64`)**, **tokenized vault refe
 | **HNP Spend Ceiling** | `$500.00` (`50,000` minor USD/USDC) | `N/A` (Seller enforces buyer KYA >= `80` for HNP) | `€0.00` (`0` minor — HNP permanently disabled) |
 | **Max Single-Intent Cap** | `$250,000.00` (`25,000,000` minor USD) | `$500,000.00` (`50,000,000` minor USD) | `€100,000.00` (`10,000,000` minor EUR) |
 | **Payment Rails** | `usdc_x402`, `card_network_ap2`, `ach_wire_b2b`, `invoice_net_terms` | `card_network_ap2`, `ach_wire_b2b`, `usdc_x402`, `invoice_net_terms` | `ach_wire_b2b` (SEPA), `invoice_net_terms` |
-| **Jev Mode** | **`Active`** (`jev-rs` local, `250 ms` timeout) | **`Active`** (`jev_client`, lead & concession triage) | **`Shadow`** (30-day calibration audit vs Clinical Ops) |
-| **Lean 4 Custom Proofs** | `THM-APEX-01` (No HNP wires), `THM-JEV-01` | `THM-MARGIN-01` (20% margin floor), `THM-SOLSTICE-01` | `THM-MERIDIAN-01` (100% mandatory HITL ticket) |
+| **Gemini Decision Mode** | **`Active`** (`gemini-decision-1` local, `250 ms` timeout) | **`Active`** (`GeminiDecisionsHttpTransport`, lead & concession triage) | **`Shadow`** (30-day calibration audit vs Clinical Ops) |
+| **Lean 4 Custom Proofs** | `THM-APEX-01` (No HNP wires), `THM-DECISION-01` | `THM-MARGIN-01` (20% margin floor), `THM-SOLSTICE-01` | `THM-MERIDIAN-01` (100% mandatory HITL ticket) |
 
 ---
 

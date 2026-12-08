@@ -92,5 +92,7 @@ All **`2,816`** randomized property-test cases passed in **`1.21s`** (`--release
 - **Suite 1 (`mcp_negotiation_boundary_stress`):** → **EXIT 0** (`3 passed; 0 failed` in `0.77s`, `unknown_batna_rejected=true`, `1,388` RPCs/s)
 - **Suite 2 (`negotiation_kernel_proptest_fuzz`):** → **EXIT 0** (`6 passed; 0 failed` in `0.23s`, `2,816` property cases)
 - **Suite 3 (`negotiation_reputation_sybil_stress`):** → **EXIT 0** (`2 passed; 0 failed` in `0.02s`)
-- **Suite 4 (`negotiation_adaptive_redteam_stress`):** → **EXIT 0** (`3 passed; 0 failed` in `0.10s`, `interleaved_locked=true`, `interleaved_final_uncertainty_bps=750`)
+- **Suite 4 (`negotiation_adaptive_redteam_stress`):** → **EXIT 0** (`4 passed; 0 failed` in `0.02s`, `interleaved_locked=true`, `interleaved_final_uncertainty_bps=750`, `CROSS_ROUND_CUMULATIVE_CAP: max_session_total_retries=6 locked_on_probe=Some(7)`)
+- **MCP Universal `additionalProperties: false` (`mcp_negotiation_boundary_stress`):** → **EXIT 0** (`4 passed; 0 failed` in `0.76s`, `MCP_ALL_TOOLS_ADDITIONAL_PROPS: rejected=16/16`, `2,173` RPCs/s)
+- **Lean 4 Formal Proof (`proofs/ArbiterInvariants.lean` Theorem 8a–8d):** `lean proofs/ArbiterInvariants.lean` → **EXIT 0** (zero `sorry`; proved `retry_lockout_absorbing`, `total_rejected_retries_monotone`, `same_round_four_probes_always_lock`, `cross_round_seven_rejected_probes_always_lock`)
 - **MCP Protocol E2E Regression (`mcp_protocol_e2e`):** → **EXIT 0** (`5 passed; 0 failed` in `2.55s`)

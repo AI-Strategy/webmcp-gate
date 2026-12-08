@@ -424,23 +424,54 @@ fn write_jcs_value(
                 )));
             }
             out.push(b'{');
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            // RFC 8785 §3.2.3: Sort object member names by UTF-16 code units.
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
-            for (idx, (key, val)) in entries.iter().enumerate() {
-                if enforce_ijson_strict && key.contains('\0') {
-                    return Err(WebMcpGateError::CanonicalJsonError(
-                        "RFC 7493 I-JSON forbids NUL (U+0000) bytes in object member names"
-                            .to_string(),
-                    ));
+            if map.len() <= 1 {
+                for (idx, (key, val)) in map.iter().enumerate() {
+                    write_jcs_object_entry(idx, key, val, out, next_depth, enforce_ijson_strict)?;
                 }
-                if idx > 0 {
-                    out.push(b',');
+            } else {
+                // RFC 8785 §3.2.3 fast path: for valid UTF-8 strings containing only BMP scalars
+                // (no 4-byte UTF-8 lead byte >= 0xF0), UTF-8 byte order equals UTF-16 code-unit
+                // order. Checking `already_sorted` also keeps the fast path sound if downstream
+                // feature unification enables `serde_json/preserve_order` (`IndexMap`).
+                let mut all_bmp_and_sorted = true;
+                let mut prev: Option<&str> = None;
+                for k in map.keys() {
+                    if k.as_bytes().iter().any(|&b| b >= 0xF0)
+                        || prev.is_some_and(|p| p >= k.as_str())
+                    {
+                        all_bmp_and_sorted = false;
+                        break;
+                    }
+                    prev = Some(k.as_str());
                 }
-                write_jcs_string(key, out);
-                out.push(b':');
-                write_jcs_value(val, out, next_depth, enforce_ijson_strict)?;
+
+                if all_bmp_and_sorted {
+                    for (idx, (key, val)) in map.iter().enumerate() {
+                        write_jcs_object_entry(
+                            idx,
+                            key,
+                            val,
+                            out,
+                            next_depth,
+                            enforce_ijson_strict,
+                        )?;
+                    }
+                } else {
+                    let mut entries: Vec<(&str, &Value)> =
+                        map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    // RFC 8785 §3.2.3: Sort object member names by UTF-16 code units.
+                    entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                    for (idx, (key, val)) in entries.iter().enumerate() {
+                        write_jcs_object_entry(
+                            idx,
+                            key,
+                            val,
+                            out,
+                            next_depth,
+                            enforce_ijson_strict,
+                        )?;
+                    }
+                }
             }
             out.push(b'}');
         }
@@ -448,28 +479,58 @@ fn write_jcs_value(
     Ok(())
 }
 
+fn write_jcs_object_entry(
+    idx: usize,
+    key: &str,
+    val: &Value,
+    out: &mut Vec<u8>,
+    next_depth: usize,
+    enforce_ijson_strict: bool,
+) -> Result<(), WebMcpGateError> {
+    if enforce_ijson_strict && key.contains('\0') {
+        return Err(WebMcpGateError::CanonicalJsonError(
+            "RFC 7493 I-JSON forbids NUL (U+0000) bytes in object member names".to_string(),
+        ));
+    }
+    if idx > 0 {
+        out.push(b',');
+    }
+    write_jcs_string(key, out);
+    out.push(b':');
+    write_jcs_value(val, out, next_depth, enforce_ijson_strict)
+}
+
 fn write_jcs_string(s: &str, out: &mut Vec<u8>) {
+    out.reserve(s.len() + 2);
     out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '\u{0008}' => out.extend_from_slice(b"\\b"),
-            '\u{0009}' => out.extend_from_slice(b"\\t"),
-            '\u{000A}' => out.extend_from_slice(b"\\n"),
-            '\u{000C}' => out.extend_from_slice(b"\\f"),
-            '\u{000D}' => out.extend_from_slice(b"\\r"),
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            c if (c as u32) <= 0x001F => {
-                let code = c as u8;
-                let hi = HEX_LOWER[usize::from(code >> 4)];
-                let lo = HEX_LOWER[usize::from(code & 0x0F)];
-                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped: Option<&[u8]> = match b {
+            0x08 => Some(b"\\b"),
+            0x09 => Some(b"\\t"),
+            0x0A => Some(b"\\n"),
+            0x0C => Some(b"\\f"),
+            0x0D => Some(b"\\r"),
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if start < i {
+            out.extend_from_slice(&bytes[start..i]);
         }
+        if let Some(esc) = escaped {
+            out.extend_from_slice(esc);
+        } else {
+            let hi = HEX_LOWER[usize::from(b >> 4)];
+            let lo = HEX_LOWER[usize::from(b & 0x0F)];
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
     }
     out.push(b'"');
 }
@@ -874,5 +935,90 @@ mod tests {
         ));
 
         Ok(())
+    }
+
+    #[test]
+    fn bmp_fast_path_matches_utf16_sort_and_enforces_strict_nul_key_rejection()
+    -> Result<(), WebMcpGateError> {
+        let bmp_obj = json!({
+            "\u{FB33}": 1,
+            "\u{E000}": 2,
+            "\u{20AC}": 3,
+            "\u{00F6}": 4,
+            "z": 5,
+            "a": 6,
+            "10": 7,
+            "1": 8,
+            "\r": 9
+        });
+        let fast = canonicalize_jcs_value(&bmp_obj)?;
+
+        // Reference UTF-16 sort serialization for differential check.
+        let Some(map) = bmp_obj.as_object() else {
+            return Err(WebMcpGateError::CanonicalJsonError(
+                "expected object".to_string(),
+            ));
+        };
+        let mut entries: Vec<(&str, &Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        let mut ref_out = Vec::new();
+        ref_out.push(b'{');
+        for (idx, (k, v)) in entries.iter().enumerate() {
+            write_jcs_object_entry(idx, k, v, &mut ref_out, 1, false)?;
+        }
+        ref_out.push(b'}');
+        assert_eq!(fast, ref_out);
+
+        // Strict I-JSON NUL key rejection on single-key, BMP multi-key, and non-BMP multi-key paths.
+        for bad in [
+            json!({ "k\0": 1 }),
+            json!({ "a": 1, "k\0": 2 }),
+            json!({ "\u{1F600}": 1, "k\0": 2 }),
+        ] {
+            assert!(matches!(
+                canonicalize_jcs_ijson_strict(&bad),
+                Err(WebMcpGateError::CanonicalJsonError(_))
+            ));
+        }
+
+        // Empty object and single-key object fast paths.
+        assert_eq!(canonicalize_jcs_value(&json!({}))?, b"{}");
+        assert_eq!(
+            canonicalize_jcs_value(&json!({"only": true}))?,
+            b"{\"only\":true}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_jcs_string_escapes_all_control_chars_quotes_backslashes_and_preserves_utf8() {
+        let mut out = Vec::new();
+        write_jcs_string("", &mut out);
+        assert_eq!(out, b"\"\"");
+
+        out.clear();
+        write_jcs_string("plain-ascii-123", &mut out);
+        assert_eq!(out, b"\"plain-ascii-123\"");
+
+        out.clear();
+        write_jcs_string("€🦀\"\\end", &mut out);
+        assert_eq!(out, "\"€🦀\\\"\\\\end\"".as_bytes());
+
+        // Verify every C0 control byte 0x00..=0x1F matches RFC 8785 escaping.
+        let mut all_ctrl = String::new();
+        for b in 0x00_u8..=0x1F {
+            all_ctrl.push(char::from(b));
+        }
+        out.clear();
+        write_jcs_string(&all_ctrl, &mut out);
+        let expected = concat!(
+            "\"",
+            "\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007",
+            "\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f",
+            "\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017",
+            "\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f",
+            "\""
+        );
+        assert_eq!(out, expected.as_bytes());
     }
 }

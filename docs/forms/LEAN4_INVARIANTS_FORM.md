@@ -71,7 +71,7 @@ Check every theorem required for your client deployment:
 | `[x]` | **`THM-REPLAY-01` (Exactly-Once Idempotency & Nonce)** | `∀ ledger key hash nonce`, once `record_settlement` succeeds for `(key, hash, nonce)`, any future call reusing `key` (same or mutated hash) or reusing `nonce` fails with `Err (IdempotencyConflict _)`. | `IdempotencyLedger` |
 | `[x]` | **`THM-TIER-01` (Lying-Hint Safety Immunity)** | `∀ tool`, if `tool.annotations.consequential_hint = true` OR (not human-staged form ∧ `name_contains_verb_from tool.name CONSEQUENTIAL_COMMIT_VERBS`), then `classify_tool_safety_tier tool = ConsequentialMandateGated` regardless of `read_only_hint`. | `classify_tool_safety_tier` |
 | `[x]` | **`THM-TENANT-01` (East-West Tenant & `forbidden_callers` Exclusion)** | `∀ input`, if `caller_id` matches `policy.forbidden_callers` OR `caller_company_id ≠ intent.buyer_company_id`, gate rejects fail-closed with `ledger' = ledger`. | `validate_caller` / `verify_ap2_checkout_gate` |
-| `[ ]` | **`THM-JEV-01` (One-Way Jev Safety Ratchet)** | *(If Jev is active)* Adding Jev pre-triage can only map `Authorized -> PauseForHitl | Reject`, NEVER `PauseForHitl | Reject -> Authorized`. | Rust orchestrator + Jev wrapper |
+| `[ ]` | **`THM-DECISION-01` (One-Way Gemini Decision Safety Ratchet)** | *(If Gemini Decision is active)* Adding Gemini Decision pre-triage can only map `Authorized -> PauseForHitl | Reject`, NEVER `PauseForHitl | Reject -> Authorized`. | Rust orchestrator + Gemini Decision wrapper |
 
 ---
 

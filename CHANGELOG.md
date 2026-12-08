@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `crates/webmcp-gate-middleware` — Framework-agnostic pure-Rust HTTP middleware adapter for Chrome/Edge WebMCP Origin Trials, `Permissions-Policy`, A2A v1.0 `AgentCard`, UCP discovery, and `X-A2A-Extensions` negotiation (`9/9` tests).
   - `crates/webmcp-gate-wasm` — `wasm32`-verified zero-I/O edge cryptographic verifier for RFC 8785 JCS digests, signed `AgentCard`s, `NegotiationProposal`s, WORM `SignedAuditReceipt`s, and dual-signed AP2 `CartMandate`s (`6/6` tests).
 - **W3C WebMCP Multi-Browser Parity & 16th MCP Tool:** Added `WebMcpToolName`, `webmcp_repin_origin` as the 16th universal-caller-gated MCP tool, Microsoft Edge Origin Trial `0b76fe60-b266-458e-a285-04e375c0c31a` alongside Chrome Origin Trial `4163014905550602241`, `doctor --probe-cdp`, 10 new lint rules (`WMCP-COMPAT-002` lenient mode), and a 6th built-in IPI eval case.
-- **Google `gemini-decision-1` Decisions API Adapter:** Opt-in `--features gemini-decisions` adapter replacing Jev with the Google `gemini-decision-1` Decisions API, plus a runnable Gemini + Chrome 160 WebMCP A2A negotiator example.
+- **Google `gemini-decision-1` Decisions API Adapter:** Opt-in `--features gemini-decisions` adapter integrating the Google `gemini-decision-1` Decisions API, plus a runnable Gemini + Chrome 160 WebMCP A2A negotiator example.
 - **Documentation, Stress Reports & GitHub Release Pipeline:** Categorized `docs/` (`architecture/`, `decisions/`, `examples/`, `forms/`, `guides/`, `security/`, `testing/`), advanced negotiation stress suites (`367/367` total workspace tests), cross-platform CI (`.github/workflows/ci.yml`), and tagged multi-platform release automation (`.github/workflows/release.yml`).
 
 ---

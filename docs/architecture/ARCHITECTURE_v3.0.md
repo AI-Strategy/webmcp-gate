@@ -36,7 +36,7 @@ flowchart TB
     subgraph Brain2["System-2 Deterministic Rust Arbiter (webmcp-gate v0.3.0)"]
         Arbiter["NegotiationArbiter (Holds Private BatnaEnvelope + Ed25519 Key)"]
         GovYaml["Safe YAML GovernanceYamlRules + SalesGovernancePolicy (Margin Floor, Tiers, Give-Get, DoA)"]
-        DLP["Outbound DLP Guard + SemanticRiskClassifier (DeterministicHeuristic / Jev System-1)"]
+        DLP["Outbound DLP Guard + SemanticRiskClassifier (DeterministicHeuristic / Gemini Decision System-1)"]
         RepLedger["KYA / ERC-8004 ReputationLedger + ReputationTrustPolicy (Anti-Sybil, Wash-Ring, Epochs)"]
     end
 
@@ -91,8 +91,8 @@ flowchart TB
   - *Free-form prose policy instructions in LLM prompts or full `serde_yaml`*: LLMs ignore discount/DoA caps under conversational pressure, and full YAML 1.2 parsers introduce alias-bomb and type-tag DoS vectors.
 - **Rationale:** Integer ceiling math is formally proven sound and minimal in Lean 4 (`gross_margin_floor_iff`), while Safe YAML gives RevOps teams human-editable governance configs with cryptographic policy digest pinning on every signed proposal.
 
-### ADR-13: Pluggable `SemanticRiskClassifier` Trait (TypeSafe Jev / System-1 Calibrated Guardrail)
-- **Decision:** Define a zero-dependency synchronous trait [`SemanticRiskClassifier`] returning integer basis-point probabilities ([`SemanticRiskAssessment`] with `reservation_leak_prob_bps`, `injection_risk_prob_bps`, and `flags`) evaluated inside [`scan_outbound_for_reservation_leakage`] alongside deterministic DLP rules. Ship a built-in zero-network [`DeterministicHeuristicClassifier`] catching paraphrased BATNA leaks (*"half a grand"*, *"absolute max"*, *"walk away at"*, *"our cost is"*, *"bottom dollar"*) and extraction attempts, with a default fail-closed block threshold of `DEFAULT_RESERVATION_LEAK_BLOCK_BPS = 7_500` (`75.00%`). Any custom calibrated System-1 model (such as a local TypeSafe Jev classifier) plugs directly into `NegotiationArbiter::validate_and_sign_advisor_move` via `Option<&dyn SemanticRiskClassifier>`.
+### ADR-13: Pluggable `SemanticRiskClassifier` Trait (Google Gemini Decision / System-1 Calibrated Guardrail)
+- **Decision:** Define a zero-dependency synchronous trait [`SemanticRiskClassifier`] returning integer basis-point probabilities ([`SemanticRiskAssessment`] with `reservation_leak_prob_bps`, `injection_risk_prob_bps`, and `flags`) evaluated inside [`scan_outbound_for_reservation_leakage`] alongside deterministic DLP rules. Ship a built-in zero-network [`DeterministicHeuristicClassifier`] catching paraphrased BATNA leaks (*"half a grand"*, *"absolute max"*, *"walk away at"*, *"our cost is"*, *"bottom dollar"*) and extraction attempts, with a default fail-closed block threshold of `DEFAULT_RESERVATION_LEAK_BLOCK_BPS = 7_500` (`75.00%`). Any custom calibrated System-1 model (such as a local Google Gemini Decision classifier) plugs directly into `NegotiationArbiter::validate_and_sign_advisor_move` via `Option<&dyn SemanticRiskClassifier>`.
 - **Rejected Alternatives:**
   - *Using a System-1 classifier for arithmetic, margin, or BATNA math*: Probabilistic models cannot provide mathematical guarantees on financial floors or DoA bounds.
   - *Relying purely on exact regex/numeric matching for outbound DLP*: Exact numeric scanners miss paraphrased qualitative disclosures (*"we are authorized up to half a grand"*).

@@ -1,6 +1,6 @@
-# Plugging `webmcp-gate` (`v0.4.0`) into Antigravity Plugins
+# Plugging `webmcp-gate` (`v0.5.0`) into Antigravity Plugins
 
-This guide explains how to install, pin, configure, and verify **`webmcp-gate` `v0.4.0`** as a global cross-project plugin inside **Google Antigravity**. Once installed, every workspace automatically gains **2 dedicated custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **16 hardened MCP tools**, **3 `SEP-2640` MCP Skills**, **6 always-on zero-trust safety rules**, **4 Ed25519-sealed A2A commerce & negotiation simulations**, and complete mediation backed by a **252-theorem Lean 4 Verified Security Kernel**—with live toggle control in Antigravity's **Customizations -> Plugins** UI.
+This guide explains how to install, pin, configure, and verify **`webmcp-gate` `v0.5.0`** as a global cross-project plugin inside **Google Antigravity**. Once installed, every workspace automatically gains **2 dedicated custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **16 hardened MCP tools**, **3 `SEP-2640` MCP Skills**, **6 always-on zero-trust safety rules**, **4 Ed25519-sealed A2A commerce & negotiation simulations**, and complete mediation backed by a **252-theorem Lean 4 Verified Security Kernel**—with live toggle control in Antigravity's **Customizations -> Plugins** UI.
 
 ---
 
@@ -12,7 +12,7 @@ This guide explains how to install, pin, configure, and verify **`webmcp-gate` `
 ### 2. Active Agent Session (`webmcp_doctor`, KYA Reputation, ZK Negotiation & 4/4 Simulations)
 ![Antigravity Agent workflow running WebMCP Gate doctor, KYA/ERC-8004 reputation evaluation, ZK negotiation arbiter, and 4/4 Ed25519-attested simulations](../docs/assets/antigravity_agent_workflow_v030.jpg)
 
-> *Note: Visual walkthrough screenshots show the Antigravity Plugins UI layout; runtime tool schemas, binary descriptor pinning, and version strings in this release operate under the `v0.4.0` Verified Security Kernel.*
+> *Note: Visual walkthrough screenshots show the Antigravity Plugins UI layout; runtime tool schemas, binary descriptor pinning, and version strings in this release operate under the `v0.5.0` Verified Security Kernel.*
 
 ---
 
@@ -22,7 +22,7 @@ The [`plugin/`](./.) directory in this repository is a complete, self-contained 
 
 ```text
 ~/.gemini/config/plugins/webmcp-gate/
-├── plugin.json                         # Antigravity plugin manifest (v0.4.0, logo, 3 starter prompts)
+├── plugin.json                         # Antigravity plugin manifest (v0.5.0, logo, 3 starter prompts)
 ├── README.md                           # User-facing plugin documentation (this file)
 ├── mcp_config.json                     # Stdio MCP server wiring via ${PLUGIN_ROOT}
 ├── agents/
@@ -33,12 +33,12 @@ The [`plugin/`](./.) directory in this repository is a complete, self-contained 
 ├── bin/
 │   └── webmcp-gate-manifest.json       # Cross-platform SHA-256 + Ed25519 release binary manifest (RT-15)
 ├── rules/
-│   └── AGENTS.md                       # 6 always-on v0.4.0 zero-trust & Verified Kernel invariants
+│   └── AGENTS.md                       # 6 always-on v0.5.0 zero-trust & Verified Kernel invariants
 ├── scripts/
 │   └── webmcp-gate-launcher.mjs        # O_NOFOLLOW descriptor-pinned Ed25519 + SHA-256 Node ESM launcher
 └── skills/
     └── webmcp-gate/
-        └── SKILL.md                    # v0.4.0 playbook (pinned WebMCP + sealed ZK negotiation + Dinic KYA)
+        └── SKILL.md                    # v0.5.0 playbook (pinned WebMCP + sealed ZK negotiation + Dinic KYA)
 ```
 
 ---
@@ -53,11 +53,11 @@ The [`plugin/`](./.) directory in this repository is a complete, self-contained 
 
 ---
 
-## Step-by-Step Installation (`v0.4.0` Descriptor-Pinned Binary Setup)
+## Step-by-Step Installation (`v0.5.0` Descriptor-Pinned Binary Setup)
 
-To close CWD/`PATH` binary-planting and symlink TOCTOU vectors (`RT-15`), `webmcp-gate v0.4.0` retires legacy unpinned `WEBMCP_GATE_BIN` and ambient `PATH` probing. Instead, the launcher verifies `${PLUGIN_ROOT}/bin/webmcp-gate[.exe]` via `O_NOFOLLOW` descriptor-streamed SHA-256 against `bin/webmcp-gate-manifest.json` (plus native Ed25519 manifest signature verification when configured).
+To close CWD/`PATH` binary-planting and symlink TOCTOU vectors (`RT-15`), `webmcp-gate v0.5.0` retires legacy unpinned `WEBMCP_GATE_BIN` and ambient `PATH` probing. Instead, the launcher verifies `${PLUGIN_ROOT}/bin/webmcp-gate[.exe]` via `O_NOFOLLOW` descriptor-streamed SHA-256 against `bin/webmcp-gate-manifest.json` (plus native Ed25519 manifest signature verification when configured).
 
-### Step 1: Clone & Build the `webmcp-gate v0.4.0` Release Binary
+### Step 1: Clone & Build the `webmcp-gate v0.5.0` Release Binary
 
 ```bash
 git clone https://github.com/AI-Strategy/webmcp-gate.git
@@ -122,7 +122,7 @@ node "$env:USERPROFILE\.gemini\config\plugins\webmcp-gate\scripts\webmcp-gate-la
 node "$env:USERPROFILE\.gemini\config\plugins\webmcp-gate\scripts\webmcp-gate-launcher.mjs" simulate all
 ```
 
-Expected `doctor` output (`v0.4.0`):
+Expected `doctor` output (`v0.5.0`):
 
 ```json
 {
@@ -145,7 +145,7 @@ Expected `doctor` output (`v0.4.0`):
   "pinned_tool_count": 0,
   "read_only_only_mvp": true,
   "service": "webmcp-gate",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "webmcp_api_target": "W3C WebMCP document.modelContext — Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill"
 }
 ```
@@ -155,7 +155,7 @@ And `simulate all` reports `"allPassed": true`, `"passedCount": 4`, `"scenarioCo
 ### Step 4: Enable & Manage in Antigravity Customizations
 
 1. Open **Antigravity -> Customizations -> Plugins**.
-2. Locate **WebMCP Gate (`v0.4.0`)** in your installed plugins list.
+2. Locate **WebMCP Gate (`v0.5.0`)** in your installed plugins list.
 3. Ensure the **Enabled** toggle is switched on — Antigravity loads the MCP server, `webmcp-gate` skill, custom subagents, and `rules/AGENTS.md` safety invariants live with **no restart required**.
 4. In any Antigravity chat, click one of the 3 starter prompts or ask:
    - *"Run `webmcp_doctor` to verify loopback Chrome CDP policy"*
@@ -233,7 +233,7 @@ google-chrome \
 
 ---
 
-## Exposed `v0.4.0` Plugin Capabilities
+## Exposed `v0.5.0` Plugin Capabilities
 
 ### 2 Bundled Antigravity Subagents (`agents/`)
 - **`webmcp-negotiator`** ([`agents/webmcp-negotiator.md`](./agents/webmcp-negotiator.md)) — Two-Brain zero-knowledge B2B commercial negotiation strategist constrained at every turn by gate-verified `webmcp_reputation_evaluate`, server-sealed `webmcp_negotiate_brief` (`policy_profile_id` -> `RedactedNegotiationView`), stateful `webmcp_negotiate_validate_move` (GAAP margin + gross-list DoA + Behavioral-DP anti-oracle + UTS #39 DLP), and split-key AP2 settlement.
@@ -241,14 +241,14 @@ google-chrome \
 
 ### 16 Hardened MCP Tools (`tools/list`)
 
-| Domain | MCP Tools (`v0.4.0`) |
+| Domain | MCP Tools (`v0.5.0`) |
 | :--- | :--- |
 | **Diagnostics & Policy** | `webmcp_status`, `webmcp_doctor` *(supports CLI `--probe-cdp`)* |
 | **Progressive Isolated-World WebMCP Consumer** | `webmcp_discover_tools`, `webmcp_repin_origin` *(controlled `toolchange` diff/re-pin)*, `webmcp_search_tools`, `webmcp_inspect_tool`, `webmcp_invoke_readonly_tool` *(pinned-only; legacy `"tool"` removed)* |
 | **Static Linting & Deterministic Evals** | `webmcp_lint_tools`, `webmcp_run_sales_eval` |
 | **Seller Surface & Authenticated Google A2A v1.0** | `webmcp_render_seller_surface`, `webmcp_agent_card`, `webmcp_a2a_rpc` *(DPoP / `x402` / AP2 witness-gated)* |
-| **Server-Sealed Behavioral-DP Negotiation (`v0.4.0`)** | `webmcp_negotiate_brief` *(`policy_profile_id`)*, `webmcp_negotiate_validate_move` *(`policy_profile_id`, stateful session)* |
-| **Gate-Verified Dinic KYA / ERC-8004 Reputation (`v0.4.0`)** | `webmcp_reputation_evaluate` *(gate-signed `{ settlement_receipt, attestation }` + Dinic max-flow)* |
+| **Server-Sealed Behavioral-DP Negotiation (`v0.5.0`)** | `webmcp_negotiate_brief` *(`policy_profile_id`)*, `webmcp_negotiate_validate_move` *(`policy_profile_id`, stateful session)* |
+| **Gate-Verified Dinic KYA / ERC-8004 Reputation (`v0.5.0`)** | `webmcp_reputation_evaluate` *(gate-signed `{ settlement_receipt, attestation }` + Dinic max-flow)* |
 | **Ed25519 Commerce Simulations** | `webmcp_run_commerce_simulation` (`b2b-rfp`, `hnp-restock`, `adversarial-defense`, `negotiated-reputation-trade`, `all`) |
 
 ### 3 `SEP-2640` MCP Skills (`skills/list` + `resources/*` + `prompts/*`)
@@ -262,7 +262,7 @@ google-chrome \
 
 | Symptom | Cause & Fix |
 | :--- | :--- |
-| `webmcp_doctor` returns `status: "binary_setup_required"` (`0.4.0-fallback`) | `${PLUGIN_ROOT}/bin/webmcp-gate[.exe]` is not staged yet. Copy the compiled release binary into `plugin/bin/` and populate its `sha256` & `sizeBytes` in `plugin/bin/webmcp-gate-manifest.json` (Step 2). |
+| `webmcp_doctor` returns `status: "binary_setup_required"` (`0.5.0-fallback`) | `${PLUGIN_ROOT}/bin/webmcp-gate[.exe]` is not staged yet. Copy the compiled release binary into `plugin/bin/` and populate its `sha256` & `sizeBytes` in `plugin/bin/webmcp-gate-manifest.json` (Step 2). |
 | Launcher exits with `Legacy unpinned WEBMCP_GATE_BIN is retired (RT-15)` | Remove `WEBMCP_GATE_BIN` from your environment / `mcp_config.json`; stage into `${PLUGIN_ROOT}/bin/` or set both `WEBMCP_GATE_PINNED_BINARY_PATH` and 64-hex `WEBMCP_GATE_EXPECTED_SHA256`. |
 | Launcher exits with `SHA-256 integrity verification FAILED` or `Refusing symbolic link` | The binary in `bin/` was rebuilt without updating `bin/webmcp-gate-manifest.json`, or a symlink/world-writable path (`0o022`) was detected. Re-run Step 2 to copy a regular file and refresh the manifest SHA-256. |
 | `webmcp_discover_tools` rejects every origin | `WEBMCP_GATE_ALLOWED_DOMAINS` is empty (fail-closed by design). Add your target canonical `https://` hostnames in `mcp_config.json`. |

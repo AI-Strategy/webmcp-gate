@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::attestation::{
-    Ed25519Identity, JwsArtifactTyp, JwsHeader, sha256_prefixed, verify_detached_jws_with_typ,
+    Ed25519Identity, JwsArtifactTyp, JwsHeader, sha256_prefixed,
+    verify_detached_jws_with_typ_and_kid,
 };
 use crate::error::WebMcpGateError;
 use crate::sanitizer::{reject_prompt_injection, reject_schema_unicode_and_controls};
@@ -360,18 +361,13 @@ impl SignedSkillManifestProvenance {
         }
 
         let _ = CanonicalHex64::parse_prefixed(&self.claims.digest, "sha256:")?;
-        let header = verify_detached_jws_with_typ(
+        let header = verify_detached_jws_with_typ_and_kid(
             &self.detached_jws,
             &self.claims,
             expected_vk_bytes,
             JwsArtifactTyp::McpSkillManifest,
+            &self.signer_kid,
         )?;
-        if header.kid != self.signer_kid {
-            return Err(WebMcpGateError::AttestationError(format!(
-                "skill manifest JWS header kid '{}' mismatches signer_kid '{}'",
-                header.kid, self.signer_kid
-            )));
-        }
 
         let actual_digest = sha256_prefixed(bundle.full_markdown.as_bytes());
         if self.claims.uri != bundle.uri

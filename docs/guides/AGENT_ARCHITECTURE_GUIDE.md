@@ -9,14 +9,14 @@
 
 Modern agentic commerce fails when a single generative LLM is asked to write prose, classify risk, calculate financial totals, and execute payments all inside one prompt loop. `webmcp-gate` solves this by cleanly separating four complementary layers:
 
-> **Core Mantra:** *The **Agent (LLM)** writes and plans. **Jev** decides fast structured triage. **`webmcp-gate` (Rust)** enforces deterministic rules and acts. **Lean 4** mathematically proves the invariants.*
+> **Core Mantra:** *The **Agent (LLM)** writes and plans. **Gemini Decision** decides fast structured triage. **`webmcp-gate` (Rust)** enforces deterministic rules and acts. **Lean 4** mathematically proves the invariants.*
 
 ```mermaid
 flowchart TB
     USER["Customer / Procurement User / Counterparty"] <-->|"Natural Language & Proposals"| AGENT["Layer 1: Sales Agent (LLM — System Two)<br/>Discovery, Comparison, Negotiation Prose, Planning"]
 
-    AGENT -->|"Structured State + Typed Questions"| JEV["Layer 2: Jev (System One Decision Model)<br/>Typed Verdicts, Risk/Quality Scores, Calibrated Confidence"]
-    JEV -->|"Typed Verdict + Confidence Band"| AGENT
+    AGENT -->|"Structured State + Typed Questions"| DECISION["Layer 2: Gemini Decision (System One Decision Model)<br/>Typed Verdicts, Risk/Quality Scores, Calibrated Confidence"]
+    DECISION -->|"Typed Verdict + Confidence Band"| AGENT
 
     AGENT -->|"MCP 2025-11-25 / Google A2A v1.0"| GATE["Layer 3: webmcp-gate (Pure-Rust Runtime Gate)<br/>PinnedToolRegistry + Zero-Raw-Secret Sanitizer + AP2 Triplet + HITL + WORM"]
     GATE -->|"PauseForHitl (input-required)"| HUMAN["Trusted Human Approval Surface<br/>(Ed25519 HitlApprovalTicket)"]
@@ -29,7 +29,7 @@ flowchart TB
 | Layer | Strength | Limitation | What It Owns |
 | :--- | :--- | :--- | :--- |
 | **1. Sales Agent (LLM)** | Language fluency, multi-step discovery, comparing complex RFPs, explaining trade-offs | Probabilistic; vulnerable to prompt injection, arithmetic slips, and formatting drift | Conversation, progressive tool exploration, drafting quotes/proposals, presenting HITL summaries |
-| **2. Jev (System One)** | Ultra-fast, low-cost typed decisions with calibrated probabilities | Probabilistic (calibrated, not a mathematical proof) | Intent routing, lead/RFP qualification, anomaly scoring, escalation band triage |
+| **2. Gemini Decision (System One)** | Ultra-fast, low-cost typed decisions with calibrated probabilities | Probabilistic (calibrated, not a mathematical proof) | Intent routing, lead/RFP qualification, anomaly scoring, escalation band triage |
 | **3. `webmcp-gate` (Rust)** | Deterministic fail-closed execution, cryptography, zero-panic integer math, memory safety | Cannot handle open-ended prose or fuzzy human intent | Origin allowlists, JCS+BLAKE3 rug-pull pinning, Zero-Raw-Secret scrubbing, AP2 mandates, HITL pause, `IdempotencyLedger`, WORM receipts |
 | **4. Lean 4** | Mathematical certainty across *all* possible inputs (`∀`) | Runs offline/in CI rather than at runtime latency | Proving spend-ceiling soundness, overflow-free math, non-downgrade monotonicity, and absorbing terminal states |
 
@@ -59,8 +59,8 @@ Instead of dumping every raw webpage JSON Schema into context:
    - Neutralizes Markdown image exfiltration beacons (`[BLOCKED_MARKDOWN_IMAGE ...]`) and active HTML tags (`<script>`, `<svg>`, `<iframe>`).
    - Validates outputs against Chrome 159+ `outputSchema` and wraps untrusted text in `<untrusted_webmcp_output>` spotlighting envelopes (with breakout tag escaping).
 
-### Step 4: Fast Triage with Jev (Optional System One Layer)
-Before drafting counter-offers or invoking stateful checkout tools, the agent passes structured state to **Jev** (see [`GEMINI_DECISION_INTEGRATION_GUIDE.md`](./GEMINI_DECISION_INTEGRATION_GUIDE.md)) to obtain calibrated typed verdicts:
+### Step 4: Fast Triage with Gemini Decision (Optional System One Layer)
+Before drafting counter-offers or invoking stateful checkout tools, the agent passes structured state to **Gemini Decision** (see [`GEMINI_DECISION_INTEGRATION_GUIDE.md`](./GEMINI_DECISION_INTEGRATION_GUIDE.md)) to obtain calibrated typed verdicts:
 - *Is this vendor quote consistent with historical market pricing?*
 - *Does the buyer's request contain custom legal/MSA language requiring human deal desk?*
 - *Which workflow route applies (`read_only_info`, `standard_quote`, `negotiation_counter`, `escalate_hitl`, `reject_spam`)?*

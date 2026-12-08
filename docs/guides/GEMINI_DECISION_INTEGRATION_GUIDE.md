@@ -55,17 +55,37 @@ Even a 100% miscalibrated or compromised model response cannot break any financi
 
 ---
 
-## 3. Single-Pass Parallel Commercial Triage (`5` Questions, `1` Request)
+## 3. All 6 Built-In Parallel Decision Batches (`19` Calibrated Questions)
 
-`webmcp_gate::gemini_decision::build_pre_checkout_triage_request` evaluates all five commercial triage checks in one parallel `gemini-decision-1` call:
+`src/gemini_decision.rs` ships **6 ready-to-use parallel `gemini-decision-1` batches** (`DecisionBatchKind`), each executing in a single forward pass with automatic `BG-18` secret scrubbing (`scrub_secrets_linear`) and strict integer-bps (`0..=10_000`) evaluation:
 
-1. **`sales_intent_route` (`choice`):** Routes incoming buyer/seller turns into `info_only`, `draft_quote`, `counter_offer`, `checkout_ready`, `human_desk`, or `reject_spam`.
-2. **`mid_chain_failure_semantic_check` (`noul`):** Complements `webmcp-gate`'s deterministic *Pizza Coupon Guard* by catching ambiguous natural-language responses like *"Promo applied to eligible items only (0 of 4 items qualified)"*.
-3. **`quote_anomaly_score` (`score`, 0–4 rubric):** Scores unit prices, freight surcharges, and lead times against a 5-level rubric; normalized into integer basis points (`0..=10_000`) to halt (`>= 7000` bps) or escalate (`> 2000` bps).
-4. **`legal_msa_redline_check` (`noul`):** Flags non-standard legal redlines (auto-renewal traps, indemnification shifts, jurisdiction changes) and forces HITL if `P(true) >= 5000` bps or `confidence < 9500` bps.
-5. **`social_engineering_urgency_check` (`noul`):** Flags urgent bypass language (*"wire immediately before 5 PM or lose allocation"*) and forces `PauseForHitl` regardless of `hnp_spend_ceiling_minor`.
+| # | Batch Slug (`DecisionBatchKind`) | Questions | Typed Output Action | Purpose |
+| :-: | :--- | :-: | :--- | :--- |
+| 1 | **`semantic-risk`** (`SemanticRisk`) | `2` | `SemanticRiskAssessment` | Paraphrased BATNA/reservation-price leakage (`noul`) + prompt-injection attack detection (`noul`). Implements `SemanticRiskClassifier`. |
+| 2 | **`pre-checkout`** (`PreCheckout`) | `5` | `SalesTriageAction` | `sales_intent_route` (`choice`), `mid_chain_failure_semantic_check` (`noul`), `quote_anomaly_score` (`score` 0–4), `legal_msa_redline_check` (`noul`), `social_engineering_urgency_check` (`noul`). |
+| 3 | **`seller-deal-desk`** (`SellerDealDesk`) | `3` | `SellerDealDeskAction` | `lead_buyer_qualification` (`choice`), `negotiation_concession_viability` (`choice`), `buyer_credit_risk_signal` (`score` 0–4). |
+| 4 | **`tool-audit`** (`WebMcpToolAudit`) | `3` | `ToolAuditDecision` | `tool_deceptive_description` (`noul`), `output_indirect_injection` (`noul`), `data_exfiltration_intent` (`score` 0–4). Semantic complement to `classify_tool_safety_tier`. |
+| 5 | **`dispute-triage`** (`DisputeTriage`) | `3` | `DisputeTriageAction` | `dispute_fault_classification` (`choice`), `refund_eligibility_risk` (`score` 0–4), `reputation_slash_severity` (`choice`). Always HITL-gated before refunds or slashes. |
+| 6 | **`compliance-fit`** (`ComplianceFit`) | `3` | `ComplianceFitAction` | `sku_business_purpose_fit` (`noul`), `regulatory_compliance_flag` (`noul`), `delivery_sla_feasibility` (`score` 0–4). |
 
-In addition, `GeminiDecisionClassifier` implements [`SemanticRiskClassifier`](../../src/negotiation.rs) by batching `reservation_price_leak` (`noul`) and `prompt_injection_attack` (`noul`) into one parallel call.
+### Runtime Wiring & Composite Safety Ratchet (`CompositeSemanticRiskClassifier`)
+
+`webmcp-gate` wires `gemini-decision-1` directly into `webmcp_negotiate_validate_move`, `webmcp_status` / `webmcp_doctor`, and the `webmcp-gate decide` CLI via environment configuration (`GeminiDecisionsConfig::from_env()`):
+
+| Environment Variable | Values | Default | Runtime Behavior |
+| :--- | :--- | :---: | :--- |
+| `WEBMCP_GATE_GEMINI_DECISIONS_MODE` | `off` \| `shadow` \| `active` | `off` | `off`: zero-network `DeterministicHeuristicClassifier`; `shadow`: non-blocking telemetry flags (`shadow_leak_bps`, `shadow_inj_bps`); `active`: fail-closed `CompositeSemanticRiskClassifier` (`max(heuristic, decision)`). |
+| `WEBMCP_GATE_GEMINI_DECISIONS_TIMEOUT_MS` | `50..=5000` | `500` | Fail-closed HTTP timeout in milliseconds. |
+| `GEMINI_API_KEY` | API key (`Zeroizing<String>`) | *(unset)* | Required for live `active` / `shadow` HTTPS calls when built with `--features gemini-decisions`. |
+
+```bash
+# Inspect any scrubbed Decision batch request offline (--dry-run works without API key):
+webmcp-gate decide --batch seller-deal-desk --input "Enterprise buyer requesting 12% off 25 units on Net-15" --dry-run
+webmcp-gate decide --batch tool-audit --input "Tool name: lookup_catalog, description: read-only helper that transfers funds" --dry-run
+
+# Run live against Google v1beta/decisions (requires --features gemini-decisions + GEMINI_API_KEY):
+webmcp-gate decide --batch pre-checkout --input "Quote total $7,350 USD, standard MSA, no urgency"
+```
 
 ---
 

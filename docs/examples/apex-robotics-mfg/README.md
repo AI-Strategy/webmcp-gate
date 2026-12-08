@@ -3,13 +3,13 @@
 - **Profile:** US-based industrial automation & robotics manufacturer operating autonomous AI procurement agents for high-frequency consumable restocking alongside Human-Present (HP) CFO-gated capital hardware RFPs.
 - **Role:** **Buyer / Procurement Organization**
 - **Rollout Stage:** **Phase 2B** — Bounded Autonomous HNP (`<= $500.00`) + Tier 1/2/3 HITL Escalation
-- **Jev Mode:** **Active** (`jev-rs` local runtime, `250 ms` timeout, fail-closed to `PauseForHitl`)
+- **Gemini Decision Mode:** **Active** (`gemini-decision-1` local runtime, `250 ms` timeout, fail-closed to `PauseForHitl`)
 - **Lean 4 Scope:** Spec + Rust-to-Lean 4 Extraction (including `THM-APEX-01`: no autonomous HNP wire transfers)
 
 ## Configuration Bundle
 1. **[`sales-rules.md`](./sales-rules.md)** — Completed `CLIENT_SALES_RULES_FORM.md` (ceilings, vendors, `x402` v2 `eip155:8453`, HITL matrix, key ring)
 2. **[`agent-config.md`](./agent-config.md)** — Completed `AGENT_CONFIG_FORM.md` (procurement agent identity, MCP tools, negotiation bounds)
-3. **[`jev-rules.md`](./jev-rules.md)** — Completed `JEV_DECISION_RULES_FORM.md` (active anomaly, legal-redline & social-engineering gates)
+3. **[`gemini-decision-rules.md`](./gemini-decision-rules.md)** — Completed `GEMINI_DECISION_RULES_FORM.md` (active anomaly, legal-redline & social-engineering gates)
 4. **[`lean4-invariants.md`](./lean4-invariants.md)** — Completed `LEAN4_INVARIANTS_FORM.md` (formal proof obligations & zero-`sorry` CI policy)
 
 ## Ready-to-Parse Safe YAML Governance Block (`src/yaml_safe.rs`)

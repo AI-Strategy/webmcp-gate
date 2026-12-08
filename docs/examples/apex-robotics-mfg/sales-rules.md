@@ -1,7 +1,7 @@
 # Client Deterministic Sales Rules — Apex Robotics Manufacturing Inc.
 
 - **Template Source:** [`docs/forms/CLIENT_SALES_RULES_FORM.md`](../../forms/CLIENT_SALES_RULES_FORM.md)
-- **Companion Bundle:** [`README.md`](./README.md) · [`agent-config.md`](./agent-config.md) · [`jev-rules.md`](./jev-rules.md) · [`lean4-invariants.md`](./lean4-invariants.md)
+- **Companion Bundle:** [`README.md`](./README.md) · [`agent-config.md`](./agent-config.md) · [`gemini-decision-rules.md`](./gemini-decision-rules.md) · [`lean4-invariants.md`](./lean4-invariants.md)
 
 ---
 
@@ -122,7 +122,7 @@
 | David Ortiz (Controller) | `controller@apexrobotics.example` | `Tier 2` | Apex Treasury Portal (HSM) | `apex-hitl-fin-2026` |
 | Marcus Chen (CFO) | `cfo@apexrobotics.example` | `Tier 3` | Hardware-Backed CFO Surface | `apex-hitl-cfo-2026` |
 
-- **Triggers:** All default triggers active + first-time vendor order + Jev `ForceHitlEscalation`.
+- **Triggers:** All default triggers active + first-time vendor order + Gemini Decision `ForceHitlEscalation`.
 - **Timeout Behavior:** Fail-closed `tasks/cancel` after 15 minutes (never auto-approve).
 - **Browser Declarative Forms:** `toolautosubmit` strictly forbidden on consequential forms.
 

@@ -549,3 +549,58 @@ fn stress_capacity_bounds_and_dos_eviction() -> Result<(), WebMcpGateError> {
     );
     Ok(())
 }
+
+// ============================================================================
+// TEST 4: Universal `additionalProperties: false` Across ALL 16 MCP Tools
+// ============================================================================
+
+#[test]
+fn stress_mcp_all_16_tools_reject_unknown_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mcp = McpChild::spawn_authenticated()?;
+    let list_resp = mcp.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 9000,
+        "method": "tools/list",
+        "params": {}
+    }))?;
+    let tools = list_resp
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .ok_or("missing result.tools array")?;
+    assert!(
+        tools.len() >= 15,
+        "expected at least 15 MCP tools, got {}",
+        tools.len()
+    );
+
+    let mut rejected = 0usize;
+    for (idx, tool) in tools.iter().enumerate() {
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("tool missing name")?;
+        let resp = mcp.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9100 + idx,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": {
+                    "caller_id": "operator_agent",
+                    "injected_unknown_field": 12345
+                }
+            }
+        }))?;
+        assert!(
+            is_mcp_error_without_structured_content(&resp),
+            "MCP tool '{name}' failed to reject unknown key 'injected_unknown_field': {resp}"
+        );
+        rejected += 1;
+    }
+
+    println!(
+        "MCP_ALL_TOOLS_ADDITIONAL_PROPS: rejected={rejected}/{}",
+        tools.len()
+    );
+    Ok(())
+}

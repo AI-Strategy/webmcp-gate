@@ -135,6 +135,34 @@ impl<'de> Deserialize<'de> for WebMcpToolName {
     }
 }
 
+/// Allocation-free byte predicate matching the exact [`PrincipalId`] / [`CompanyId`] grammar
+/// `^[a-z0-9][a-z0-9._:-]{0,127}$` (shared with Kani CBMC harnesses).
+#[must_use]
+pub(crate) fn is_valid_strict_lowercase_id_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_CANONICAL_ID_BYTES {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
+    })
+}
+
+/// Allocation-free single-byte canonical folding for [`CanonicalCallerId`] (shared with Kani CBMC).
+#[must_use]
+pub(crate) const fn fold_canonical_caller_byte(b: u8) -> Option<u8> {
+    if b.is_ascii_alphanumeric() {
+        Some(b.to_ascii_lowercase())
+    } else if matches!(b, b'_' | b'-' | b'.' | b':') {
+        Some(b'_')
+    } else {
+        None
+    }
+}
+
 fn validate_strict_lowercase_id(kind: &'static str, raw: &str) -> Result<(), WebMcpGateError> {
     if raw.is_empty() {
         return Err(WebMcpGateError::CanonicalIdentifierInvalid {
@@ -173,9 +201,7 @@ fn validate_strict_lowercase_id(kind: &'static str, raw: &str) -> Result<(), Web
                 .to_string(),
         });
     }
-    if !bytes[1..].iter().all(|&b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
-    }) {
+    if !is_valid_strict_lowercase_id_bytes(bytes) {
         return Err(WebMcpGateError::CanonicalIdentifierInvalid {
             kind: kind.to_string(),
             reason: "identifier must match ^[a-z0-9][a-z0-9._:-]{0,127}$".to_string(),
@@ -371,10 +397,8 @@ impl CanonicalCallerId {
 
         let mut folded = String::with_capacity(raw.len());
         for &b in bytes {
-            if b.is_ascii_alphanumeric() {
-                folded.push(char::from(b.to_ascii_lowercase()));
-            } else if matches!(b, b'_' | b'-' | b'.' | b':') {
-                folded.push('_');
+            if let Some(mapped) = fold_canonical_caller_byte(b) {
+                folded.push(char::from(mapped));
             } else {
                 return Err(WebMcpGateError::CanonicalIdentifierInvalid {
                     kind: "CanonicalCallerId".to_string(),
@@ -1123,6 +1147,40 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
         self.order.insert(seq, key.clone());
         self.entries.insert(key, (seq, expires_unix, value));
         None
+    }
+
+    /// Inserts or updates `(key, value)` at `now_unix`, pruning expired items first, and
+    /// **failing closed** with `CapacityExceeded` if the map is still full of unexpired entries
+    /// (preventing cross-tenant or same-tenant flood eviction of live anti-replay guards).
+    pub fn try_insert_no_live_eviction(
+        &mut self,
+        key: K,
+        value: V,
+        now_unix: u64,
+        container_name: &str,
+    ) -> Result<Option<V>, WebMcpGateError> {
+        self.prune_expired(now_unix);
+
+        let expires_unix = now_unix.saturating_add(self.ttl_secs);
+        let seq = self.next_seq();
+
+        if let Some((old_seq, _, old_val)) = self.entries.remove(&key) {
+            self.order.remove(&old_seq);
+            self.order.insert(seq, key.clone());
+            self.entries.insert(key, (seq, expires_unix, value));
+            return Ok(Some(old_val));
+        }
+
+        if self.entries.len() >= self.max_entries {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: container_name.to_string(),
+                limit: self.max_entries,
+            });
+        }
+
+        self.order.insert(seq, key.clone());
+        self.entries.insert(key, (seq, expires_unix, value));
+        Ok(None)
     }
 
     /// Read-only lookup at `now_unix`; returns `None` if `key` is absent or expired.

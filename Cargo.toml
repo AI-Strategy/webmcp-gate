@@ -31,13 +31,95 @@ members = [
 resolver = "3"
 
 [features]
-default = []
-gemini-decisions = ["dep:ureq"]
+default = ["full"]
+full = [
+    "core-verify",
+    "negotiation",
+    "producer",
+    "cdp",
+    "http-server",
+    "skills",
+    "evals",
+    "simulations",
+    "gemini-decision-core",
+]
+core-verify = ["unicode-guard"]
+unicode-guard = []
+negotiation = ["core-verify"]
+producer = ["core-verify"]
+cdp = ["core-verify"]
+http-server = ["core-verify", "producer"]
+skills = ["core-verify"]
+evals = ["core-verify"]
+simulations = ["core-verify", "evals", "negotiation", "producer"]
+gemini-decision-core = ["core-verify", "negotiation"]
+gemini-decisions = ["gemini-decision-core", "dep:ureq"]
+
+[[bin]]
+name = "webmcp-gate"
+path = "src/main.rs"
+required-features = ["full"]
+
+[[example]]
+name = "gemini_a2a_negotiator_demo"
+required-features = ["evals", "negotiation", "producer"]
+
+[[test]]
+name = "http_server_e2e"
+required-features = ["http-server"]
+
+[[test]]
+name = "a2a_commerce_integration"
+required-features = ["simulations"]
+
+[[test]]
+name = "a2a_stress_simulation_matrix"
+required-features = ["simulations"]
+
+[[test]]
+name = "mcp_negotiation_boundary_stress"
+required-features = ["negotiation"]
+
+[[test]]
+name = "negotiation_adaptive_redteam_stress"
+required-features = ["negotiation"]
+
+[[test]]
+name = "negotiation_agent_stress_suite"
+required-features = ["negotiation"]
+
+[[test]]
+name = "negotiation_kernel_proptest_fuzz"
+required-features = ["negotiation"]
+
+[[test]]
+name = "negotiation_reputation_sybil_stress"
+required-features = ["negotiation"]
+
+[[test]]
+name = "negotiation_reputation_integration"
+required-features = ["gemini-decision-core", "simulations"]
+
+[[test]]
+name = "webmcp_compliance_suite"
+required-features = ["cdp", "evals", "producer"]
+
+[[test]]
+name = "mcp_protocol_e2e"
+required-features = ["full"]
+
+[[test]]
+name = "security_regression_v040"
+required-features = ["full"]
+
+[[test]]
+name = "parser_proptest_fuzz"
+required-features = ["full"]
 
 [dependencies]
 base64 = "0.22"
 blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.2"
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -59,3 +141,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

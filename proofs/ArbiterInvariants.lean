@@ -1297,4 +1297,264 @@ theorem doa_fixed_list_deal_discount_never_downgrades_rt28
     classifyGrossProposalDoa samplePol 1000 55000 = .salesManager :=
   ⟨doa_gross_full_4tier_monotone pol d1 d2 _ _ hLe (Nat.le_refl _), rfl, rfl⟩
 
+/-!
+## Theorem 8: Stateful Negotiation Retry-Lockout & Cross-Round Cumulative Probe Cap (`RT-26`, `SOTA-08`)
+
+Maps 1:1 to `NegotiationArbiter::validate_and_sign_advisor_move_stateful` and
+`NegotiationSession::record_proposal` (`src/negotiation.rs`):
+- Every same-round probe (both `Ok` and `Err`) increments `roundRetryCount` until `record_proposal`
+  commits the round, preventing both interleaved `[reject, 0-bps safe]` resets and same-round
+  `Ok`-probing binary search.
+- Every rejected probe (`Err`) also increments monotonic `totalRejectedRetries` (never reset by
+  round commits), preventing slow multi-round BATNA binary-search probing.
+- Exceeding `MAX_ADVISOR_RETRIES_PER_ROUND` (`3`) or `MAX_SESSION_TOTAL_RETRIES` (`6`)
+  irreversibly locks the session into `SessionLifecycle::WalkedAway`.
+-/
+
+/-- Intra-round probe cap matching `MAX_ADVISOR_RETRIES_PER_ROUND` (`src/negotiation.rs`). -/
+abbrev MAX_ADVISOR_RETRIES_PER_ROUND : Nat := 3
+
+/-- Cross-round cumulative rejected-probe cap matching `MAX_SESSION_TOTAL_RETRIES` (`src/negotiation.rs`). -/
+abbrev MAX_SESSION_TOTAL_RETRIES : Nat := 6
+
+/-- Abstract retry-lockout state of `NegotiationSession` (`src/negotiation.rs`). -/
+structure RetryLockoutState where
+  roundRetryCount : Nat
+  totalRejectedRetries : Nat
+  locked : Bool
+  deriving DecidableEq, Repr
+
+/-- Exact transition on a single advisor probe (`probeOk = true` for `Ok`, `false` for `Err`). -/
+def stepRetryProbe (s : RetryLockoutState) (probeOk : Bool) : RetryLockoutState :=
+  if s.locked then
+    s
+  else
+    let nextRound := s.roundRetryCount + 1
+    let nextTotal := if probeOk then s.totalRejectedRetries else s.totalRejectedRetries + 1
+    let nextLocked :=
+      decide (nextRound > MAX_ADVISOR_RETRIES_PER_ROUND ∨ nextTotal > MAX_SESSION_TOTAL_RETRIES)
+    { roundRetryCount := nextRound, totalRejectedRetries := nextTotal, locked := nextLocked }
+
+/-- Exact transition on `NegotiationSession::record_proposal` advancing `current_round`. -/
+def stepCommitRound (s : RetryLockoutState) : RetryLockoutState :=
+  if s.locked then
+    s
+  else
+    { roundRetryCount := 0, totalRejectedRetries := s.totalRejectedRetries, locked := false }
+
+/-- **Theorem 8a (Retry-Lockout Absorbing Safety)**:
+    Once `s.locked = true`, neither `stepRetryProbe` nor `stepCommitRound` can ever unlock `s`. -/
+theorem retry_lockout_absorbing (s : RetryLockoutState) (probeOk : Bool)
+    (hLocked : s.locked = true) :
+    (stepRetryProbe s probeOk).locked = true ∧ (stepCommitRound s).locked = true := by
+  unfold stepRetryProbe stepCommitRound
+  simp [hLocked]
+
+/-- **Theorem 8b (Monotonic Cross-Round `totalRejectedRetries` Invariant)**:
+    Neither `stepRetryProbe` nor `stepCommitRound` can ever decrease `totalRejectedRetries`. -/
+theorem total_rejected_retries_monotone (s : RetryLockoutState) (probeOk : Bool) :
+    s.totalRejectedRetries ≤ (stepRetryProbe s probeOk).totalRejectedRetries ∧
+    s.totalRejectedRetries ≤ (stepCommitRound s).totalRejectedRetries := by
+  unfold stepRetryProbe stepCommitRound
+  cases hLock : s.locked with
+  | true => simp
+  | false =>
+    cases probeOk <;> simp
+
+/-- Helper: an unlocked probe strictly increments `roundRetryCount` by `1`. -/
+theorem stepRetryProbe_round_of_unlocked (s : RetryLockoutState) (p : Bool)
+    (h : s.locked = false) :
+    (stepRetryProbe s p).roundRetryCount = s.roundRetryCount + 1 := by
+  unfold stepRetryProbe; simp [h]
+
+/-- Helper: an unlocked probe with `roundRetryCount ≥ 3` locks the session. -/
+theorem stepRetryProbe_locks_of_round_ge_3 (s : RetryLockoutState) (p : Bool)
+    (h : s.locked = false) (hr : s.roundRetryCount ≥ 3) :
+    (stepRetryProbe s p).locked = true := by
+  unfold stepRetryProbe MAX_ADVISOR_RETRIES_PER_ROUND
+  simp only [h, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+  left
+  omega
+
+/-- **Theorem 8c (4 Same-Round Probes Unconditionally Lock — Zero Interleaved/Ok-Probe Bypass)**:
+    For ANY initial state `s` and ANY 4 boolean probe outcomes `(p1, p2, p3, p4)` on the same
+    round (including arbitrary `[Err, Ok, Err, Ok]` interleavings), the session is guaranteed to
+    be locked (`locked = true`) after the 4th probe. -/
+theorem same_round_four_probes_always_lock
+    (s : RetryLockoutState) (p1 p2 p3 p4 : Bool) :
+    let s1 := stepRetryProbe s p1
+    let s2 := stepRetryProbe s1 p2
+    let s3 := stepRetryProbe s2 p3
+    let s4 := stepRetryProbe s3 p4
+    s4.locked = true := by
+  dsimp only
+  cases h0 : s.locked with
+  | true =>
+    have h1 := (retry_lockout_absorbing s p1 h0).1
+    have h2 := (retry_lockout_absorbing _ p2 h1).1
+    have h3 := (retry_lockout_absorbing _ p3 h2).1
+    exact (retry_lockout_absorbing _ p4 h3).1
+  | false =>
+    cases h1 : (stepRetryProbe s p1).locked with
+    | true =>
+      have h2 := (retry_lockout_absorbing _ p2 h1).1
+      have h3 := (retry_lockout_absorbing _ p3 h2).1
+      exact (retry_lockout_absorbing _ p4 h3).1
+    | false =>
+      cases h2 : (stepRetryProbe (stepRetryProbe s p1) p2).locked with
+      | true =>
+        have h3 := (retry_lockout_absorbing _ p3 h2).1
+        exact (retry_lockout_absorbing _ p4 h3).1
+      | false =>
+        cases h3 : (stepRetryProbe (stepRetryProbe (stepRetryProbe s p1) p2) p3).locked with
+        | true =>
+          exact (retry_lockout_absorbing _ p4 h3).1
+        | false =>
+          have hr1 := stepRetryProbe_round_of_unlocked s p1 h0
+          have hr2 := stepRetryProbe_round_of_unlocked (stepRetryProbe s p1) p2 h1
+          have hr3 := stepRetryProbe_round_of_unlocked (stepRetryProbe (stepRetryProbe s p1) p2) p3 h2
+          exact stepRetryProbe_locks_of_round_ge_3 _ p4 h3 (by omega)
+
+/-- Action sequence for cross-round retry traces (`probe ok` or `commitRound`). -/
+inductive SessionRetryAction where
+  | probe (ok : Bool)
+  | commitRound
+  deriving DecidableEq, Repr
+
+/-- Executes a list of `SessionRetryAction`s from state `s`. -/
+def runRetryTrace (s : RetryLockoutState) : List SessionRetryAction → RetryLockoutState
+  | [] => s
+  | .probe ok :: rest => runRetryTrace (stepRetryProbe s ok) rest
+  | .commitRound :: rest => runRetryTrace (stepCommitRound s) rest
+
+/-- Counts rejected probes (`probe false`) in a `SessionRetryAction` trace. -/
+def countRejectedProbes : List SessionRetryAction → Nat
+  | [] => 0
+  | .probe false :: rest => 1 + countRejectedProbes rest
+  | _ :: rest => countRejectedProbes rest
+
+/-- Helper: if `s.locked = true`, `runRetryTrace s actions` stays permanently locked. -/
+theorem runRetryTrace_locked_absorbing (s : RetryLockoutState) (actions : List SessionRetryAction)
+    (hLocked : s.locked = true) :
+    (runRetryTrace s actions).locked = true := by
+  induction actions generalizing s with
+  | nil => exact hLocked
+  | cons act rest ih =>
+    cases act with
+    | probe ok =>
+      exact ih (stepRetryProbe s ok) (retry_lockout_absorbing s ok hLocked).1
+    | commitRound =>
+      exact ih (stepCommitRound s) (retry_lockout_absorbing s false hLocked).2
+
+/-- Helper: while unlocked, `totalRejectedRetries` grows by at least `countRejectedProbes actions`. -/
+theorem runRetryTrace_rejected_bound (s : RetryLockoutState) (actions : List SessionRetryAction) :
+    (runRetryTrace s actions).locked = true ∨
+      (runRetryTrace s actions).totalRejectedRetries ≥
+        s.totalRejectedRetries + countRejectedProbes actions := by
+  induction actions generalizing s with
+  | nil =>
+    right
+    simp [runRetryTrace, countRejectedProbes]
+  | cons act rest ih =>
+    cases hLock : s.locked with
+    | true =>
+      left
+      cases act with
+      | probe ok =>
+        exact runRetryTrace_locked_absorbing _ rest (retry_lockout_absorbing s ok hLock).1
+      | commitRound =>
+        exact runRetryTrace_locked_absorbing _ rest (retry_lockout_absorbing s false hLock).2
+    | false =>
+      cases act with
+      | commitRound =>
+        have hStep : (stepCommitRound s).totalRejectedRetries = s.totalRejectedRetries := by
+          unfold stepCommitRound; simp [hLock]
+        cases ih (stepCommitRound s) with
+        | inl hL => exact Or.inl hL
+        | inr hGe =>
+          right
+          simp only [runRetryTrace, countRejectedProbes]
+          omega
+      | probe ok =>
+        cases ok with
+        | true =>
+          have hStep : (stepRetryProbe s true).totalRejectedRetries = s.totalRejectedRetries := by
+            unfold stepRetryProbe; simp [hLock]
+          cases ih (stepRetryProbe s true) with
+          | inl hL => exact Or.inl hL
+          | inr hGe =>
+            right
+            simp only [runRetryTrace, countRejectedProbes]
+            omega
+        | false =>
+          have hStep : (stepRetryProbe s false).totalRejectedRetries = s.totalRejectedRetries + 1 := by
+            unfold stepRetryProbe; simp [hLock]
+          cases ih (stepRetryProbe s false) with
+          | inl hL => exact Or.inl hL
+          | inr hGe =>
+            right
+            simp only [runRetryTrace, countRejectedProbes]
+            omega
+
+/-- Helper: if `s.totalRejectedRetries > MAX_SESSION_TOTAL_RETRIES` is reached on an unlocked step,
+    the step itself sets `locked = true`; thus any state reachable from `totalRejectedRetries ≤ 6`
+    with `locked = false` satisfies `totalRejectedRetries ≤ 6`. -/
+theorem runRetryTrace_unlocked_bounded (s : RetryLockoutState) (actions : List SessionRetryAction)
+    (hInit : s.locked = true ∨ s.totalRejectedRetries ≤ MAX_SESSION_TOTAL_RETRIES) :
+    (runRetryTrace s actions).locked = true ∨
+      (runRetryTrace s actions).totalRejectedRetries ≤ MAX_SESSION_TOTAL_RETRIES := by
+  induction actions generalizing s with
+  | nil => exact hInit
+  | cons act rest ih =>
+    cases hLock : s.locked with
+    | true =>
+      left
+      cases act with
+      | probe ok =>
+        exact runRetryTrace_locked_absorbing _ rest (retry_lockout_absorbing s ok hLock).1
+      | commitRound =>
+        exact runRetryTrace_locked_absorbing _ rest (retry_lockout_absorbing s false hLock).2
+    | false =>
+      have hLe : s.totalRejectedRetries ≤ MAX_SESSION_TOTAL_RETRIES := by
+        cases hInit with
+        | inl h => rw [h] at hLock; cases hLock
+        | inr h => exact h
+      cases act with
+      | commitRound =>
+        apply ih (stepCommitRound s)
+        right
+        unfold stepCommitRound
+        simp [hLock, hLe]
+      | probe ok =>
+        apply ih (stepRetryProbe s ok)
+        unfold stepRetryProbe
+        simp only [hLock, Bool.false_eq_true, ↓reduceIte]
+        cases ok with
+        | true => right; simp [hLe]
+        | false =>
+          by_cases hGt : s.totalRejectedRetries + 1 > MAX_SESSION_TOTAL_RETRIES
+          · left; simp [hGt]
+          · right; simp; omega
+
+/-- **Theorem 8d (Cross-Round Cumulative Cap — 7 Rejected Probes Always Lock)**:
+    Starting from a fresh session (`roundRetryCount = 0, totalRejectedRetries = 0, locked = false`),
+    ANY cross-round trace containing at least `MAX_SESSION_TOTAL_RETRIES + 1` (`7`) rejected probes
+    — regardless of how many `commitRound` or `probe true` steps are interleaved — unconditionally
+    ends locked (`locked = true`). -/
+theorem cross_round_seven_rejected_probes_always_lock
+    (actions : List SessionRetryAction)
+    (hRej : countRejectedProbes actions ≥ MAX_SESSION_TOTAL_RETRIES + 1) :
+    (runRetryTrace { roundRetryCount := 0, totalRejectedRetries := 0, locked := false } actions).locked = true := by
+  let s0 : RetryLockoutState := { roundRetryCount := 0, totalRejectedRetries := 0, locked := false }
+  have hBound := runRetryTrace_rejected_bound s0 actions
+  have hCap := runRetryTrace_unlocked_bounded s0 actions (Or.inr (Nat.zero_le _))
+  cases hCap with
+  | inl hLocked => exact hLocked
+  | inr hLe =>
+    cases hBound with
+    | inl hLocked => exact hLocked
+    | inr hGe =>
+      change (runRetryTrace s0 actions).totalRejectedRetries ≥ 0 + countRejectedProbes actions at hGe
+      omega
+
 end WebMcpGate.ArbiterInvariants

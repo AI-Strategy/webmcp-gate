@@ -1,7 +1,7 @@
 # Client Deterministic Sales Rules — Solstice Cloud & Hardware Supply Corp.
 
 - **Template Source:** [`docs/forms/CLIENT_SALES_RULES_FORM.md`](../../forms/CLIENT_SALES_RULES_FORM.md)
-- **Companion Bundle:** [`README.md`](./README.md) · [`agent-config.md`](./agent-config.md) · [`jev-rules.md`](./jev-rules.md) · [`lean4-invariants.md`](./lean4-invariants.md)
+- **Companion Bundle:** [`README.md`](./README.md) · [`agent-config.md`](./agent-config.md) · [`gemini-decision-rules.md`](./gemini-decision-rules.md) · [`lean4-invariants.md`](./lean4-invariants.md)
 
 ---
 

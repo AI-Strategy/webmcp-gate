@@ -35,7 +35,7 @@ Teams adopt Lean 4 in two progressive stages:
 Compile the client's [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md) parameters (`SalesGatePolicy`, `DeclarativeSalesYamlPolicy`, `GovernanceYamlRules`, tiered approval thresholds) into a Lean 4 file and prove:
 - **No contradictory thresholds** (e.g., `max_autonomous_discount_bps ≤ manager_approval_discount_bps ≤ cfo_approval_discount_bps ≤ 10000`).
 - **Complete coverage** (every possible `(amount_minor, rail, category, human_present)` combination maps cleanly to an unambiguous `Authorized`, `PauseForHitl`, or `Reject` verdict).
-- **One-way safety ratchet** (Jev pre-triage can only escalate or block, never weaken a deterministic ceiling).
+- **One-way safety ratchet** (Gemini Decision pre-triage can only escalate or block, never weaken a deterministic ceiling).
 
 ### Level 2 — Rust-to-Lean 4 Code Verification (`Charon + Aeneas` or `Hax`)
 Translate pure-functional Rust decision modules directly into Lean 4 using modern Rust verification pipelines:
@@ -214,4 +214,4 @@ Formal verification is strongest when you are transparent about **what Lean 4 pr
 | Spend-ceiling non-exceedance & zero-mutation HITL escalation (`THM-CAP-01..03`) | Correctness of the Rust compiler (`rustc`), Lean 4 kernel, and extraction tool (`Charon`/`Aeneas`/`Hax`) |
 | Monotonic `UCP-E-000006` lock, non-downgrade `human_present`, and absorbing A2A terminal states | Physical security of KMS/HSM private keys and Trusted HITL Surface display integrity |
 | Idempotency / nonce uniqueness & client rulebook consistency (`THM-REPLAY-01`, `THM-YAML-01`) | Accuracy of external system wall-clock UTC time (`now_unix`) and network transport TLS |
-| One-way Jev safety ratchet (`THM-JEV-01`) | Jev's statistical calibration on unseen semantic inputs (monitored via Shadow Mode & ECE drift checks, never trusted to bypass Lean-proved ceilings) |
+| One-way Gemini Decision safety ratchet (`THM-DECISION-01`) | Gemini Decision's statistical calibration on unseen semantic inputs (monitored via Shadow Mode & ECE drift checks, never trusted to bypass Lean-proved ceilings) |

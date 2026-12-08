@@ -22,7 +22,7 @@
 - [x] `THM-VER-01` (`state_version` revocation)
 - [x] `THM-REPLAY-01` (`IdempotencyLedger` & nonce uniqueness)
 - [x] `THM-TIER-01` & `THM-TENANT-01` (Lying-hint immunity & `tenant_apex_robotics` isolation)
-- [x] `THM-JEV-01` (One-way Jev safety ratchet)
+- [x] `THM-DECISION-01` (One-way Gemini Decision safety ratchet)
 
 ## Section 4: Apex Custom Business Theorems (`P0 Blocker`)
 

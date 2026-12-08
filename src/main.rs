@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,13 +46,17 @@ use webmcp_gate::a2a::{
 };
 use webmcp_gate::attestation::{
     CheckpointedMerkleWormLog, Ed25519Identity, IdentityCustodyProvider, JwsArtifactTyp,
-    base64url_encode,
+    base64url_encode, verify_detached_jws_with_typ_and_kid,
 };
 use webmcp_gate::cdp::probe_loopback_cdp_browser;
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
     WebMcpLintIssue, canonical_a2a_seller_tool_surface, lint_webmcp_tool_surface,
     parse_chrome_evals_json, parse_lenient_webmcp_tools_json, run_builtin_a2a_sales_eval_suite,
+};
+use webmcp_gate::gemini_decision::{
+    DecisionBatchKind, GEMINI_DECISION_MODEL, GeminiDecisionsConfig, build_decision_batch_request,
+    resolve_runtime_semantic_classifier,
 };
 use webmcp_gate::http_server::{
     DEFAULT_HTTP_BIND_ADDR, DpopHeaderBundle, HttpServerConfig, LoopbackHttpBackend,
@@ -63,9 +67,9 @@ use webmcp_gate::jcs::{
 };
 use webmcp_gate::lean_cosigner::LeanSpecSidecar;
 use webmcp_gate::negotiation::{
-    BatnaEnvelope, DeterministicHeuristicClassifier, GeminiAdvisorMove, MultiAttributeUtilityModel,
-    NegotiationArbiter, NegotiationDecision, NegotiationProposal, NegotiationRole,
-    NegotiationSession, PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger,
+    BatnaEnvelope, GeminiAdvisorMove, MultiAttributeUtilityModel, NegotiationArbiter,
+    NegotiationDecision, NegotiationProposal, NegotiationRole, NegotiationSession,
+    PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger,
 };
 use webmcp_gate::policy::{
     PinnedToolRegistry, ProjectedWebMcpTool, ToolSearchDetailLevel, WebMcpCapabilityToken,
@@ -107,6 +111,7 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_SELLER_ORIGIN: &str = "https://seller.webmcp-gate.example";
 const DEFAULT_A2A_ENDPOINT_URL: &str = "https://seller.webmcp-gate.example/a2a/v1/rpc";
+#[cfg(test)]
 const MCP_DEFAULT_NOW_UNIX: u64 = 1_790_000_000;
 const MAX_MCP_NEGOTIATION_SESSIONS: usize = 1_024;
 const MCP_NEGOTIATION_SESSION_TTL_SECS: u64 = 86_400;
@@ -123,6 +128,7 @@ const PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS: &[&str] = &[
     "max_rounds",
     "list_unit_price_minor",
     "counterparty_offer",
+    "now_unix",
 ];
 
 const PURGED_MCP_REPUTATION_OVERRIDE_KEYS: &[&str] = &[
@@ -514,6 +520,21 @@ struct McpSessionState {
     reputation_ledger: ReputationLedger,
     reputation_policy: ReputationTrustPolicy,
     negotiated_protocol_version: &'static str,
+    now_unix_override: Option<u64>,
+}
+
+fn current_server_now_unix(session: &McpSessionState) -> Result<u64, WebMcpGateError> {
+    if let Some(ts) = session.now_unix_override {
+        return Ok(ts);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| {
+            WebMcpGateError::AttestationError(format!(
+                "system clock precedes UNIX_EPOCH (fail-closed): {e}"
+            ))
+        })
 }
 
 impl McpSessionState {
@@ -616,7 +637,7 @@ impl McpSessionState {
             trusted_gate_verifying_keys,
             authenticated_caller,
             client_supports_elicitation: false,
-            registry: PinnedToolRegistry::new(),
+            registry: PinnedToolRegistry::try_new_csprng()?,
             a2a_store: A2aTaskStore::new(),
             sales_policy,
             idempotency_ledger: IdempotencyLedger::new(),
@@ -632,6 +653,7 @@ impl McpSessionState {
             reputation_ledger,
             reputation_policy: ReputationTrustPolicy::default(),
             negotiated_protocol_version: SUPPORTED_MCP_PROTOCOL_VERSIONS[0],
+            now_unix_override: None,
         })
     }
 
@@ -698,7 +720,7 @@ fn load_policy_from_env() -> Result<WebMcpGatePolicy, WebMcpGateError> {
 
 fn print_usage() {
     println!(
-        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (W3C WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor [--probe-cdp]                        Verify loopback CDP policy, forbidden ports, allowlist, and optional read-only live CDP probe\n  lint [--tools <file>]                       Audit a WebMCP tool surface (lenient W3C annotation parsing; defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  --help                                      Print this help message"
+        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (W3C WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor [--probe-cdp]                        Verify loopback CDP policy, forbidden ports, allowlist, and optional read-only live CDP probe\n  lint [--tools <file>]                       Audit a WebMCP tool surface (lenient W3C annotation parsing; defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  decide --batch <semantic-risk|pre-checkout|seller-deal-desk|tool-audit|dispute-triage|compliance-fit> --input <text> [--dry-run]\n                                              Build (--dry-run) or execute a scrubbed Google gemini-decision-1 System-1 decision batch\n  --help                                      Print this help message"
     );
 }
 
@@ -708,6 +730,9 @@ fn build_status_payload(
     a2a_task_count: usize,
 ) -> Value {
     let endpoint_check = policy.validate_cdp_endpoint();
+    let decision_cfg = GeminiDecisionsConfig::from_env();
+    let supported_decision_batches: Vec<&str> =
+        DecisionBatchKind::ALL.iter().map(|k| k.slug()).collect();
     json!({
         "service": "webmcp-gate",
         "version": env!("CARGO_PKG_VERSION"),
@@ -729,7 +754,15 @@ fn build_status_payload(
         "pinned_tool_count": pinned_tool_count,
         "a2a_task_count": a2a_task_count,
         "forbidden_callers_enforced": true,
-        "forbidden_callers_count": policy.forbidden_callers.len()
+        "forbidden_callers_count": policy.forbidden_callers.len(),
+        "gemini_decisions": {
+            "model": GEMINI_DECISION_MODEL,
+            "mode": decision_cfg.mode.as_str(),
+            "timeout_ms": decision_cfg.timeout_ms,
+            "http_transport_compiled": cfg!(feature = "gemini-decisions"),
+            "api_key_configured": std::env::var("GEMINI_API_KEY").is_ok_and(|k| !k.trim().is_empty()),
+            "supported_batches": supported_decision_batches
+        }
     })
 }
 
@@ -1099,7 +1132,19 @@ fn build_mcp_tools_list() -> Value {
                         },
                         "allow_approved_repin": {
                             "type": "boolean",
-                            "description": "When true, atomically replaces the origin's pinned tools and increments nav_epoch (invalidating prior capability tokens); when false (default), any added/removed/modified tool fails closed with ToolRugPullDetected."
+                            "description": "When true (requires a valid operator-signed repin_approval_jws and repin_approval_expires_at_unix), atomically replaces the origin's pinned tools and increments nav_epoch; when false (default), any added/removed/modified tool fails closed with ToolRugPullDetected."
+                        },
+                        "repin_approval_jws": {
+                            "type": "string",
+                            "description": "Detached Ed25519 JWS signed by a host-trusted gate/operator key (WEBMCP_GATE_TRUSTED_GATE_VKS) binding (origin, previousEpoch, surfaceDigestBlake3, expiresAtUnix); required whenever allow_approved_repin is true."
+                        },
+                        "repin_approval_expires_at_unix": {
+                            "type": "integer",
+                            "description": "Unix expiry timestamp bound inside repin_approval_jws (must be within (now_unix, now_unix + 3600]); required whenever allow_approved_repin is true."
+                        },
+                        "repin_approval_kid": {
+                            "type": "string",
+                            "description": "Key ID (kid) of the host-trusted gate/operator verifying key that signed repin_approval_jws; required whenever allow_approved_repin is true."
                         }
                     },
                     "required": ["caller_id", "origin", "tools"],
@@ -1405,10 +1450,6 @@ fn build_mcp_tools_list() -> Value {
                             "type": "string",
                             "description": "Optional comma-separated X-A2A-Extensions header value (e.g. UCP-E-000006 AP2 Mandate URI)."
                         },
-                        "now_unix": {
-                            "type": "integer",
-                            "description": "Optional Unix timestamp for signature and expiry evaluation."
-                        },
                         "request": {
                             "type": "object",
                             "description": "Complete Google A2A v1.0 JSON-RPC 2.0 request envelope (jsonrpc, id, method, params)."
@@ -1558,10 +1599,6 @@ fn build_mcp_tools_list() -> Value {
                         "counterparty_rationale": {
                             "type": "string",
                             "description": "Optional standalone counterparty rationale text sanitized through the OWASP ASI07 firewall."
-                        },
-                        "now_unix": {
-                            "type": "integer",
-                            "description": "Optional Unix timestamp for proposal expiry checks."
                         }
                     },
                     "required": ["negotiation_id", "policy_profile_id"],
@@ -1624,10 +1661,6 @@ fn build_mcp_tools_list() -> Value {
                         "advisor_move": {
                             "type": "object",
                             "description": "Structured GeminiAdvisorMove ({ action, proposedParameters, rationale }) to validate and sign."
-                        },
-                        "now_unix": {
-                            "type": "integer",
-                            "description": "Optional Unix timestamp for signing and proposal expiry."
                         }
                     },
                     "required": ["negotiation_id", "policy_profile_id", "advisor_move"],
@@ -2114,6 +2147,7 @@ fn validate_optional_mcp_caller(
 /// 4. When `policy.forbidden_callers` is non-empty (and no host-attested principal is bound),
 ///    requires an explicit valid non-forbidden `caller_id` across every tool.
 fn enforce_universal_mcp_caller_gate(
+    tool_name: &str,
     args: &Value,
     policy: &WebMcpGatePolicy,
     session: &McpSessionState,
@@ -2138,7 +2172,7 @@ fn enforce_universal_mcp_caller_gate(
         }
     };
 
-    if let Some(raw_agent_val) = args.get("agent_id")
+    let supplied_agent = if let Some(raw_agent_val) = args.get("agent_id")
         && !raw_agent_val.is_null()
     {
         let Some(raw_agent) = raw_agent_val.as_str() else {
@@ -2152,7 +2186,10 @@ fn enforce_universal_mcp_caller_gate(
                 caller_id: raw_agent.to_string(),
             });
         }
-    }
+        Some((raw_agent, agent_canon))
+    } else {
+        None
+    };
 
     if let Some(ref host_principal) = session.authenticated_caller {
         if forbidden_set.contains(&host_principal.canonical) {
@@ -2166,6 +2203,22 @@ fn enforce_universal_mcp_caller_gate(
             return Err(WebMcpGateError::ForbiddenCaller {
                 caller_id: format!(
                     "{raw_supplied} (mismatched host-attested WEBMCP_GATE_AUTHENTICATED_CALLER '{}')",
+                    host_principal.raw
+                ),
+            });
+        }
+        // On negotiation tools, `agent_id` identifies the acting negotiator (keying retry lockouts
+        // and scoped Ed25519 derivation); bind it strictly to `WEBMCP_GATE_AUTHENTICATED_CALLER`
+        // so an authenticated caller cannot rotate `agent_id` to evade lockouts or spoof keys.
+        if matches!(
+            tool_name,
+            "webmcp_negotiate_brief" | "webmcp_negotiate_validate_move"
+        ) && let Some((raw_agent, ref agent_canon)) = supplied_agent
+            && agent_canon != &host_principal.canonical
+        {
+            return Err(WebMcpGateError::ForbiddenCaller {
+                caller_id: format!(
+                    "{raw_agent} (negotiation agent_id mismatched host-attested WEBMCP_GATE_AUTHENTICATED_CALLER '{}')",
                     host_principal.raw
                 ),
             });
@@ -2276,43 +2329,66 @@ fn verify_and_record_counterparty_proposal(
     Ok(cp)
 }
 
-const ALLOWED_MCP_NEGOTIATE_BRIEF_KEYS: &[&str] = &[
-    "caller_id",
-    "negotiation_id",
-    "policy_profile_id",
-    "role",
-    "agent_id",
-    "sku",
-    "counterparty_proposal",
-    "counterparty_rationale",
-    "now_unix",
-];
+fn mcp_tool_allowed_keys_registry() -> &'static BTreeMap<String, BTreeSet<String>> {
+    static REGISTRY: std::sync::OnceLock<BTreeMap<String, BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        let list = build_mcp_tools_list();
+        if let Some(tools) = list.get("tools").and_then(Value::as_array) {
+            for tool in tools {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    let mut keys = BTreeSet::new();
+                    if let Some(props) = tool
+                        .pointer("/inputSchema/properties")
+                        .and_then(Value::as_object)
+                    {
+                        for key in props.keys() {
+                            keys.insert(key.clone());
+                        }
+                    }
+                    map.insert(name.to_string(), keys);
+                }
+            }
+        }
+        map
+    })
+}
 
-const ALLOWED_MCP_NEGOTIATE_VALIDATE_MOVE_KEYS: &[&str] = &[
-    "caller_id",
-    "negotiation_id",
-    "policy_profile_id",
-    "role",
-    "agent_id",
-    "sku",
-    "counterparty_proposal",
-    "advisor_move",
-    "now_unix",
-];
-
-fn reject_unknown_tool_keys(
-    args: &Value,
-    allowed_keys: &[&str],
+fn enforce_universal_mcp_additional_properties(
     tool_name: &str,
+    args: &Value,
 ) -> Result<(), WebMcpGateError> {
+    match tool_name {
+        "webmcp_negotiate_brief" | "webmcp_negotiate_validate_move" => {
+            reject_purged_override_keys(args, PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS, tool_name)?;
+        }
+        "webmcp_reputation_evaluate" => {
+            reject_purged_override_keys(args, PURGED_MCP_REPUTATION_OVERRIDE_KEYS, tool_name)?;
+        }
+        "webmcp_repin_origin" => {
+            reject_purged_override_keys(args, PURGED_MCP_REPIN_OVERRIDE_KEYS, tool_name)?;
+        }
+        _ => {}
+    }
+
+    let Some(allowed_keys) = mcp_tool_allowed_keys_registry().get(tool_name) else {
+        return Err(WebMcpGateError::InvalidJson(format!(
+            "unknown MCP tool '{tool_name}'"
+        )));
+    };
     if let Some(obj) = args.as_object() {
         for key in obj.keys() {
-            if !allowed_keys.contains(&key.as_str()) {
+            if !allowed_keys.contains(key) {
                 return Err(WebMcpGateError::InvalidJson(format!(
                     "unknown argument key '{key}' rejected on '{tool_name}' (additionalProperties: false)"
                 )));
             }
         }
+    } else if !args.is_null() {
+        return Err(WebMcpGateError::InvalidJson(format!(
+            "arguments for '{tool_name}' must be a JSON object"
+        )));
     }
     Ok(())
 }
@@ -2325,11 +2401,6 @@ fn handle_negotiate_brief(
     reject_purged_override_keys(
         args,
         PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS,
-        "webmcp_negotiate_brief",
-    )?;
-    reject_unknown_tool_keys(
-        args,
-        ALLOWED_MCP_NEGOTIATE_BRIEF_KEYS,
         "webmcp_negotiate_brief",
     )?;
     let _ = validate_optional_mcp_caller(args, policy)?;
@@ -2347,10 +2418,7 @@ fn handle_negotiate_brief(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("negotiator-agent");
     let agent_principal = PrincipalId::parse(agent_raw)?;
-    let now_unix = args
-        .get("now_unix")
-        .and_then(Value::as_u64)
-        .unwrap_or(MCP_DEFAULT_NOW_UNIX);
+    let now_unix = current_server_now_unix(mcp_session)?;
 
     let profile = resolve_sealed_profile(args, mcp_session)?.clone();
     let mut batna = profile.batna.clone();
@@ -2458,11 +2526,6 @@ fn handle_negotiate_validate_move(
         PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS,
         "webmcp_negotiate_validate_move",
     )?;
-    reject_unknown_tool_keys(
-        args,
-        ALLOWED_MCP_NEGOTIATE_VALIDATE_MOVE_KEYS,
-        "webmcp_negotiate_validate_move",
-    )?;
     let _ = validate_optional_mcp_caller(args, policy)?;
 
     let negotiation_id = args
@@ -2478,10 +2541,7 @@ fn handle_negotiate_validate_move(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("negotiator-agent");
     let agent_principal = PrincipalId::parse(agent_raw)?;
-    let now_unix = args
-        .get("now_unix")
-        .and_then(Value::as_u64)
-        .unwrap_or(MCP_DEFAULT_NOW_UNIX);
+    let now_unix = current_server_now_unix(mcp_session)?;
 
     let advisor_move: GeminiAdvisorMove =
         serde_json::from_value(args.get("advisor_move").cloned().ok_or_else(|| {
@@ -2574,12 +2634,14 @@ fn handle_negotiate_validate_move(
     let signer = mcp_session
         .custody
         .derive_scoped_identity("webmcp-gate.mcp.negotiator.v0.4", &agent_principal)?;
+    let decision_cfg = GeminiDecisionsConfig::from_env();
+    let runtime_classifier = resolve_runtime_semantic_classifier(&decision_cfg)?;
     let decision = match arbiter.validate_and_sign_advisor_move_stateful(
         &mut neg_session,
         &advisor_move,
         &signer,
         now_unix,
-        Some(&DeterministicHeuristicClassifier),
+        Some(runtime_classifier.as_ref()),
     ) {
         Ok(dec) => dec,
         Err(err) => {
@@ -2811,7 +2873,8 @@ fn dispatch_mcp_tool(
     }
 
     // RT-34 & SOTA-07: Single top choke-point enforced across ALL 16 MCP tools!
-    let effective_caller = enforce_universal_mcp_caller_gate(args, policy, session)?;
+    let effective_caller = enforce_universal_mcp_caller_gate(tool_name, args, policy, session)?;
+    enforce_universal_mcp_additional_properties(tool_name, args)?;
 
     match tool_name {
         "webmcp_status" | "webmcp_doctor" => Ok(build_status_payload(
@@ -2859,6 +2922,73 @@ fn dispatch_mcp_tool(
                 .get("allow_approved_repin")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if allow_approved_repin {
+                // H-2: Never trust a self-asserted `allow_approved_repin: true` boolean from an
+                // untrusted MCP caller. Require a host-trusted Ed25519 detached JWS binding
+                // `(origin, previousEpoch, surfaceDigestBlake3, expiresAtUnix)`.
+                let approval_jws = args
+                    .get("repin_approval_jws")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        WebMcpGateError::AttestationError(
+                            "allow_approved_repin=true requires operator-signed 'repin_approval_jws' (fail-closed)"
+                                .to_string(),
+                        )
+                    })?;
+                let approval_kid = args
+                    .get("repin_approval_kid")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        WebMcpGateError::AttestationError(
+                            "allow_approved_repin=true requires 'repin_approval_kid' (fail-closed)"
+                                .to_string(),
+                        )
+                    })?;
+                let expires_at_unix = args
+                    .get("repin_approval_expires_at_unix")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        WebMcpGateError::AttestationError(
+                            "allow_approved_repin=true requires 'repin_approval_expires_at_unix' (fail-closed)"
+                                .to_string(),
+                        )
+                    })?;
+                let now_unix = current_server_now_unix(session)?;
+                if expires_at_unix <= now_unix || expires_at_unix.saturating_sub(now_unix) > 3_600 {
+                    return Err(WebMcpGateError::AttestationError(format!(
+                        "repin_approval_expires_at_unix ({expires_at_unix}) must be within ({now_unix}, {}]",
+                        now_unix.saturating_add(3_600)
+                    )));
+                }
+                let expected_vk = session
+                    .trusted_gate_verifying_keys
+                    .get(approval_kid)
+                    .ok_or_else(|| {
+                        WebMcpGateError::AttestationError(format!(
+                            "untrusted repin_approval_kid '{approval_kid}' (not in trusted_gate_verifying_keys)"
+                        ))
+                    })?;
+                let canonical_origin =
+                    webmcp_gate::types::CanonicalOrigin::parse_with_policy(origin, policy)?;
+                let prev_epoch = session.registry.navigation_epoch(&canonical_origin);
+                let surface_digest = webmcp_gate::jcs::jcs_blake3_hex(&tools)?;
+                let expected_claims = json!({
+                    "action": "webmcp_repin_origin",
+                    "origin": canonical_origin.as_str(),
+                    "previousEpoch": prev_epoch,
+                    "surfaceDigestBlake3": surface_digest,
+                    "expiresAtUnix": expires_at_unix,
+                });
+                let _ = verify_detached_jws_with_typ_and_kid(
+                    approval_jws,
+                    &expected_claims,
+                    expected_vk,
+                    JwsArtifactTyp::WebMcpAuditReceipt,
+                    approval_kid,
+                )?;
+            }
             let diff = session.registry.diff_and_repin_origin(
                 origin,
                 &tools,
@@ -3084,10 +3214,13 @@ fn dispatch_mcp_tool(
                 WebMcpGateError::InvalidJson("missing 'request' JSON-RPC 2.0 object".to_string())
             })?;
             validate_strict_ijson_value(a2a_req, MAX_JCS_DEPTH)?;
-            let now_unix = args
-                .get("now_unix")
-                .and_then(Value::as_u64)
-                .unwrap_or(MCP_DEFAULT_NOW_UNIX);
+            if args.get("now_unix").is_some() {
+                return Err(WebMcpGateError::InvalidJson(
+                    "caller-supplied 'now_unix' is forbidden on 'webmcp_a2a_rpc'; server clock is authoritative"
+                        .to_string(),
+                ));
+            }
+            let now_unix = current_server_now_unix(session)?;
             let ext_header = args.get("extension_header").and_then(Value::as_str);
 
             let card = build_seller_sales_agent_card(
@@ -3240,10 +3373,10 @@ fn handle_mcp_request(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match enforce_universal_mcp_caller_gate(&args, policy, session) {
+            match enforce_universal_mcp_caller_gate("prompts/get", &args, policy, session) {
                 Ok(Some(bound_caller)) => {
                     if let Some(obj) = args.as_object_mut()
-                        && !obj.contains_key("caller_id")
+                        && obj.get("caller_id").is_none_or(Value::is_null)
                     {
                         obj.insert("caller_id".to_string(), Value::String(bound_caller));
                     }
@@ -3724,6 +3857,115 @@ fn run_serve_cli(args: &[String]) -> i32 {
     }
 }
 
+fn run_decide_cli(args: &[String]) -> i32 {
+    let mut batch_raw: Option<String> = None;
+    let mut input_raw: Option<String> = None;
+    let mut dry_run = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                return 0;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                idx += 1;
+            }
+            "--batch" => {
+                if let Some(val) = args.get(idx + 1) {
+                    batch_raw = Some(val.clone());
+                    idx += 2;
+                } else {
+                    eprintln!("Error: --batch requires a value");
+                    return 2;
+                }
+            }
+            "--input" => {
+                if let Some(val) = args.get(idx + 1) {
+                    input_raw = Some(val.clone());
+                    idx += 2;
+                } else {
+                    eprintln!("Error: --input requires a value");
+                    return 2;
+                }
+            }
+            other => {
+                eprintln!("Error: unknown flag '{other}' for 'decide'");
+                return 2;
+            }
+        }
+    }
+
+    let batch_str = batch_raw.unwrap_or_else(|| "pre-checkout".to_string());
+    let batch = match DecisionBatchKind::parse_slug(&batch_str) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return 2;
+        }
+    };
+    let input_text = match input_raw {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => {
+            eprintln!("Error: --input <text> is required for 'decide'");
+            return 2;
+        }
+    };
+
+    if dry_run {
+        let req = build_decision_batch_request(batch, &input_text);
+        if let Ok(val) = serde_json::to_value(&req) {
+            print_pretty_json(&json!({
+                "mode": "dry_run",
+                "batch": batch.slug(),
+                "question_count": req.questions.len(),
+                "scrubbed_request": val
+            }));
+            return 0;
+        }
+        eprintln!("Error: failed to serialize CreateDecisionRequest");
+        return 1;
+    }
+
+    #[cfg(feature = "gemini-decisions")]
+    {
+        let cfg = GeminiDecisionsConfig::from_env();
+        let transport = match webmcp_gate::gemini_decision::GeminiDecisionsHttpTransport::from_env()
+        {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return 1;
+            }
+        };
+        let clf = webmcp_gate::gemini_decision::GeminiDecisionClassifier::new(transport)
+            .with_timeout(cfg.timeout());
+        match clf.evaluate_batch(batch, &input_text) {
+            Ok(outcome) => {
+                if let Ok(val) = serde_json::to_value(&outcome) {
+                    print_pretty_json(&val);
+                    return 0;
+                }
+                eprintln!("Error: failed to serialize DecisionBatchOutcome");
+                1
+            }
+            Err(err) => {
+                eprintln!("Error (fail-closed): {err}");
+                1
+            }
+        }
+    }
+    #[cfg(not(feature = "gemini-decisions"))]
+    {
+        eprintln!(
+            "Error: live 'decide' execution requires compiling with '--features gemini-decisions' and setting GEMINI_API_KEY (or pass --dry-run to inspect the scrubbed request)."
+        );
+        1
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("--help");
@@ -3750,6 +3992,7 @@ fn main() {
             }
         }
         "simulate" => run_simulate_cli(rest),
+        "decide" => run_decide_cli(rest),
         _ => {
             print_usage();
             0

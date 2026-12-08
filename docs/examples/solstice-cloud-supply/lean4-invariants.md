@@ -18,7 +18,7 @@
 - [x] `THM-LOCK-01` (`UCP-E-000006` monotonic session security lock)
 - [x] `THM-VER-01` & `THM-REPLAY-01` (`state_version` + `IdempotencyLedger` uniqueness)
 - [x] `THM-TIER-01` (Lying `readOnlyHint` immunity)
-- [x] `THM-JEV-01` (One-way Jev safety ratchet)
+- [x] `THM-DECISION-01` (One-way Gemini Decision safety ratchet)
 
 ## Section 4: Solstice Custom Business Theorems (`P0 Blocker`)
 

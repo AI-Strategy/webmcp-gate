@@ -53,7 +53,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release -p webmcp-gate --target ${{ matrix.target }}
+        run: cargo build --release --locked -p webmcp-gate --target ${{ matrix.target }}
 
       - name: Stage binary, archive & per-target metadata
         shell: bash
@@ -116,7 +116,7 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Generate webmcp-gate-manifest.json and SHA256SUMS.txt
+      - name: Generate webmcp-gate-manifest.json
         shell: bash
         run: |
           mkdir -p release-assets
@@ -145,7 +145,22 @@ jobs:
             );
           '
 
-          (cd release-assets && sha256sum webmcp-gate-*.tar.gz webmcp-gate-*.zip webmcp-gate-manifest.json > SHA256SUMS.txt)
+      - name: Sign webmcp-gate-manifest.json with Ed25519 (when release signing key secret is configured)
+        shell: bash
+        env:
+          WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM: ${{ secrets.WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          if [ -n "${WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM:-}" ]; then
+            node scripts/sign_release_manifest.mjs --manifest release-assets/webmcp-gate-manifest.json
+            node scripts/sign_release_manifest.mjs --manifest release-assets/webmcp-gate-manifest.json --verify-only
+          else
+            echo "WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM secret not configured; skipping Ed25519 manifest signing."
+          fi
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd release-assets && sha256sum webmcp-gate-*.tar.gz webmcp-gate-*.zip webmcp-gate-manifest.json* > SHA256SUMS.txt)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -154,5 +169,5 @@ jobs:
           files: |
             release-assets/webmcp-gate-*.tar.gz
             release-assets/webmcp-gate-*.zip
-            release-assets/webmcp-gate-manifest.json
+            release-assets/webmcp-gate-manifest.json*
             release-assets/SHA256SUMS.txt

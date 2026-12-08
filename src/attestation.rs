@@ -380,6 +380,27 @@ impl Ed25519Identity {
         payload: &T,
         typ: &str,
     ) -> Result<String, WebMcpGateError> {
+        let (jws, _) = self.sign_detached_jws_with_typ_raw(payload, typ)?;
+        Ok(jws)
+    }
+
+    /// Signs `payload` (canonicalized via RFC 8785 JCS) with `artifact_typ` and returns
+    /// `(detached_jws, payload_jcs_sha256_hex)` in a single canonicalization pass.
+    pub(crate) fn sign_detached_jws_typed_and_hash<T: Serialize + ?Sized>(
+        &self,
+        payload: &T,
+        artifact_typ: JwsArtifactTyp,
+    ) -> Result<(String, String), WebMcpGateError> {
+        let (jws, payload_jcs) =
+            self.sign_detached_jws_with_typ_raw(payload, artifact_typ.as_str())?;
+        Ok((jws, hex::encode(Sha256::digest(&payload_jcs))))
+    }
+
+    fn sign_detached_jws_with_typ_raw<T: Serialize + ?Sized>(
+        &self,
+        payload: &T,
+        typ: &str,
+    ) -> Result<(String, Vec<u8>), WebMcpGateError> {
         if self.kid.trim().is_empty() {
             return Err(WebMcpGateError::AttestationError(
                 "JWS signer kid must not be empty".to_string(),
@@ -404,7 +425,7 @@ impl Ed25519Identity {
 
         let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
         let b64_sig = base64url_encode(&signature.to_bytes());
-        Ok(format!("{b64_header}..{b64_sig}"))
+        Ok((format!("{b64_header}..{b64_sig}"), payload_jcs))
     }
 }
 
@@ -549,6 +570,60 @@ impl IdentityCustodyProvider {
     }
 }
 
+/// Splits a 3-segment compact or detached JWS (`<hdr>.<mid>.<sig>`), enforcing that header and
+/// signature segments are non-empty.
+pub(crate) fn split_jws_three_parts(jws: &str) -> Result<(&str, &str, &str), WebMcpGateError> {
+    let mut parts = jws.split('.');
+    let (Some(hdr), Some(mid), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(WebMcpGateError::AttestationError(
+            "JWS must contain exactly 3 dot-separated segments".to_string(),
+        ));
+    };
+    if hdr.is_empty() || sig.is_empty() {
+        return Err(WebMcpGateError::AttestationError(
+            "JWS header and signature segments must be non-empty".to_string(),
+        ));
+    }
+    Ok((hdr, mid, sig))
+}
+
+/// Decodes a base64url-encoded JWS segment as strict RFC 7493 I-JSON and deserializes `T`.
+pub(crate) fn decode_jws_ijson_segment<T: serde::de::DeserializeOwned>(
+    b64_segment: &str,
+    context: &str,
+) -> Result<T, WebMcpGateError> {
+    let bytes = base64url_decode(b64_segment)?;
+    let val = crate::jcs::parse_strict_ijson_slice(&bytes, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| WebMcpGateError::AttestationError(format!("invalid {context} JSON: {e}")))?;
+    serde_json::from_value(val)
+        .map_err(|e| WebMcpGateError::AttestationError(format!("invalid {context} JSON: {e}")))
+}
+
+/// Encodes `attachment` as `base64url(JCS(attachment))` and inserts it into the empty middle
+/// segment of a detached JWS (`<hdr>..<sig>` -> `<hdr>.<mid>.<sig>`).
+pub(crate) fn attach_middle_jws_segment<T: Serialize>(
+    detached_jws: &str,
+    attachment: &T,
+) -> Result<String, WebMcpGateError> {
+    let (hdr, mid, sig) = split_jws_three_parts(detached_jws)?;
+    if !mid.is_empty() {
+        return Err(WebMcpGateError::AttestationError(
+            "expected detached JWS with empty payload segment prior to attachment".to_string(),
+        ));
+    }
+    let encoded_mid = base64url_encode(&canonicalize_jcs(attachment)?);
+    Ok(format!("{hdr}.{encoded_mid}.{sig}"))
+}
+
+/// Strips the middle segment from a 3-part JWS (`<hdr>.<mid>.<sig>` -> `<hdr>..<sig>`) for
+/// detached-payload verification.
+pub(crate) fn strip_middle_jws_segment(jws: &str) -> Result<String, WebMcpGateError> {
+    let (hdr, _, sig) = split_jws_three_parts(jws)?;
+    Ok(format!("{hdr}..{sig}"))
+}
+
 /// Verifies an RFC 7515 Appendix F detached-payload JWS (`<b64url_header>..<b64url_sig>`) over the
 /// RFC 8785 JCS canonicalization of `payload` against `expected_vk_bytes` using strict Ed25519
 /// verification (`verify_strict`).
@@ -560,30 +635,15 @@ pub fn verify_detached_jws<T: Serialize + ?Sized>(
     payload: &T,
     expected_vk_bytes: &[u8; 32],
 ) -> Result<JwsHeader, WebMcpGateError> {
-    let mut parts = detached_jws.split('.');
-    let (Some(b64_header), Some(middle), Some(b64_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(WebMcpGateError::AttestationError(
-            "detached JWS must contain exactly 3 dot-separated segments ('<hdr>..<sig>')"
-                .to_string(),
-        ));
-    };
-    if !middle.is_empty() || b64_header.is_empty() || b64_sig.is_empty() {
+    let (b64_header, middle, b64_sig) = split_jws_three_parts(detached_jws)?;
+    if !middle.is_empty() {
         return Err(WebMcpGateError::AttestationError(
             "detached JWS must have non-empty header/signature and an empty payload segment"
                 .to_string(),
         ));
     }
 
-    let header_bytes = base64url_decode(b64_header)?;
-    let header_val = crate::jcs::parse_strict_ijson_slice(&header_bytes, crate::jcs::MAX_JCS_DEPTH)
-        .map_err(|e| {
-            WebMcpGateError::AttestationError(format!("invalid detached JWS header JSON: {e}"))
-        })?;
-    let header: JwsHeader = serde_json::from_value(header_val).map_err(|e| {
-        WebMcpGateError::AttestationError(format!("invalid detached JWS header JSON: {e}"))
-    })?;
+    let header: JwsHeader = decode_jws_ijson_segment(b64_header, "detached JWS header")?;
     if header.alg != "EdDSA" {
         return Err(WebMcpGateError::AttestationError(format!(
             "rejected JWS alg '{}': strict 'EdDSA' required",
@@ -643,6 +703,26 @@ pub fn verify_detached_jws_with_typ<T: Serialize + ?Sized>(
             expected: expected_typ.as_str().to_string(),
             actual: header.typ,
         });
+    }
+    Ok(header)
+}
+
+/// Verifies a detached-payload Ed25519 JWS, enforces exact RFC 8725 §3.11 JOSE `typ` matching
+/// against `expected_typ`, and enforces exact JOSE `kid` matching against `expected_kid`.
+pub fn verify_detached_jws_with_typ_and_kid<T: Serialize + ?Sized>(
+    detached_jws: &str,
+    payload: &T,
+    expected_vk_bytes: &[u8; 32],
+    expected_typ: JwsArtifactTyp,
+    expected_kid: &str,
+) -> Result<JwsHeader, WebMcpGateError> {
+    let header =
+        verify_detached_jws_with_typ(detached_jws, payload, expected_vk_bytes, expected_typ)?;
+    if header.kid != expected_kid {
+        return Err(WebMcpGateError::AttestationError(format!(
+            "JWS header kid '{}' does not match expected kid '{}'",
+            header.kid, expected_kid
+        )));
     }
     Ok(header)
 }
@@ -990,19 +1070,13 @@ impl SignedAuditReceipt {
             receipt_blake3_hex: &self.receipt_blake3_hex,
             signer_kid: &self.signer_kid,
         };
-        let header = verify_detached_jws_with_typ(
+        verify_detached_jws_with_typ_and_kid(
             &self.ed25519_detached_jws,
             &jws_claims,
             expected_vk_bytes,
             expected_typ,
-        )?;
-        if header.kid != self.signer_kid {
-            return Err(WebMcpGateError::AttestationError(format!(
-                "JWS header kid '{}' does not match receipt signer_kid '{}'",
-                header.kid, self.signer_kid
-            )));
-        }
-        Ok(header)
+            &self.signer_kid,
+        )
     }
 
     /// Verifies this receipt as a production [`JwsArtifactTyp::WebMcpAuditReceipt`].
@@ -1337,19 +1411,19 @@ impl WormLogCheckpoint {
             issued_at_unix: self.issued_at_unix,
             signer_kid: &self.signer_kid,
         };
-        let header = verify_detached_jws_with_typ(
+        verify_detached_jws_with_typ_and_kid(
             &self.ed25519_detached_jws,
             &claims,
             expected_vk_bytes,
             JwsArtifactTyp::WebMcpWormCheckpoint,
-        )?;
-        if header.kid != self.signer_kid {
-            return Err(WebMcpGateError::WormChainIntegrityError(format!(
-                "checkpoint JWS kid '{}' does not match signer_kid '{}'",
-                header.kid, self.signer_kid
-            )));
-        }
-        Ok(header)
+            &self.signer_kid,
+        )
+        .map_err(|e| match e {
+            WebMcpGateError::JwsTypMismatch { .. } => e,
+            other => WebMcpGateError::WormChainIntegrityError(format!(
+                "checkpoint JWS verification failed: {other}"
+            )),
+        })
     }
 }
 
@@ -1957,29 +2031,16 @@ pub fn verify_dpop_proof(
     max_iat_window_secs: u64,
     jti_replay_cache: &mut BoundedLruMap<String, u64>,
 ) -> Result<VerifiedDpopProof, WebMcpGateError> {
-    let mut parts = compact_dpop_jws.split('.');
-    let (Some(b64_hdr), Some(b64_claims), Some(b64_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(WebMcpGateError::DpopVerificationFailed(
-            "DPoP proof must be a 3-segment compact JWS ('<hdr>.<claims>.<sig>')".to_string(),
-        ));
-    };
-    if b64_hdr.is_empty() || b64_claims.is_empty() || b64_sig.is_empty() {
+    let (b64_hdr, b64_claims, b64_sig) = split_jws_three_parts(compact_dpop_jws)
+        .map_err(|e| WebMcpGateError::DpopVerificationFailed(e.to_string()))?;
+    if b64_claims.is_empty() {
         return Err(WebMcpGateError::DpopVerificationFailed(
             "DPoP compact JWS segments must all be non-empty".to_string(),
         ));
     }
 
-    let hdr_bytes = base64url_decode(b64_hdr)
-        .map_err(|e| WebMcpGateError::DpopVerificationFailed(format!("header base64url: {e}")))?;
-    let hdr_val = crate::jcs::parse_strict_ijson_slice(&hdr_bytes, crate::jcs::MAX_JCS_DEPTH)
-        .map_err(|e| {
-            WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP header JSON: {e}"))
-        })?;
-    let header: DpopJwsHeader = serde_json::from_value(hdr_val).map_err(|e| {
-        WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP header JSON: {e}"))
-    })?;
+    let header: DpopJwsHeader = decode_jws_ijson_segment(b64_hdr, "DPoP header")
+        .map_err(|e| WebMcpGateError::DpopVerificationFailed(e.to_string()))?;
     if header.typ != JwsArtifactTyp::DpopProof.as_str() {
         return Err(WebMcpGateError::JwsTypMismatch {
             expected: JwsArtifactTyp::DpopProof.as_str().to_string(),
@@ -2025,15 +2086,8 @@ pub fn verify_dpop_proof(
         )));
     }
 
-    let claims_bytes = base64url_decode(b64_claims)
-        .map_err(|e| WebMcpGateError::DpopVerificationFailed(format!("claims base64url: {e}")))?;
-    let claims_val = crate::jcs::parse_strict_ijson_slice(&claims_bytes, crate::jcs::MAX_JCS_DEPTH)
-        .map_err(|e| {
-            WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP claims JSON: {e}"))
-        })?;
-    let claims: DpopProofClaims = serde_json::from_value(claims_val).map_err(|e| {
-        WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP claims JSON: {e}"))
-    })?;
+    let claims: DpopProofClaims = decode_jws_ijson_segment(b64_claims, "DPoP claims")
+        .map_err(|e| WebMcpGateError::DpopVerificationFailed(e.to_string()))?;
 
     if claims.jti.trim().is_empty() || claims.jti.len() > 128 || claims.jti != claims.jti.trim() {
         return Err(WebMcpGateError::DpopVerificationFailed(

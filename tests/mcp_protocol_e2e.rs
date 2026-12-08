@@ -664,6 +664,10 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
     );
 
     // Stateful cryptographically verified webmcp_a2a_rpc across two tool calls in the same stdio session!
+    // H-1: Server clock is authoritative; sign mandates & DPoP proofs using live Unix time.
+    let live_now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
     let ext_header = format!("{EXT_UCP_REFERENCE_2026}, {EXT_UCP_AP2_MANDATE}, {EXT_AP2_A2A_V1}");
     let mut intent = IntentMandate {
         vct: VCT_INTENT_MANDATE_V1.to_string(),
@@ -675,8 +679,8 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         currency: "USD".to_string(),
         allowed_categories: BTreeSet::from(["hardware".to_string()]),
         human_present: true,
-        issued_at_unix: E2E_NOW_UNIX - 30,
-        expires_at_unix: E2E_NOW_UNIX + 3_600,
+        issued_at_unix: live_now_unix - 30,
+        expires_at_unix: live_now_unix + 3_600,
         nonce: "nonce-mcp-e2e-1".to_string(),
         signer_kid: String::new(),
         detached_jws: String::new(),
@@ -702,7 +706,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         tax_minor: 0,
         total_amount_minor: 12_000,
         currency: "USD".to_string(),
-        expires_at_unix: E2E_NOW_UNIX + 1_800,
+        expires_at_unix: live_now_unix + 1_800,
         accepted_proposal_hash_sha256: None,
         negotiated_terms: None,
         merchant_kid: String::new(),
@@ -725,8 +729,8 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         human_present: true,
         hitl_ticket_hash: None,
         idempotency_key: "idem-mcp-e2e-1".to_string(),
-        issued_at_unix: E2E_NOW_UNIX - 10,
-        expires_at_unix: E2E_NOW_UNIX + 1_800,
+        issued_at_unix: live_now_unix - 10,
+        expires_at_unix: live_now_unix + 1_800,
         signer_kid: String::new(),
         detached_jws: String::new(),
     };
@@ -738,7 +742,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
             jti: "dpop-e2e-jti-1".to_string(),
             htm: "POST".to_string(),
             htu: E2E_A2A_URL.to_string(),
-            iat: E2E_NOW_UNIX,
+            iat: live_now_unix,
             ath: None,
             nonce: None,
         },
@@ -758,7 +762,6 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
                     "caller_kid": buyer_key.kid(),
                     "dpop_proof": dpop_1,
                     "extension_header": ext_header,
-                    "now_unix": E2E_NOW_UNIX,
                     "request": {
                         "jsonrpc": "2.0",
                         "id": "rpc-1",
@@ -847,8 +850,8 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         merchant_origin: E2E_SELLER_ORIGIN.to_string(),
         tool_name: "complete_checkout".to_string(),
         approver_id: "cfo@acme-e2e.example".to_string(),
-        issued_at_unix: E2E_NOW_UNIX - 5,
-        expires_at_unix: E2E_NOW_UNIX + 300,
+        issued_at_unix: live_now_unix - 5,
+        expires_at_unix: live_now_unix + 300,
         signer_kid: String::new(),
         detached_jws: String::new(),
     };
@@ -861,7 +864,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
             jti: "dpop-e2e-jti-2".to_string(),
             htm: "POST".to_string(),
             htu: E2E_A2A_URL.to_string(),
-            iat: E2E_NOW_UNIX,
+            iat: live_now_unix,
             ath: None,
             nonce: None,
         },
@@ -882,7 +885,6 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
                     "caller_kid": buyer_key.kid(),
                     "dpop_proof": dpop_2,
                     "extension_header": ext_header,
-                    "now_unix": E2E_NOW_UNIX,
                     "request": {
                         "jsonrpc": "2.0",
                         "id": "rpc-2",
@@ -2119,10 +2121,17 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
 #[test]
 fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
 -> Result<(), Box<dyn std::error::Error>> {
+    let repin_operator = Ed25519Identity::from_secret_bytes("repin-op-e2e-v1", [0x88_u8; 32]);
+    let trusted_vks_env = format!(
+        "{}={}",
+        repin_operator.kid(),
+        hex::encode(repin_operator.verifying_key_bytes())
+    );
     let mut child = Command::new(bin_path())
         .arg("mcp")
         .env("WEBMCP_GATE_FORBIDDEN_CALLERS", "restricted_caller")
         .env("WEBMCP_GATE_ALLOWED_DOMAINS", "seller.e2e-repin.example")
+        .env("WEBMCP_GATE_TRUSTED_GATE_VKS", &trusted_vks_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2284,7 +2293,56 @@ fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
         Some(true)
     );
 
-    // 4. webmcp_repin_origin initial approved pin succeeds and increments nav_epoch (P1-3)
+    // 4a. Self-asserted allow_approved_repin=true WITHOUT operator-signed JWS MUST fail closed (H-2)
+    let repin_self_asserted = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_repin_origin",
+                "arguments": {
+                    "caller_id": "operator_agent",
+                    "origin": "https://seller.e2e-repin.example",
+                    "tools": [tool_v1],
+                    "allow_approved_repin": true
+                }
+            }
+        }),
+    )?;
+    assert_eq!(
+        repin_self_asserted
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let repin_expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 600;
+    let sign_repin =
+        |tools_json: &Value, prev_epoch: u64| -> Result<String, Box<dyn std::error::Error>> {
+            let parsed: Vec<webmcp_gate::policy::ProjectedWebMcpTool> =
+                serde_json::from_value(tools_json.clone())?;
+            let digest = webmcp_gate::jcs::jcs_blake3_hex(&parsed)?;
+            let claims = json!({
+                "action": "webmcp_repin_origin",
+                "origin": "https://seller.e2e-repin.example",
+                "previousEpoch": prev_epoch,
+                "surfaceDigestBlake3": digest,
+                "expiresAtUnix": repin_expires,
+            });
+            Ok(repin_operator.sign_detached_jws_typed(
+                &claims,
+                webmcp_gate::attestation::JwsArtifactTyp::WebMcpAuditReceipt,
+            )?)
+        };
+
+    // 4b. webmcp_repin_origin initial approved pin with signed JWS succeeds and increments nav_epoch (P1-3, H-2)
+    let jws_v1 = sign_repin(&json!([tool_v1]), 0)?;
     let repin_initial = send_rpc(
         &mut stdin,
         &mut reader,
@@ -2298,7 +2356,10 @@ fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
                     "caller_id": "operator_agent",
                     "origin": "https://seller.e2e-repin.example",
                     "tools": [tool_v1],
-                    "allow_approved_repin": true
+                    "allow_approved_repin": true,
+                    "repin_approval_jws": jws_v1,
+                    "repin_approval_kid": repin_operator.kid(),
+                    "repin_approval_expires_at_unix": repin_expires
                 }
             }
         }),
@@ -2315,6 +2376,11 @@ fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
             .and_then(Value::as_u64),
         Some(1)
     );
+    let epoch_after_v1 = repin_initial
+        .pointer("/result/structuredContent/diff/newEpoch")
+        .or_else(|| repin_initial.pointer("/result/structuredContent/diff/new_epoch"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
 
     // 5. webmcp_repin_origin unapproved diff (allow_approved_repin=false) fails closed (ToolRugPullDetected)
     let repin_unapproved = send_rpc(
@@ -2348,7 +2414,8 @@ fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
             .is_some_and(|t| t.contains("rug-pull") || t.contains("drift") || t.contains("re-pin"))
     );
 
-    // 6. webmcp_repin_origin approved re-pin succeeds and bumps nav_epoch
+    // 6. webmcp_repin_origin approved re-pin with signed JWS succeeds and bumps nav_epoch
+    let jws_v2 = sign_repin(&json!([tool_v2]), epoch_after_v1)?;
     let repin_approved = send_rpc(
         &mut stdin,
         &mut reader,
@@ -2362,7 +2429,10 @@ fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
                     "caller_id": "operator_agent",
                     "origin": "https://seller.e2e-repin.example",
                     "tools": [tool_v2],
-                    "allow_approved_repin": true
+                    "allow_approved_repin": true,
+                    "repin_approval_jws": jws_v2,
+                    "repin_approval_kid": repin_operator.kid(),
+                    "repin_approval_expires_at_unix": repin_expires
                 }
             }
         }),

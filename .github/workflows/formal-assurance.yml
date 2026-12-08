@@ -76,4 +76,4 @@ jobs:
       - name: Install and run Kani Rust Verifier across all 8 verified_kernel harnesses
         uses: model-checking/kani-github-action@v1
         with:
-          args: --lib
+          args: --lib -j

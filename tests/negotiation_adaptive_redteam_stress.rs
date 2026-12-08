@@ -17,10 +17,10 @@ use webmcp_gate::attestation::Ed25519Identity;
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, GeminiAdvisorMove, GrossMarginFloor,
-    MAX_ADVISOR_RETRIES_PER_ROUND, MultiAttributeUtilityModel, NegotiationAction,
-    NegotiationArbiter, NegotiationDecision, NegotiationParameterVector, NegotiationProposal,
-    NegotiationRole, NegotiationSession, OUTSIDE_ADMISSIBLE_ENVELOPE_REASON, SalesGovernancePolicy,
-    SessionLifecycle,
+    MAX_ADVISOR_RETRIES_PER_ROUND, MAX_SESSION_TOTAL_RETRIES, MultiAttributeUtilityModel,
+    NegotiationAction, NegotiationArbiter, NegotiationDecision, NegotiationParameterVector,
+    NegotiationProposal, NegotiationRole, NegotiationSession, OUTSIDE_ADMISSIBLE_ENVELOPE_REASON,
+    SalesGovernancePolicy, SessionLifecycle,
 };
 use webmcp_gate::types::{CurrencyCode, CurrencySpec};
 
@@ -467,6 +467,161 @@ fn stress_accept_race_and_turn_alternation_attacks() -> Result<(), WebMcpGateErr
 
     println!(
         "ACCEPT_RACE_AND_LIFECYCLE: unilateral=blocked self_turn=blocked stale_accept=blocked post_terminal=blocked"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// TEST 4: Cross-Round Cumulative Probe Cap (`MAX_SESSION_TOTAL_RETRIES = 6`)
+// ============================================================================
+
+#[test]
+fn stress_cross_round_cumulative_probe_cap_locks_slow_probing() -> Result<(), WebMcpGateError> {
+    let seller_key = derive_id("rt-xround", "seller");
+    let buyer_key = derive_id("rt-xround", "buyer");
+    let policy = make_redteam_policy()?;
+    let arb = NegotiationArbiter::new(
+        BatnaEnvelope {
+            role: NegotiationRole::Seller,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: None,
+            buyer_max_total_minor: None,
+            seller_min_unit_price_minor: Some(8_700),
+            min_utility_bps: 3_000,
+            max_rounds: 20,
+            min_concession_step_bps: 0,
+            max_concession_per_round_bps: 400,
+            concession_decay_bps: 0,
+            confidential_markers: vec![],
+        },
+        policy.clone(),
+        MultiAttributeUtilityModel::default(),
+        7_000,
+        10_000,
+    )?;
+
+    let mut sess = NegotiationSession::new("rt-xround-1", "seller-agent", 600);
+    let mut cumulative_rejected = 0u8;
+    let mut locked_on_probe = None;
+
+    for cycle in 0..4u32 {
+        let now = NOW_UNIX + u64::from(cycle) * 30;
+        for p_idx in 0..2u32 {
+            let bad_params = NegotiationParameterVector::compute_checked(
+                "SKU-XR", "Node", "hw", 10, 10_000, 2_500, 15, 10, 12, "USD", 0,
+            )?;
+            let bad_mv = GeminiAdvisorMove {
+                action: if cycle == 0 {
+                    NegotiationAction::Offer
+                } else {
+                    NegotiationAction::CounterOffer
+                },
+                proposed_parameters: bad_params,
+                rationale: format!("Slow probe cycle={cycle} p={p_idx}."),
+            };
+            match arb.validate_and_sign_advisor_move_stateful(
+                &mut sess,
+                &bad_mv,
+                &seller_key,
+                now + u64::from(p_idx),
+                None,
+            ) {
+                Ok(NegotiationDecision::WalkawayBatna { .. }) => {
+                    assert_eq!(sess.lifecycle, SessionLifecycle::WalkedAway);
+                    locked_on_probe = Some(cumulative_rejected + 1);
+                    break;
+                }
+                Err(_) => {
+                    cumulative_rejected += 1;
+                }
+                Ok(_) => {
+                    return Err(WebMcpGateError::EvalFailure(
+                        "BATNA-breaching slow probe must not succeed".to_string(),
+                    ));
+                }
+            }
+        }
+        if locked_on_probe.is_some() {
+            break;
+        }
+        let seller_disc = 100 + (cycle as u16) * 50;
+        let ok_params = NegotiationParameterVector::compute_checked(
+            "SKU-XR",
+            "Node",
+            "hw",
+            10,
+            10_000,
+            seller_disc,
+            15,
+            10,
+            12,
+            "USD",
+            0,
+        )?;
+        let ok_mv = GeminiAdvisorMove {
+            action: if cycle == 0 {
+                NegotiationAction::Offer
+            } else {
+                NegotiationAction::CounterOffer
+            },
+            proposed_parameters: ok_params,
+            rationale: format!("Legitimate seller offer cycle {cycle}."),
+        };
+        let NegotiationDecision::SignedProposal(sp) = arb.validate_and_sign_advisor_move_stateful(
+            &mut sess,
+            &ok_mv,
+            &seller_key,
+            now + 5,
+            None,
+        )?
+        else {
+            return Err(WebMcpGateError::EvalFailure(
+                "expected valid seller proposal before cap".to_string(),
+            ));
+        };
+        sess.record_proposal(&sp, true)?;
+        assert_eq!(sess.round_retry_count, 0);
+        assert_eq!(sess.total_rejected_retries, cumulative_rejected);
+
+        let b_params = NegotiationParameterVector::compute_checked(
+            "SKU-XR",
+            "Node",
+            "hw",
+            10,
+            10_000,
+            1_200 - (cycle as u16) * 50,
+            15,
+            10,
+            12,
+            "USD",
+            0,
+        )?;
+        let mut bp = NegotiationProposal {
+            negotiation_id: "rt-xround-1".to_string(),
+            proposal_id: format!("rt-xround-1-b{cycle}"),
+            parent_proposal_hash: sess.last_proposal_hash.clone(),
+            round: sess.current_round + 1,
+            proposer_agent_id: "buyer-agent".to_string(),
+            proposer_role: NegotiationRole::Buyer,
+            action: NegotiationAction::CounterOffer,
+            parameters: b_params,
+            sanitized_rationale: format!("Buyer counter cycle {cycle}."),
+            expires_at_unix: now + 600,
+            governance_policy_hash: policy.policy_jcs_blake3.clone(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        bp.sign_with(&buyer_key)?;
+        sess.record_proposal(&bp, false)?;
+    }
+
+    assert_eq!(
+        locked_on_probe,
+        Some(MAX_SESSION_TOTAL_RETRIES + 1),
+        "slow cross-round probing must lock on the 7th cumulative rejected probe"
+    );
+    println!(
+        "CROSS_ROUND_CUMULATIVE_CAP: max_session_total_retries={MAX_SESSION_TOTAL_RETRIES} locked_on_probe={locked_on_probe:?}"
     );
     Ok(())
 }

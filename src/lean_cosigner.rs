@@ -771,11 +771,27 @@ impl Drop for SidecarPipe {
 }
 
 /// Mutex-guarded warm `webmcp-spec-oracle --batch-jsonl` stdio co-signer sidecar (`SOTA-01`).
+/// Structured telemetry counters recorded by [`LeanCosignerMode::ShadowLog`] (`M-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowCosignerMetrics {
+    pub evaluations: u64,
+    pub agreements: u64,
+    pub divergences: u64,
+    pub errors: u64,
+    pub skipped_unattached: u64,
+}
+
 pub struct LeanSpecSidecar {
     mode: LeanCosignerMode,
     threshold_minor: u64,
     binary_path: Option<PathBuf>,
     pipe: Option<Mutex<SidecarPipe>>,
+    shadow_evaluations: std::sync::atomic::AtomicU64,
+    shadow_agreements: std::sync::atomic::AtomicU64,
+    shadow_divergences: std::sync::atomic::AtomicU64,
+    shadow_errors: std::sync::atomic::AtomicU64,
+    shadow_skipped_unattached: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for LeanSpecSidecar {
@@ -798,6 +814,11 @@ impl LeanSpecSidecar {
             threshold_minor: DEFAULT_COSIGN_THRESHOLD_MINOR,
             binary_path: None,
             pipe: None,
+            shadow_evaluations: std::sync::atomic::AtomicU64::new(0),
+            shadow_agreements: std::sync::atomic::AtomicU64::new(0),
+            shadow_divergences: std::sync::atomic::AtomicU64::new(0),
+            shadow_errors: std::sync::atomic::AtomicU64::new(0),
+            shadow_skipped_unattached: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -810,6 +831,24 @@ impl LeanSpecSidecar {
             threshold_minor,
             binary_path: None,
             pipe: None,
+            shadow_evaluations: std::sync::atomic::AtomicU64::new(0),
+            shadow_agreements: std::sync::atomic::AtomicU64::new(0),
+            shadow_divergences: std::sync::atomic::AtomicU64::new(0),
+            shadow_errors: std::sync::atomic::AtomicU64::new(0),
+            shadow_skipped_unattached: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Snapshot of structured [`ShadowCosignerMetrics`] recorded in [`LeanCosignerMode::ShadowLog`] (`M-6`).
+    #[must_use]
+    pub fn shadow_metrics(&self) -> ShadowCosignerMetrics {
+        use std::sync::atomic::Ordering::Relaxed;
+        ShadowCosignerMetrics {
+            evaluations: self.shadow_evaluations.load(Relaxed),
+            agreements: self.shadow_agreements.load(Relaxed),
+            divergences: self.shadow_divergences.load(Relaxed),
+            errors: self.shadow_errors.load(Relaxed),
+            skipped_unattached: self.shadow_skipped_unattached.load(Relaxed),
         }
     }
 
@@ -859,6 +898,11 @@ impl LeanSpecSidecar {
                 stdin: BufWriter::new(stdin),
                 stdout: BufReader::new(stdout),
             })),
+            shadow_evaluations: std::sync::atomic::AtomicU64::new(0),
+            shadow_agreements: std::sync::atomic::AtomicU64::new(0),
+            shadow_divergences: std::sync::atomic::AtomicU64::new(0),
+            shadow_errors: std::sync::atomic::AtomicU64::new(0),
+            shadow_skipped_unattached: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1040,17 +1084,48 @@ impl LeanSpecSidecar {
         match self.mode {
             LeanCosignerMode::Off => Ok(rust_out),
             LeanCosignerMode::ShadowLog => {
-                if deal_amount_minor >= self.threshold_minor && self.pipe.is_some() {
-                    match self.evaluate_sidecar_jsonl(req) {
-                        Ok(lean_out) if lean_out != rust_out => {
-                            eprintln!(
-                                "webmcp-gate Lean cosigner shadow divergence: rust={rust_out:?} lean={lean_out:?}"
-                            );
+                use std::sync::atomic::Ordering::Relaxed;
+                if deal_amount_minor >= self.threshold_minor {
+                    if self.pipe.is_some() {
+                        self.shadow_evaluations.fetch_add(1, Relaxed);
+                        match self.evaluate_sidecar_jsonl(req) {
+                            Ok(lean_out) if lean_out != rust_out => {
+                                self.shadow_divergences.fetch_add(1, Relaxed);
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "event": "lean_cosigner_shadow_divergence",
+                                        "dealAmountMinor": deal_amount_minor,
+                                        "rustVerdict": rust_out,
+                                        "leanVerdict": lean_out,
+                                    })
+                                );
+                            }
+                            Ok(_) => {
+                                self.shadow_agreements.fetch_add(1, Relaxed);
+                            }
+                            Err(err) => {
+                                self.shadow_errors.fetch_add(1, Relaxed);
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "event": "lean_cosigner_shadow_error",
+                                        "dealAmountMinor": deal_amount_minor,
+                                        "error": err.to_string(),
+                                    })
+                                );
+                            }
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            eprintln!("webmcp-gate Lean cosigner shadow error: {err}");
-                        }
+                    } else {
+                        self.shadow_skipped_unattached.fetch_add(1, Relaxed);
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "lean_cosigner_shadow_unattached",
+                                "dealAmountMinor": deal_amount_minor,
+                                "thresholdMinor": self.threshold_minor,
+                            })
+                        );
                     }
                 }
                 Ok(rust_out)

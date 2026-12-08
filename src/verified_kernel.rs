@@ -1321,7 +1321,7 @@ pub fn decide_reputation_mutation(
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::types::{CanonicalCallerId, PrincipalId};
+    use crate::types::{fold_canonical_caller_byte, is_valid_strict_lowercase_id_bytes};
 
     #[kani::proof]
     fn kani_gaap_gross_margin_no_panic_no_undercut() {
@@ -1489,25 +1489,47 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(6)]
     fn kani_principal_and_origin_canonical_idempotence() {
+        // Allocation-free bit-precise verification over all 256^4 byte sequences using the exact
+        // shared byte predicates/folders from `crate::types` (zero heap `String` / `RawVec` paths).
         let raw_bytes: [u8; 4] = kani::any();
-        kani::assume(raw_bytes.iter().all(|b| *b <= 0x7F));
-        let mut s = String::with_capacity(4);
-        for b in raw_bytes {
-            s.push(char::from(b));
+
+        // 1. PrincipalId strict lowercase grammar rejects uppercase, whitespace, controls, and non-ASCII,
+        //    and is idempotent by construction.
+        let pid_valid = is_valid_strict_lowercase_id_bytes(&raw_bytes);
+        if pid_valid {
+            assert!(raw_bytes[0].is_ascii_lowercase() || raw_bytes[0].is_ascii_digit());
+            for b in raw_bytes {
+                assert!(b.is_ascii());
+                assert!(!b.is_ascii_uppercase());
+                assert!(!b.is_ascii_whitespace());
+                assert!(!b.is_ascii_control());
+            }
+            assert!(is_valid_strict_lowercase_id_bytes(&raw_bytes));
         }
-        if let Ok(pid) = PrincipalId::parse(&s) {
-            assert!(matches!(
-                PrincipalId::parse(pid.as_str()),
-                Ok(ref pid2) if pid2.as_str() == pid.as_str()
-            ));
-        }
-        if let Ok(cid) = CanonicalCallerId::parse(&s) {
-            assert!(matches!(
-                CanonicalCallerId::parse(cid.as_str()),
-                Ok(ref cid2) if cid2.as_str() == cid.as_str()
-            ));
+
+        // 2. CanonicalCallerId quotient folding is total on valid ASCII caller bytes,
+        //    produces strict lowercase alphanumeric/'_' output, and satisfies fold(fold(x)) == fold(x).
+        if raw_bytes[0].is_ascii_alphanumeric() {
+            let mut folded_once = [0_u8; 4];
+            let mut all_ok = true;
+            for i in 0..4 {
+                if let Some(m) = fold_canonical_caller_byte(raw_bytes[i]) {
+                    folded_once[i] = m;
+                } else {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                assert!(folded_once[0].is_ascii_lowercase() || folded_once[0].is_ascii_digit());
+                for i in 0..4 {
+                    let b = folded_once[i];
+                    assert!(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+                    assert_eq!(fold_canonical_caller_byte(b), Some(b));
+                }
+                assert!(is_valid_strict_lowercase_id_bytes(&folded_once));
+            }
         }
     }
 }

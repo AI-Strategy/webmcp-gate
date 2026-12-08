@@ -117,7 +117,7 @@ This adversarial security audit evaluated `webmcp-gate v0.3.0` (`f13595c`) acros
 | **RT-46** | `CDP-12`, `#8.B` | **P3** | Low | **CODE-VERIFIED** | `src/cdp.rs:576-634,1112-1161,1226-1245` | Reassemble RFC 6455 fragmented frames (`FIN == 0` + `0x0`), add `connect_timeout`, and validate `Sec-WebSocket-Accept`/`Upgrade`/`Connection`. |
 | **RT-47** | `CDP-13`, `CRYP-16` | **P3** | Hardening | **CODE-VERIFIED** | `src/lib.rs:51-84`; `src/skills.rs:216-352`; `plugin/scripts/webmcp-gate-launcher.mjs:129`; `Cargo.toml:16` | Length-prefix `WebMcpAuditReceipt::seal`, strictly parse `YYYY-MM-DD` MCP versions, propagate `builtin_validated_skills` errors, and add `child.on("error")` in launcher. |
 | **RT-48** | `CRYP-15`, `LEAN-06(docs)` | **P3** | Low | **CODE-VERIFIED** | `src/jcs.rs:30-134`; `proofs/README.md:88-137` | Add `MAX_JCS_DEPTH`, duplicate-key-rejecting `canonicalize_jcs_str`, document/bound `> 2^53` integer JCS behavior, and mark Kani/Aeneas harnesses in `proofs/README.md` as roadmap until implemented. |
-| **RT-49** | `#8.B` (Test Blind Spots) | **P3** | Hardening | **EMPIRICALLY PROVEN** | `tests/a2a_commerce_integration.rs:163`; `tests/mcp_protocol_e2e.rs:548`; `tests/a2a_stress_simulation_matrix.rs:359-379` | Replace fake unsigned A2A tickets, mock `Sec-WebSocket-Accept: mock`, and test-local `evaluate_jev_one_way_ratchet` with negative-path security regression tests (`tests/redteam_empirical_verification.rs` provides the seed baseline). |
+| **RT-49** | `#8.B` (Test Blind Spots) | **P3** | Hardening | **EMPIRICALLY PROVEN** | `tests/a2a_commerce_integration.rs:163`; `tests/mcp_protocol_e2e.rs:548`; `tests/a2a_stress_simulation_matrix.rs:359-379` | Replace fake unsigned A2A tickets, mock `Sec-WebSocket-Accept: mock`, and test-local `evaluate_decision_one_way_ratchet` with negative-path security regression tests (`tests/redteam_empirical_verification.rs` provides the seed baseline). |
 
 ---
 
@@ -863,7 +863,7 @@ flowchart LR
 - **Locations**: `tests/a2a_commerce_integration.rs:163`, `tests/mcp_protocol_e2e.rs:548`, `tests/a2a_stress_simulation_matrix.rs:270-317, 359-379, 2685-2769`, `tests/webmcp_compliance_suite.rs:340, 419`, `tests/negotiation_reputation_integration.rs:41-85`
 - **Mechanics**:
   1. `tests/a2a_commerce_integration.rs:163` and `tests/mcp_protocol_e2e.rs:548` pass fake unsigned `{ "ticketId": "hitl-1" }` objects to `handle_a2a_jsonrpc` and assert `"completed"`, codifying `RT-01` as expected behavior.
-  2. `tests/a2a_stress_simulation_matrix.rs:359-379, 2685-2769` (`SIM-31`) tests a test-local toy helper `evaluate_jev_one_way_ratchet` rather than production crate code.
+  2. `tests/a2a_stress_simulation_matrix.rs:359-379, 2685-2769` (`SIM-31`) tests a test-local toy helper `evaluate_decision_one_way_ratchet` rather than production crate code.
   3. `tests/webmcp_compliance_suite.rs:340, 419` returns `"Sec-WebSocket-Accept: mock"`, masking `RT-46`.
   4. `tests/negotiation_reputation_integration.rs:41-85` and `tests/a2a_stress_simulation_matrix.rs:270-317` synthesize receipts via helpers without ever asserting rejection of unsigned/forged `audit_receipt`s (`RT-05`).
   5. `tests/mcp_protocol_e2e.rs` has zero negative-path tests for MCP boundary bypasses (`RT-01`, `RT-03`, `RT-08`, `RT-34`) and zero stdio-MCP <-> mock-CDP integration tests.

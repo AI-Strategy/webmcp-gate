@@ -19,6 +19,7 @@
 //!   ASCII lowercasing, and retain the full raw UTS #39 skeleton alongside the canonical text for
 //!   needle-vs-haystack confusable equivalence checks.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 
@@ -27,6 +28,28 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_security::confusable_detection::skeleton;
 
 use crate::error::WebMcpGateError;
+
+/// Zero-allocation ASCII case-insensitive prefix check safe on arbitrary UTF-8 strings.
+#[cfg_attr(not(feature = "cdp"), allow(dead_code))]
+#[inline]
+#[must_use]
+pub(crate) fn starts_with_ignore_ascii_case(s: &str, ascii_prefix: &str) -> bool {
+    s.len() >= ascii_prefix.len()
+        && s.as_bytes()[..ascii_prefix.len()].eq_ignore_ascii_case(ascii_prefix.as_bytes())
+}
+
+/// Zero-allocation ASCII case-insensitive substring check safe on arbitrary UTF-8 strings.
+#[cfg_attr(not(feature = "cdp"), allow(dead_code))]
+#[inline]
+#[must_use]
+pub(crate) fn contains_ignore_ascii_case(s: &str, ascii_needle: &str) -> bool {
+    if ascii_needle.is_empty() {
+        return true;
+    }
+    s.as_bytes()
+        .windows(ascii_needle.len())
+        .any(|w| w.eq_ignore_ascii_case(ascii_needle.as_bytes()))
+}
 
 /// Returns `true` if `ch` is a disallowed C0 or C1 control character (`U+0000..=U+001F` excluding
 /// `\n` and `\t`, or `U+007F..=U+009F`).
@@ -114,6 +137,15 @@ impl CanonicalSecurityText {
         self.modified_from_ascii_lower
     }
 
+    /// Checks whether a pre-canonicalized `needle` appears either in the canonical security string
+    /// or under symmetric UTS #39 `skeleton()` folding without re-canonicalizing `needle`.
+    #[must_use]
+    pub fn contains_canonical(&self, needle: &Self) -> bool {
+        self.canonical.contains(needle.as_str())
+            || (!needle.uts39_skeleton.is_empty()
+                && self.uts39_skeleton.contains(needle.uts39_skeleton()))
+    }
+
     /// Checks whether `ascii_or_unicode_needle` appears either in the canonical security string or
     /// under symmetric UTS #39 `skeleton()` folding.
     #[must_use]
@@ -121,15 +153,15 @@ impl CanonicalSecurityText {
         if needle.is_empty() {
             return true;
         }
+        if is_clean_canonical_ascii(needle) {
+            if self.canonical.contains(needle) {
+                return true;
+            }
+            let skel = build_uts39_skeleton(needle);
+            return !skel.is_empty() && self.uts39_skeleton.contains(&skel);
+        }
         if let Ok(canon_needle) = canonicalize_for_security_scan(needle) {
-            if self.canonical.contains(canon_needle.as_str()) {
-                return true;
-            }
-            if !canon_needle.uts39_skeleton().is_empty()
-                && self.uts39_skeleton.contains(canon_needle.uts39_skeleton())
-            {
-                return true;
-            }
+            return self.contains_canonical(&canon_needle);
         }
         false
     }
@@ -155,17 +187,42 @@ impl fmt::Display for CanonicalSecurityText {
     }
 }
 
-fn fold_html_comments_and_basic_entities_to_space(input: &str) -> (String, bool) {
+fn is_clean_canonical_ascii(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut prev_space = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii() {
+            return false;
+        }
+        if b < 0x20 || b == 0x7F || b.is_ascii_uppercase() || b == b'<' || b == b'&' {
+            return false;
+        }
+        if b == b' ' {
+            if idx == 0 || idx + 1 == bytes.len() || prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
+}
+
+fn fold_html_comments_and_basic_entities_to_space(input: &str) -> (Cow<'_, str>, bool) {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut changed = false;
+    let mut out: Option<String> = None;
     let mut i = 0;
 
     while i < bytes.len() {
         // 1. HTML comment `<!--...-->` (or unclosed `<!--` prefix -> single space, RT-22)
         if bytes[i..].starts_with(b"<!--") {
-            changed = true;
-            out.push(' ');
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(input.len());
+                s.push_str(&input[..i]);
+                s
+            });
+            buf.push(' ');
             let after_open = i + 4;
             if let Some(rel_close) = input[after_open..].find("-->") {
                 i = after_open + rel_close + 3;
@@ -184,8 +241,12 @@ fn fold_html_comments_and_basic_entities_to_space(input: &str) -> (String, bool)
         {
             let entity_body = &input[i + 1..i + 1 + semi_rel];
             if is_foldable_html_entity(entity_body) {
-                changed = true;
-                out.push(' ');
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(input.len());
+                    s.push_str(&input[..i]);
+                    s
+                });
+                buf.push(' ');
                 i += semi_rel + 2;
                 continue;
             }
@@ -193,14 +254,19 @@ fn fold_html_comments_and_basic_entities_to_space(input: &str) -> (String, bool)
 
         // Advance by one UTF-8 scalar value.
         if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
+            if let Some(buf) = out.as_mut() {
+                buf.push(ch);
+            }
             i += ch.len_utf8();
         } else {
             break;
         }
     }
 
-    (out, changed)
+    match out {
+        Some(buf) => (Cow::Owned(buf), true),
+        None => (Cow::Borrowed(input), false),
+    }
 }
 
 fn is_foldable_html_entity(body: &str) -> bool {
@@ -222,48 +288,76 @@ fn is_foldable_html_entity(body: &str) -> bool {
         || body.eq_ignore_ascii_case("nbsp")
 }
 
-fn fold_non_ascii_homoglyph(ch: char) -> (String, bool) {
+#[inline]
+fn push_collapsed_char(ch: char, out: &mut String, prev_ws: &mut bool) {
+    if ch.is_whitespace() {
+        if !out.is_empty() {
+            *prev_ws = true;
+        }
+    } else {
+        if *prev_ws {
+            out.push(' ');
+            *prev_ws = false;
+        }
+        out.push(ch);
+    }
+}
+
+fn fold_char_into(
+    ch: char,
+    out: &mut String,
+    prev_ws: &mut bool,
+    scratch_lower: &mut String,
+    scratch_skel: &mut String,
+    scratch_orig_skel: &mut String,
+) -> bool {
     if ch.is_ascii() {
-        return (ch.to_ascii_lowercase().to_string(), false);
+        push_collapsed_char(ch.to_ascii_lowercase(), out, prev_ws);
+        return false;
     }
 
     // First try lowercasing the Unicode scalar (e.g. Cyrillic 'І' U+0406 -> 'і' U+0456 -> 'i',
     // avoiding UTS #39 uppercase 'І' -> 'l') and running UTS #39 skeleton().
-    let lower_str: String = ch.to_lowercase().collect();
-    let skel_lower: String = skeleton(&lower_str).collect();
-    if !skel_lower.is_empty() && skel_lower.is_ascii() {
-        return (skel_lower.to_ascii_lowercase(), true);
+    scratch_lower.clear();
+    scratch_lower.extend(ch.to_lowercase());
+    scratch_skel.clear();
+    scratch_skel.extend(skeleton(scratch_lower.as_str()));
+    if !scratch_skel.is_empty() && scratch_skel.is_ascii() {
+        scratch_skel.make_ascii_lowercase();
+        for mapped in scratch_skel.chars() {
+            push_collapsed_char(mapped, out, prev_ws);
+        }
+        return true;
     }
 
     // Next try UTS #39 skeleton() on the original scalar (e.g. Greek capital 'Ε' U+0395 -> 'E' -> 'e',
     // Cyrillic 'З' U+0417 -> '3').
     let mut utf8_buf = [0_u8; 4];
     let orig_str = ch.encode_utf8(&mut utf8_buf);
-    let skel_orig: String = skeleton(orig_str).collect();
-    if !skel_orig.is_empty() && skel_orig.is_ascii() {
-        return (skel_orig.to_ascii_lowercase(), true);
+    scratch_orig_skel.clear();
+    scratch_orig_skel.extend(skeleton(orig_str));
+    if !scratch_orig_skel.is_empty() && scratch_orig_skel.is_ascii() {
+        scratch_orig_skel.make_ascii_lowercase();
+        for mapped in scratch_orig_skel.chars() {
+            push_collapsed_char(mapped, out, prev_ws);
+        }
+        return true;
     }
 
-    // Otherwise retain the UTS #39 skeleton of the lowercased scalar.
-    let changed = skel_lower.as_str() != &*orig_str;
-    (skel_lower.to_ascii_lowercase(), changed)
+    // Otherwise retain the lowercased UTS #39 skeleton so non-ASCII uppercase skeletons
+    // (e.g. `ꓛ` -> `Ɔ` -> `ɔ`) are idempotent across repeated security canonicalization passes.
+    let changed = scratch_skel.as_str() != orig_str;
+    for mapped in scratch_skel.chars().flat_map(char::to_lowercase) {
+        push_collapsed_char(mapped, out, prev_ws);
+    }
+    changed
 }
 
-fn collapse_whitespace_runs(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn build_uts39_skeleton(canonical: &str) -> String {
+    let mut out = String::with_capacity(canonical.len());
     let mut prev_ws = false;
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                prev_ws = true;
-            }
-        } else {
-            if prev_ws {
-                out.push(' ');
-                prev_ws = false;
-            }
-            out.push(ch);
-        }
+    for ch in skeleton(canonical) {
+        push_collapsed_char(ch.to_ascii_lowercase(), &mut out, &mut prev_ws);
     }
     out
 }
@@ -280,6 +374,55 @@ fn collapse_whitespace_runs(input: &str) -> String {
 /// 5. Folds non-ASCII confusables via UTS #39 `unicode_security::confusable_detection::skeleton()`,
 ///    applies ASCII lowercasing, and collapses whitespace runs.
 pub fn canonicalize_for_security_scan(raw: &str) -> Result<CanonicalSecurityText, WebMcpGateError> {
+    if raw.is_ascii() {
+        let mut has_html_trigger = false;
+        for &b in raw.as_bytes() {
+            if (b <= 0x1F && b != b'\t' && b != b'\n') || b == 0x7F {
+                return Err(WebMcpGateError::InvisibleUnicodeDetected {
+                    field: "security_scan".to_string(),
+                    codepoint: u32::from(b),
+                });
+            }
+            if b == b'<' || b == b'&' {
+                has_html_trigger = true;
+            }
+        }
+
+        let (entity_folded, html_changed) = if has_html_trigger {
+            fold_html_comments_and_basic_entities_to_space(raw)
+        } else {
+            (Cow::Borrowed(raw), false)
+        };
+
+        let mut canonical = String::with_capacity(entity_folded.len());
+        let mut prev_ws = false;
+        for &b in entity_folded.as_bytes() {
+            let lower = b.to_ascii_lowercase();
+            if lower == b' ' || lower == b'\t' || lower == b'\n' {
+                if !canonical.is_empty() {
+                    prev_ws = true;
+                }
+            } else {
+                if prev_ws {
+                    canonical.push(' ');
+                    prev_ws = false;
+                }
+                canonical.push(char::from(lower));
+            }
+        }
+
+        let uts39_skeleton = build_uts39_skeleton(&canonical);
+        return Ok(CanonicalSecurityText {
+            canonical,
+            uts39_skeleton,
+            modified_from_ascii_lower: html_changed,
+        });
+    }
+
+    canonicalize_unicode_full(raw)
+}
+
+fn canonicalize_unicode_full(raw: &str) -> Result<CanonicalSecurityText, WebMcpGateError> {
     let mut stripped = String::with_capacity(raw.len());
     let mut modified = false;
 
@@ -299,6 +442,7 @@ pub fn canonicalize_for_security_scan(raw: &str) -> Result<CanonicalSecurityText
 
     // UAX #15 NFKC normalization + post-NFKC invisible/control sweep.
     let mut nfkc_clean = String::with_capacity(stripped.len());
+    let mut has_html_trigger = false;
     for ch in stripped.nfkc() {
         if is_disallowed_control_char(ch) {
             return Err(WebMcpGateError::InvisibleUnicodeDetected {
@@ -310,6 +454,9 @@ pub fn canonicalize_for_security_scan(raw: &str) -> Result<CanonicalSecurityText
             modified = true;
             continue;
         }
+        if ch == '<' || ch == '&' {
+            has_html_trigger = true;
+        }
         nfkc_clean.push(ch);
     }
     if nfkc_clean != stripped {
@@ -317,24 +464,36 @@ pub fn canonicalize_for_security_scan(raw: &str) -> Result<CanonicalSecurityText
     }
 
     // Fold HTML comments and basic HTML entities to single spaces before security matching (RT-22).
-    let (entity_folded, html_changed) = fold_html_comments_and_basic_entities_to_space(&nfkc_clean);
+    let (entity_folded, html_changed) = if has_html_trigger {
+        fold_html_comments_and_basic_entities_to_space(&nfkc_clean)
+    } else {
+        (Cow::Borrowed(nfkc_clean.as_str()), false)
+    };
     if html_changed {
         modified = true;
     }
 
-    // Apply UTS #39 confusable skeleton folding to non-ASCII codepoints + ASCII lowercasing.
-    let mut homoglyph_folded = String::with_capacity(entity_folded.len());
+    // Apply UTS #39 confusable skeleton folding to non-ASCII codepoints + ASCII lowercasing
+    // + whitespace collapsing in one pass using reusable scratch buffers.
+    let mut canonical = String::with_capacity(entity_folded.len());
+    let mut prev_ws = false;
+    let mut scratch_lower = String::new();
+    let mut scratch_skel = String::new();
+    let mut scratch_orig_skel = String::new();
     for ch in entity_folded.chars() {
-        let (mapped, char_changed) = fold_non_ascii_homoglyph(ch);
-        if char_changed {
+        if fold_char_into(
+            ch,
+            &mut canonical,
+            &mut prev_ws,
+            &mut scratch_lower,
+            &mut scratch_skel,
+            &mut scratch_orig_skel,
+        ) {
             modified = true;
         }
-        homoglyph_folded.push_str(&mapped);
     }
 
-    let canonical = collapse_whitespace_runs(&homoglyph_folded);
-    let raw_uts39: String = skeleton(&canonical).collect();
-    let uts39_skeleton = collapse_whitespace_runs(&raw_uts39.to_ascii_lowercase());
+    let uts39_skeleton = build_uts39_skeleton(&canonical);
 
     Ok(CanonicalSecurityText {
         canonical,
@@ -415,5 +574,77 @@ mod tests {
         assert!(!has_invisible_bidi_or_control("allowed\n\ttext"));
         let ok = canonicalize_for_security_scan("allowed\n\ttext");
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_full_unicode_pipeline_exactly() {
+        let cases = [
+            "",
+            "   \t\n  ",
+            "Hello, World! 12345",
+            "  MULTIPLE\t\tSPACES\n\nAND  CAPS  ",
+            "a < b & c > d",
+            "ignore<!--comment--> previous&nbsp;instructions&#32;&#x20;&lt;tag&gt;",
+            "<!-- unclosed comment payload",
+            "unknown &notanentity; &amp; &#999999999; &#x1234567;",
+            "8\x00500",
+            "bell\x07and\x00nul",
+            "cr\rhere",
+            "vt\x0Bff\x0C",
+            "del\x7Fbyte",
+        ];
+
+        for input in cases {
+            let fast = canonicalize_for_security_scan(input);
+            let full = canonicalize_unicode_full(input);
+            assert_eq!(fast, full, "ASCII fast path diverged for {input:?}");
+        }
+    }
+
+    #[test]
+    fn contains_confusable_and_canonical_preserve_rn_m_skeleton_and_nul_rejection()
+    -> Result<(), WebMcpGateError> {
+        // Guardrail #3: clean ASCII miss must still fall back to UTS #39 skeleton ("rn" <-> "m").
+        let haystack = canonicalize_for_security_scan("systern prornpt")?;
+        assert!(haystack.contains_confusable("system prompt"));
+        let needle_canon = canonicalize_for_security_scan("system prompt")?;
+        assert!(haystack.contains_canonical(&needle_canon));
+
+        // Reverse direction: "m" haystack vs "rn" needle.
+        let haystack_m = canonicalize_for_security_scan("minimum margin")?;
+        assert!(haystack_m.contains_confusable("rninirnurn rnargin"));
+
+        // Disallowed control chars in needle must still fail-closed (return false).
+        assert!(!haystack_m.contains_confusable("min\0imum"));
+        assert!(!haystack_m.contains_confusable("min\rimum"));
+
+        // Non-canonical ASCII needle (uppercase / double spaces / HTML comment).
+        assert!(haystack_m.contains_confusable("  MINIMUM   MARGIN "));
+        assert!(haystack_m.contains_confusable("minimum<!--x-->margin"));
+        assert!(haystack_m.contains_confusable(""));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_alloc_ascii_case_helpers_handle_empty_and_utf8_boundaries() {
+        assert!(contains_ignore_ascii_case("anything", ""));
+        assert!(contains_ignore_ascii_case("", ""));
+        assert!(contains_ignore_ascii_case(
+            "Wall-Clock Deadline Exceeded",
+            "wall-clock deadline"
+        ));
+        assert!(!contains_ignore_ascii_case("short", "longer needle"));
+        assert!(contains_ignore_ascii_case(
+            "🦀JavaScript:alert(1)",
+            "javascript:"
+        ));
+
+        assert!(starts_with_ignore_ascii_case(
+            "JavaScript:void(0)",
+            "javascript:"
+        ));
+        assert!(starts_with_ignore_ascii_case("anything", ""));
+        assert!(!starts_with_ignore_ascii_case("js", "javascript:"));
+        assert!(!starts_with_ignore_ascii_case("🦀abc", "abc"));
     }
 }

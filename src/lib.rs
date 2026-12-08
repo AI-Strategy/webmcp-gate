@@ -14,50 +14,63 @@
 
 pub mod a2a;
 pub mod attestation;
+#[cfg(feature = "cdp")]
 pub mod cdp;
 pub mod error;
+#[cfg(feature = "evals")]
 pub mod evals;
+#[cfg(feature = "gemini-decision-core")]
 pub mod gemini_decision;
+#[cfg(feature = "http-server")]
 pub mod http_server;
 pub mod jcs;
 pub mod lean_cosigner;
+#[cfg(feature = "negotiation")]
 pub mod negotiation;
 pub mod policy;
+#[cfg(feature = "producer")]
 pub mod producer;
 pub mod reputation;
 pub mod sales;
 pub mod sanitizer;
+#[cfg(feature = "simulations")]
 pub mod simulations;
+#[cfg(feature = "skills")]
 pub mod skills;
 pub mod types;
 pub mod unicode_guard;
 pub mod verified_kernel;
 pub mod yaml_safe;
 
+#[cfg(feature = "cdp")]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "cdp")]
 use crate::cdp::{LoopbackCdpClient, resolve_active_page_cdp_endpoint};
 use crate::error::WebMcpGateError;
 pub use crate::policy::ToolSurfaceDiff;
-use crate::policy::{
-    PinnedToolRegistry, PinnedToolSummary, ProjectedWebMcpTool, WebMcpCapabilityToken,
-    WebMcpGatePolicy,
-};
+#[cfg(feature = "cdp")]
+use crate::policy::{PinnedToolRegistry, PinnedToolSummary, WebMcpCapabilityToken};
+use crate::policy::{ProjectedWebMcpTool, WebMcpGatePolicy};
+use crate::sanitizer::validate_projected_tool;
+#[cfg(feature = "cdp")]
 use crate::sanitizer::{
     CatalogFilterSpec, SanitizedToolOutput, SpotlightingNonce, filter_sales_catalog_value,
-    sanitize_and_scrub_tool_output_with_nonce, validate_projected_tool,
-    validate_value_against_output_schema,
+    sanitize_and_scrub_tool_output_with_nonce, validate_value_against_output_schema,
 };
+#[cfg(feature = "cdp")]
 use crate::types::CanonicalOrigin;
 pub use crate::types::{
     WEBMCP_SPEC_MAX_TOOL_NAME_CHARS, WebMcpToolName, is_valid_webmcp_tool_name_charset,
 };
 
 /// Default loopback CDP WebSocket timeout used by live discovery and invocation helpers.
+#[cfg(feature = "cdp")]
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default in-page `AbortSignal` / native `WebMCP.invokeTool` timeout in milliseconds.
+#[cfg(feature = "cdp")]
 const DEFAULT_TOOL_EXEC_TIMEOUT_MS: u64 = 15_000;
 
 /// Cryptographic audit receipt emitted for every WebMCP discovery or read-only tool invocation.
@@ -171,6 +184,7 @@ pub fn sanitize_discovered_tools(
 
 /// Connects to the resolved active page loopback CDP endpoint, discovers Chrome 160
 /// `WebMCP` / `document.modelContext` tools on the active tab, and validates them against `policy`.
+#[cfg(feature = "cdp")]
 pub fn discover_live_cdp_tools(
     caller_id: &str,
     policy: &WebMcpGatePolicy,
@@ -185,6 +199,7 @@ pub fn discover_live_cdp_tools(
 /// Discovers Chrome 160 WebMCP tools over loopback CDP (preferring `preferred_origin` when
 /// resolving `/json/list` targets), validates them, and pins them into `registry` with
 /// cryptographic `schema_jcs_blake3` digests for progressive disclosure and rug-pull defense.
+#[cfg(feature = "cdp")]
 pub fn discover_and_pin_live_cdp_tools(
     caller_id: &str,
     preferred_origin: Option<&str>,
@@ -203,6 +218,7 @@ pub fn discover_and_pin_live_cdp_tools(
 /// Evaluates read-only policy and executes a validated WebMCP tool over loopback CDP,
 /// validating Chrome 159+ `outputSchema` (when present), scrubbing secrets, neutralizing Markdown
 /// beacons, and wrapping `untrustedContentHint` outputs.
+#[cfg(feature = "cdp")]
 pub fn invoke_live_readonly_cdp_tool(
     caller_id: &str,
     tool: &ProjectedWebMcpTool,
@@ -280,6 +296,7 @@ pub fn invoke_live_readonly_cdp_tool(
 /// Invokes a previously pinned read-only WebMCP tool from `registry` after verifying
 /// `expected_schema_jcs_blake3` (blocking mid-session rug pulls), validating `outputSchema`,
 /// optionally applying an out-of-context [`CatalogFilterSpec`], and sanitizing/scrubbing output.
+#[cfg(feature = "cdp")]
 #[allow(clippy::too_many_arguments)]
 pub fn invoke_pinned_readonly_cdp_tool(
     caller_id: &str,
@@ -359,6 +376,7 @@ pub fn invoke_pinned_readonly_cdp_tool(
 /// navigation-epoch-bound [`WebMcpCapabilityToken`] (`SOTA-06`) and `expected_schema_jcs_blake3`
 /// (`RT-08`), advancing `registry`'s `nav_epoch` automatically if execution triggers navigation,
 /// and wrapping output in a fresh 128-bit CSPRNG [`SpotlightingNonce`] envelope (`SOTA-02`).
+#[cfg(feature = "cdp")]
 #[allow(clippy::too_many_arguments)]
 pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
     caller_id: &str,
@@ -405,7 +423,10 @@ pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
 
     if exec.navigation_triggered {
         let _ = registry.bump_navigation_epoch(&canonical_origin);
-    } else if let Some(output_schema) = pinned_tool.output_schema.as_ref() {
+    }
+    if !(exec.navigation_triggered && exec.result.is_null())
+        && let Some(output_schema) = pinned_tool.output_schema.as_ref()
+    {
         validate_value_against_output_schema(&pinned_tool.name, output_schema, &exec.result)?;
     }
 
@@ -548,9 +569,11 @@ pub fn build_mcp_elicitation_create_hitl_request(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    #[cfg(feature = "cdp")]
     use std::io::Cursor;
 
     use super::*;
+    #[cfg(feature = "cdp")]
     use crate::cdp::{
         build_chrome160_get_tools_js, encode_client_ws_text_frame, read_server_ws_frame,
     };
@@ -683,6 +706,7 @@ mod tests {
         assert_eq!(out.scrubbed_spans.len(), 2);
     }
 
+    #[cfg(feature = "cdp")]
     #[test]
     fn chrome160_js_builder_uses_document_model_context_and_ws_frame_roundtrips()
     -> Result<(), WebMcpGateError> {
