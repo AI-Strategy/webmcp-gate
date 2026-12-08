@@ -1,0 +1,29 @@
+[package]
+name = "webmcp-gate"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Crispin Courtenay", "Gemini"]
+license = "Apache-2.0"
+repository = "https://github.com/AI-Strategy/webmcp-gate"
+readme = "README.md"
+keywords = ["webmcp", "mcp", "a2a", "security", "chrome"]
+categories = ["authentication", "cryptography", "network-programming", "web-programming"]
+description = "Zero-trust Chrome 149-162 document.modelContext (WebMCP) consumer/producer bridge, progressive MCP Skills server, Google A2A v1.0 + UCP/AP2 Sales Gate, Deterministic Negotiation Arbiter, and Receipt-Backed Agent Reputation."
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1.8"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.10"
+thiserror = "2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

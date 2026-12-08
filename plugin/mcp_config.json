@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "webmcp-gate": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/webmcp-gate-launcher.mjs",
+        "mcp"
+      ],
+      "env": {
+        "WEBMCP_GATE_CDP_URL": "ws://127.0.0.1:9222/devtools/browser",
+        "WEBMCP_GATE_ALLOWED_DOMAINS": "",
+        "WEBMCP_GATE_ENABLE_AP2_GATED_SALES": "false"
+      }
+    }
+  }
+}
