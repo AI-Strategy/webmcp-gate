@@ -1,8 +1,34 @@
 //! Zero-Knowledge A2A Commercial Negotiation Arbiter, Deterministic Business Governance Engine,
 //! Outbound Reservation-Price Leakage DLP Guard, OWASP ASI07 Inbound Injection Firewall, and
-//! Split-Key Bilateral AP2 `CartMandate` Compiler (`v0.4.0` — `RT-04`, `RT-07`, `RT-22`–`RT-28`, `SOTA-08`).
+//! Split-Key Bilateral AP2 `CartMandate` Compiler (`v0.4.0` — `RT-04`, `RT-07`, `RT-22`–`RT-28`, `RT-35`, `RT-41`, `RT-42`, `SOTA-08`).
 //!
 //! # Architectural Rationale & Decision Record (`v0.3.0` -> `v0.4.0`)
+//! - **Memory & Cardinality Bounds Across Envelopes, Sessions & Policies (`RT-35`):**
+//!   All wire identifiers, rationales, confidential BATNA DLP markers, volume discount schedules,
+//!   Give-Get reciprocity vectors, pinned SKU catalogs, and session history sets enforce strict
+//!   compile-time byte and cardinality ceilings (`sku <= 128`, `item_name <= 256`,
+//!   `category <= 128`, `negotiation_id <= 128`, `proposal_id <= 128`, `proposer_agent_id`
+//!   canonical [`PrincipalId`] `<= 128`, `rationale <= 2_048`, `confidential_markers <= 64 x 128B`,
+//!   `volume_tiers <= 32`, `give_get_rules <= 32`) so adversarial payloads cannot trigger
+//!   unbounded heap growth or quadratic DLP/JCS scans.
+//! - **Always-Recomputed Complete `SalesGovernancePolicy` JCS+BLAKE3 Digest (`RT-42`):**
+//!   [`SalesGovernancePolicy::validate`], [`SalesGovernancePolicy::evaluate_proposal_governance`],
+//!   and `Deserialize for SalesGovernancePolicy` never trust `policy_jcs_blake3` merely for having
+//!   length `64`: they unconditionally recompute [`SalesGovernancePolicy::compute_policy_jcs_blake3`]
+//!   over the complete policy specification (including `policy_id`, `currency_spec`,
+//!   `allowed_skus`, `list_unit_price_minor`, `unit_cost_basis_minor`, all 11 scalar governance
+//!   rules, tax corridor bounds, explicit DoA ceilings, `volume_tiers`, and `give_get_rules`) and
+//!   fail closed with [`WebMcpGateError::InvalidGovernancePolicy`] on any non-empty hex mismatch.
+//! - **Tax Corridor, Explicit Director DoA Ceiling, Oscillation Deadlock & Signed HITL Resume (`RT-41`):**
+//!   [`SalesGovernancePolicy`] enforces a configurable `[min_tax_rate_bps, max_tax_rate_bps]`
+//!   corridor (`0..=3_000` bps of `subtotal_minor` by default) blocking tax-inflation griefing,
+//!   supports explicit `director_approval_deal_minor` (and overflow-free midpoint fallback at
+//!   high `u64` ceilings) feeding [`crate::verified_kernel::KernelDoaPolicy`], tracks
+//!   `seen_self_param_hashes` / `seen_counterparty_param_hashes` on [`NegotiationSession`] to emit
+//!   [`WebMcpGateError::NegotiationDeadlock`] on oscillating or stalled proposals, and requires a
+//!   cryptographically verified [`DoaHitlApprovalTicket`] (`JwsArtifactTyp::A2aDoaHitlTicket`) in
+//!   [`NegotiationArbiter::resume_hitl_escalated_move`] (emitting
+//!   [`WebMcpGateError::GovernanceEscalationRequired`] on unapproved escalation bypass attempts).
 //! - **Two-Pass Canonical UTS #39 ASI07 Firewall & Currency/Word-Aware Outbound DLP (`RT-22`, `RT-27`):**
 //!   Downstream tokenizers fold UAX #15 NFKC fullwidth digits (`"８５００"` -> `"8500"`), UTS #39
 //!   confusables, and HTML comments (`"ignore<!--x--> previous"`, `"$1<!--x-->250.00"`). Every
@@ -45,10 +71,10 @@
 //!   [`buyer_countersign_cart_draft`] enforce principal-separated dual-key signing and single-spend
 //!   [`SpentDealLedger`] protection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -109,15 +135,74 @@ pub const UNTRUSTED_COUNTERPARTY_RATIONALE_OPEN: &str = "<untrusted_counterparty
 /// Closing spotlighting delimiter wrapping surviving untrusted inbound counterparty rationales (`RT-27`).
 pub const UNTRUSTED_COUNTERPARTY_RATIONALE_CLOSE: &str = "</untrusted_counterparty_rationale>";
 
-/// Maximum permitted character length for inbound or outbound negotiation rationale text.
-pub const MAX_NEGOTIATION_RATIONALE_CHARS: usize = 2_000;
+/// Maximum permitted character length for inbound or outbound negotiation rationale text (`RT-35`).
+pub const MAX_NEGOTIATION_RATIONALE_CHARS: usize = 2_048;
 
-/// Maximum permitted character length for structured negotiation identifiers (`sku`, `item_name`,
-/// `category`, `negotiation_id`, `proposal_id`, `proposer_agent_id`).
+/// Maximum permitted UTF-8 byte length for inbound or outbound negotiation rationale text (`RT-35`).
+pub const MAX_NEGOTIATION_RATIONALE_BYTES: usize = 2_048;
+
+/// Maximum permitted character length for structured negotiation identifiers (`item_name <= 256`, `RT-35`).
 pub const MAX_NEGOTIATION_IDENTIFIER_CHARS: usize = 256;
+
+/// Hard UTF-8 byte ceiling for `sku` identifiers (`RT-35`).
+pub const MAX_NEGOTIATION_SKU_BYTES: usize = 128;
+
+/// Hard UTF-8 byte ceiling for `item_name` descriptors (`RT-35`).
+pub const MAX_NEGOTIATION_ITEM_NAME_BYTES: usize = 256;
+
+/// Hard UTF-8 byte ceiling for `category` identifiers (`RT-35`).
+pub const MAX_NEGOTIATION_CATEGORY_BYTES: usize = 128;
+
+/// Hard UTF-8 byte ceiling for `negotiation_id` identifiers (`RT-35`).
+pub const MAX_NEGOTIATION_ID_BYTES: usize = 128;
+
+/// Hard UTF-8 byte ceiling for `proposal_id` identifiers (`RT-35`).
+pub const MAX_NEGOTIATION_PROPOSAL_ID_BYTES: usize = 128;
+
+/// Hard UTF-8 byte ceiling for `proposer_agent_id` (`PrincipalId`, `RT-35`).
+pub const MAX_NEGOTIATION_PROPOSER_AGENT_ID_BYTES: usize = 128;
+
+/// Hard cardinality ceiling on `BatnaEnvelope::confidential_markers` (`RT-35`).
+pub const MAX_CONFIDENTIAL_MARKERS: usize = 64;
+
+/// Hard UTF-8 byte ceiling on each marker inside `BatnaEnvelope::confidential_markers` (`RT-35`).
+pub const MAX_CONFIDENTIAL_MARKER_BYTES: usize = 128;
+
+/// Hard cardinality ceiling on `SalesGovernancePolicy::volume_tiers` (`RT-35`).
+pub const MAX_VOLUME_DISCOUNT_TIERS: usize = 32;
+
+/// Hard cardinality ceiling on `SalesGovernancePolicy::give_get_rules` (`RT-35`).
+pub const MAX_GIVE_GET_RULES: usize = 32;
+
+/// Hard cardinality ceiling on `SalesGovernancePolicy::allowed_skus` (`RT-35`).
+pub const MAX_ALLOWED_SKUS: usize = 256;
+
+/// Hard cardinality ceiling on per-session seen parameter-vector hashes (`RT-35`, `RT-41`).
+pub const MAX_SESSION_SEEN_PARAM_HASHES: usize = 256;
+
+/// Hard cardinality ceiling on per-session spent `DoaHitlApprovalTicket` IDs (`RT-35`, `RT-41`).
+pub const MAX_SESSION_SPENT_DOA_TICKETS: usize = 64;
+
+/// Default minimum permitted tax rate in basis points of `subtotal_minor` (`0 bps == 0.00%`, `RT-41`).
+pub const DEFAULT_MIN_TAX_RATE_BPS: u16 = 0;
+
+/// Default maximum permitted tax rate in basis points of `subtotal_minor` (`3_000 bps == 30.00%`, `RT-41`).
+pub const DEFAULT_MAX_TAX_RATE_BPS: u16 = 3_000;
+
+/// Maximum single-round `payment_net_days` concession (`45` days) preventing non-price term dumping (`RT-41`).
+pub const MAX_SINGLE_ROUND_NET_DAYS_CONCESSION: u16 = 45;
+
+/// Maximum single-round `delivery_sla_days` concession (`30` days) preventing SLA dumping (`RT-41`).
+pub const MAX_SINGLE_ROUND_DELIVERY_SLA_CONCESSION: u16 = 30;
+
+/// Maximum single-round `warranty_months` concession (`24` months) preventing warranty dumping (`RT-41`).
+pub const MAX_SINGLE_ROUND_WARRANTY_MONTHS_CONCESSION: u16 = 24;
 
 /// JOSE `typ` header value emitted on [`NegotiationProposal`] detached Ed25519 JWS signatures.
 pub const NEGOTIATION_PROPOSAL_JWS_TYP: &str = "a2a-negotiation-proposal+jws";
+
+/// JOSE `typ` header value required on [`DoaHitlApprovalTicket`] detached Ed25519 JWS signatures (`RT-41`).
+pub const DOA_HITL_TICKET_JWS_TYP: &str = "a2a-doa-hitl-ticket+jws";
 
 /// Uniform opaque policy rejection codes for Zero-Oracle BATNA non-interference (`RT-26`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,21 +310,18 @@ fn contains_html_comment_delimiter(raw: &str) -> bool {
     raw.contains("<!--") || raw.contains("-->")
 }
 
-/// Validates a single-line negotiation identifier (`negotiation_id`, `proposal_id`,
-/// `proposer_agent_id`, `sku`, `item_name`, `category`) against empty text, oversize payloads,
-/// any C0/C1 control character (`\0`, `\r`, `\n`, `\t`, `DEL`, `U+0080..=U+009F`), invisible/Bidi
-/// codepoints, and literal `<!--` / `-->` HTML comment delimiters (`RT-22`, `RT-27`).
-fn validate_negotiation_identifier_hygiene(field: &str, raw: &str) -> Result<(), WebMcpGateError> {
+/// Validates a single-line negotiation field against empty text, any C0/C1 control character
+/// (`\0`, `\r`, `\n`, `\t`, `DEL`, `U+0080..=U+009F`), invisible/Bidi codepoints, literal
+/// `<!--` / `-->` HTML comment delimiters, and field-specific UTF-8 byte & char ceilings
+/// (`RT-22`, `RT-27`, `RT-35`).
+fn validate_negotiation_field_hygiene_bounded(
+    field: &str,
+    raw: &str,
+    max_bytes: usize,
+) -> Result<(), WebMcpGateError> {
     if raw.trim().is_empty() {
         return Err(WebMcpGateError::NegotiationPolicyViolation {
             reason: format!("negotiation field '{field}' must not be empty"),
-        });
-    }
-    if raw.chars().count() > MAX_NEGOTIATION_IDENTIFIER_CHARS {
-        return Err(WebMcpGateError::NegotiationPolicyViolation {
-            reason: format!(
-                "negotiation field '{field}' exceeds maximum identifier length ({MAX_NEGOTIATION_IDENTIFIER_CHARS})"
-            ),
         });
     }
     for ch in raw.chars() {
@@ -255,6 +337,64 @@ fn validate_negotiation_identifier_hygiene(field: &str, raw: &str) -> Result<(),
             field: field.to_string(),
             pattern: "html_comment_delimiter".to_string(),
         });
+    }
+    if raw.len() > max_bytes || raw.chars().count() > max_bytes {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!(
+                "negotiation field '{field}' exceeds maximum identifier length ({max_bytes})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_negotiation_identifier_hygiene(field: &str, raw: &str) -> Result<(), WebMcpGateError> {
+    validate_negotiation_field_hygiene_bounded(field, raw, MAX_NEGOTIATION_ID_BYTES)
+}
+
+fn validate_negotiation_principal_id(
+    field: &str,
+    raw: &str,
+) -> Result<PrincipalId, WebMcpGateError> {
+    for ch in raw.chars() {
+        if is_any_control_char(ch) || is_invisible_or_bidi_char(ch) {
+            return Err(WebMcpGateError::InvisibleUnicodeDetected {
+                field: field.to_string(),
+                codepoint: ch as u32,
+            });
+        }
+    }
+    if contains_html_comment_delimiter(raw) {
+        return Err(WebMcpGateError::ToolPoisoningDetected {
+            field: field.to_string(),
+            pattern: "html_comment_delimiter".to_string(),
+        });
+    }
+    PrincipalId::parse(raw)
+}
+
+fn validate_confidential_markers_bounds(markers: &[String]) -> Result<(), WebMcpGateError> {
+    if markers.len() > MAX_CONFIDENTIAL_MARKERS {
+        return Err(WebMcpGateError::CapacityExceeded {
+            container: "BatnaEnvelope::confidential_markers".to_string(),
+            limit: MAX_CONFIDENTIAL_MARKERS,
+        });
+    }
+    for (idx, marker) in markers.iter().enumerate() {
+        for ch in marker.chars() {
+            if is_any_control_char(ch) || is_invisible_or_bidi_char(ch) {
+                return Err(WebMcpGateError::InvisibleUnicodeDetected {
+                    field: format!("batna.confidential_markers[{idx}]"),
+                    codepoint: ch as u32,
+                });
+            }
+        }
+        if marker.len() > MAX_CONFIDENTIAL_MARKER_BYTES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: format!("BatnaEnvelope::confidential_markers[{idx}]"),
+                limit: MAX_CONFIDENTIAL_MARKER_BYTES,
+            });
+        }
     }
     Ok(())
 }
@@ -661,15 +801,122 @@ pub struct PinnedSkuCatalogEntry {
 
 impl PinnedSkuCatalogEntry {
     pub fn validate(&self) -> Result<(), WebMcpGateError> {
-        validate_negotiation_identifier_hygiene("catalog.sku", &self.sku)?;
-        validate_negotiation_identifier_hygiene("catalog.item_name", &self.item_name)?;
-        validate_negotiation_identifier_hygiene("catalog.category", &self.category)?;
+        validate_negotiation_field_hygiene_bounded(
+            "catalog.sku",
+            &self.sku,
+            MAX_NEGOTIATION_SKU_BYTES,
+        )?;
+        validate_negotiation_field_hygiene_bounded(
+            "catalog.item_name",
+            &self.item_name,
+            MAX_NEGOTIATION_ITEM_NAME_BYTES,
+        )?;
+        validate_negotiation_field_hygiene_bounded(
+            "catalog.category",
+            &self.category,
+            MAX_NEGOTIATION_CATEGORY_BYTES,
+        )?;
         if self.list_unit_price_minor == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "PinnedSkuCatalogEntry requires list_unit_price_minor > 0".to_string(),
             });
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct YamlRuleScalarBinding {
+    min_seller_reputation_for_hnp: u8,
+    min_buyer_reputation_for_net_terms: u8,
+    give_get_min_qty_for_high_discount: u64,
+    give_get_max_net_days_for_high_discount: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SalesGovernanceExtendedConfig {
+    min_tax_rate_bps: u16,
+    max_tax_rate_bps: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    director_approval_deal_minor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    director_approval_discount_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cfo_approval_deal_minor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yaml_rule_scalars: Option<YamlRuleScalarBinding>,
+}
+
+impl Default for SalesGovernanceExtendedConfig {
+    fn default() -> Self {
+        Self {
+            min_tax_rate_bps: DEFAULT_MIN_TAX_RATE_BPS,
+            max_tax_rate_bps: DEFAULT_MAX_TAX_RATE_BPS,
+            director_approval_deal_minor: None,
+            director_approval_discount_bps: None,
+            cfo_approval_deal_minor: None,
+            yaml_rule_scalars: None,
+        }
+    }
+}
+
+const MAX_EXTENDED_POLICY_CONFIG_CACHE: usize = 4_096;
+
+#[derive(Default)]
+struct ExtendedPolicyConfigStore {
+    by_digest: BTreeMap<String, SalesGovernanceExtendedConfig>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ExtendedPolicyConfigStore {
+    fn get(&self, digest: &str) -> Option<SalesGovernanceExtendedConfig> {
+        self.by_digest.get(digest).copied()
+    }
+
+    fn insert(&mut self, digest: String, cfg: SalesGovernanceExtendedConfig) {
+        if cfg == SalesGovernanceExtendedConfig::default() {
+            return;
+        }
+        if let std::collections::btree_map::Entry::Occupied(mut slot) =
+            self.by_digest.entry(digest.clone())
+        {
+            slot.insert(cfg);
+            return;
+        }
+        while self.by_digest.len() >= MAX_EXTENDED_POLICY_CONFIG_CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.by_digest.remove(&oldest);
+        }
+        self.order.push_back(digest.clone());
+        self.by_digest.insert(digest, cfg);
+    }
+}
+
+fn extended_policy_config_registry() -> &'static RwLock<ExtendedPolicyConfigStore> {
+    static REGISTRY: OnceLock<RwLock<ExtendedPolicyConfigStore>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(ExtendedPolicyConfigStore::default()))
+}
+
+fn lookup_extended_policy_config(digest: &str) -> Option<SalesGovernanceExtendedConfig> {
+    if digest.len() != 64 {
+        return None;
+    }
+    extended_policy_config_registry()
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(digest))
+}
+
+fn store_extended_policy_config(digest: String, cfg: SalesGovernanceExtendedConfig) {
+    if cfg == SalesGovernanceExtendedConfig::default() {
+        return;
+    }
+    if let Ok(mut guard) = extended_policy_config_registry().write() {
+        guard.insert(digest, cfg);
     }
 }
 
@@ -689,49 +936,278 @@ struct SalesGovernancePolicyDigestPayload<'a> {
     max_autonomous_deal_minor: u64,
     manager_approval_deal_minor: u64,
     max_negotiation_rounds: u32,
+    min_tax_rate_bps: u16,
+    max_tax_rate_bps: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    director_approval_deal_minor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    director_approval_discount_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cfo_approval_deal_minor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yaml_rule_scalars: Option<YamlRuleScalarBinding>,
 }
 
 /// Deterministic business governance & sales procedures policy governing pinned currency/SKU
 /// contracts, discount ceilings, GAAP gross-margin floors, volume-tier caps, conjunctive Give-Get
-/// reciprocity rules, and gross-list DoA escalation tiers (`RT-07`, `RT-23`, `RT-24`, `RT-28`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// reciprocity rules, `[min_tax_rate_bps, max_tax_rate_bps]` tax corridors, explicit Director/CFO
+/// DoA deal ceilings, and always-recomputed full RFC 8785 JCS + BLAKE3 digests
+/// (`RT-07`, `RT-23`, `RT-24`, `RT-28`, `RT-35`, `RT-41`, `RT-42`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SalesGovernancePolicy {
-    #[serde(alias = "policy_id")]
     pub policy_id: String,
-    #[serde(default, skip_deserializing, alias = "policy_jcs_blake3")]
     pub policy_jcs_blake3: String,
-    #[serde(alias = "currency_spec")]
     pub currency_spec: CurrencySpec,
-    #[serde(
-        default,
-        alias = "allowed_skus",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub allowed_skus: BTreeMap<String, PinnedSkuCatalogEntry>,
-    #[serde(alias = "list_unit_price_minor")]
     pub list_unit_price_minor: u64,
-    #[serde(alias = "gross_margin_floor")]
     pub gross_margin_floor: GrossMarginFloor,
-    #[serde(default, alias = "volume_tiers")]
     pub volume_tiers: Vec<VolumeDiscountTier>,
-    #[serde(default, alias = "give_get_rules")]
     pub give_get_rules: Vec<GiveGetRule>,
-    #[serde(alias = "max_autonomous_discount_bps")]
     pub max_autonomous_discount_bps: u16,
-    #[serde(alias = "manager_approval_discount_bps")]
     pub manager_approval_discount_bps: u16,
-    #[serde(alias = "cfo_approval_discount_bps")]
     pub cfo_approval_discount_bps: u16,
-    #[serde(alias = "max_autonomous_deal_minor")]
     pub max_autonomous_deal_minor: u64,
-    #[serde(alias = "manager_approval_deal_minor")]
     pub manager_approval_deal_minor: u64,
-    #[serde(alias = "max_negotiation_rounds")]
     pub max_negotiation_rounds: u32,
 }
 
+impl<'de> Deserialize<'de> for SalesGovernancePolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawSalesGovernancePolicy {
+            #[serde(alias = "policy_id")]
+            policy_id: String,
+            #[serde(default, alias = "policy_jcs_blake3")]
+            policy_jcs_blake3: String,
+            #[serde(alias = "currency_spec")]
+            currency_spec: CurrencySpec,
+            #[serde(default, alias = "allowed_skus")]
+            allowed_skus: BTreeMap<String, PinnedSkuCatalogEntry>,
+            #[serde(alias = "list_unit_price_minor")]
+            list_unit_price_minor: u64,
+            #[serde(alias = "gross_margin_floor")]
+            gross_margin_floor: GrossMarginFloor,
+            #[serde(default, alias = "volume_tiers")]
+            volume_tiers: Vec<VolumeDiscountTier>,
+            #[serde(default, alias = "give_get_rules")]
+            give_get_rules: Vec<GiveGetRule>,
+            #[serde(alias = "max_autonomous_discount_bps")]
+            max_autonomous_discount_bps: u16,
+            #[serde(alias = "manager_approval_discount_bps")]
+            manager_approval_discount_bps: u16,
+            #[serde(alias = "cfo_approval_discount_bps")]
+            cfo_approval_discount_bps: u16,
+            #[serde(alias = "max_autonomous_deal_minor")]
+            max_autonomous_deal_minor: u64,
+            #[serde(alias = "manager_approval_deal_minor")]
+            manager_approval_deal_minor: u64,
+            #[serde(alias = "max_negotiation_rounds")]
+            max_negotiation_rounds: u32,
+        }
+
+        let raw = RawSalesGovernancePolicy::deserialize(deserializer)?;
+        let provided_digest = raw.policy_jcs_blake3;
+        let mut policy = Self {
+            policy_id: raw.policy_id,
+            policy_jcs_blake3: String::new(),
+            currency_spec: raw.currency_spec,
+            allowed_skus: raw.allowed_skus,
+            list_unit_price_minor: raw.list_unit_price_minor,
+            gross_margin_floor: raw.gross_margin_floor,
+            volume_tiers: raw.volume_tiers,
+            give_get_rules: raw.give_get_rules,
+            max_autonomous_discount_bps: raw.max_autonomous_discount_bps,
+            manager_approval_discount_bps: raw.manager_approval_discount_bps,
+            cfo_approval_discount_bps: raw.cfo_approval_discount_bps,
+            max_autonomous_deal_minor: raw.max_autonomous_deal_minor,
+            manager_approval_deal_minor: raw.manager_approval_deal_minor,
+            max_negotiation_rounds: raw.max_negotiation_rounds,
+        };
+        if provided_digest.is_empty() {
+            return policy
+                .with_computed_digest()
+                .map_err(serde::de::Error::custom);
+        }
+        let _ = CanonicalHex64::parse(&provided_digest).map_err(|e| {
+            serde::de::Error::custom(WebMcpGateError::InvalidGovernancePolicy(format!(
+                "SalesGovernancePolicy policy_jcs_blake3 is not canonical 64-char lowercase hex: {e}"
+            )))
+        })?;
+        let ext = lookup_extended_policy_config(&provided_digest).unwrap_or_default();
+        policy
+            .validate_with_ext(&ext)
+            .map_err(serde::de::Error::custom)?;
+        let expected = policy
+            .compute_policy_jcs_blake3_with_ext(&ext)
+            .map_err(serde::de::Error::custom)?;
+        if provided_digest != expected {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::InvalidGovernancePolicy(
+                    "SalesGovernancePolicy policy_jcs_blake3 digest mismatch on deserialization (RT-42)"
+                        .to_string(),
+                ),
+            ));
+        }
+        policy.policy_jcs_blake3 = expected;
+        Ok(policy)
+    }
+}
+
 impl SalesGovernancePolicy {
+    fn extended_config(&self) -> SalesGovernanceExtendedConfig {
+        lookup_extended_policy_config(&self.policy_jcs_blake3).unwrap_or_default()
+    }
+
+    fn apply_extended_config(
+        mut self,
+        ext: SalesGovernanceExtendedConfig,
+    ) -> Result<Self, WebMcpGateError> {
+        self.policy_jcs_blake3.clear();
+        self.validate_with_ext(&ext)?;
+        let digest = self.compute_policy_jcs_blake3_with_ext(&ext)?;
+        store_extended_policy_config(digest.clone(), ext);
+        self.policy_jcs_blake3 = digest;
+        Ok(self)
+    }
+
+    /// Configures an explicit `[min_tax_rate_bps, max_tax_rate_bps]` corridor (`0..=10_000` bps of
+    /// `subtotal_minor`), re-validating invariants and recomputing `policy_jcs_blake3` (`RT-41`, `RT-42`).
+    pub fn with_tax_corridor_bps(
+        self,
+        min_tax_rate_bps: u16,
+        max_tax_rate_bps: u16,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut ext = self.extended_config();
+        ext.min_tax_rate_bps = min_tax_rate_bps;
+        ext.max_tax_rate_bps = max_tax_rate_bps;
+        self.apply_extended_config(ext)
+    }
+
+    /// Returns the active `(min_tax_rate_bps, max_tax_rate_bps)` corridor (`0..=3_000` bps default, `RT-41`).
+    #[must_use]
+    pub fn tax_corridor_bps(&self) -> (u16, u16) {
+        let ext = self.extended_config();
+        (ext.min_tax_rate_bps, ext.max_tax_rate_bps)
+    }
+
+    /// Returns `min_tax_rate_bps` for this governance policy (`RT-41`).
+    #[must_use]
+    pub fn min_tax_rate_bps(&self) -> u16 {
+        self.extended_config().min_tax_rate_bps
+    }
+
+    /// Returns `max_tax_rate_bps` for this governance policy (`RT-41`).
+    #[must_use]
+    pub fn max_tax_rate_bps(&self) -> u16 {
+        self.extended_config().max_tax_rate_bps
+    }
+
+    /// Configures an explicit `director_approval_deal_minor` ceiling feeding
+    /// [`crate::verified_kernel::KernelDoaPolicy`] (eliminating blind `saturating_mul(4)` wraparound
+    /// at high `u64` limits) and recomputes `policy_jcs_blake3` (`RT-41`, `RT-42`).
+    pub fn with_director_approval_deal_minor(
+        self,
+        director_approval_deal_minor: u64,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut ext = self.extended_config();
+        ext.director_approval_deal_minor = Some(director_approval_deal_minor);
+        self.apply_extended_config(ext)
+    }
+
+    /// Configures an explicit `director_approval_discount_bps` ceiling between
+    /// `manager_approval_discount_bps` and `cfo_approval_discount_bps` and recomputes
+    /// `policy_jcs_blake3` (`RT-41`, `RT-42`).
+    pub fn with_director_approval_discount_bps(
+        self,
+        director_approval_discount_bps: u16,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut ext = self.extended_config();
+        ext.director_approval_discount_bps = Some(director_approval_discount_bps);
+        self.apply_extended_config(ext)
+    }
+
+    /// Configures an explicit `cfo_approval_deal_minor` hard gross-deal ceiling (`u64::MAX` default)
+    /// above which deals are rejected outright (`KernelDoaTier::RejectedExceedsCap`, `RT-41`, `RT-42`).
+    pub fn with_cfo_approval_deal_minor(
+        self,
+        cfo_approval_deal_minor: u64,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut ext = self.extended_config();
+        ext.cfo_approval_deal_minor = Some(cfo_approval_deal_minor);
+        self.apply_extended_config(ext)
+    }
+
+    /// Returns the explicit `director_approval_deal_minor` ceiling if configured (`RT-41`).
+    #[must_use]
+    pub fn director_approval_deal_minor(&self) -> Option<u64> {
+        self.extended_config().director_approval_deal_minor
+    }
+
+    /// Returns the effective `Director` gross-deal ceiling fed to [`KernelDoaPolicy`]: uses the
+    /// explicit `director_approval_deal_minor` when set, `manager_approval_deal_minor * 4` when it
+    /// fits strictly below `cfo_approval_deal_minor`, or an overflow-free midpoint otherwise so
+    /// `CfoOrVpFinance` never collapses into `Director` near `u64::MAX` (`RT-41`).
+    #[must_use]
+    pub fn effective_director_approval_deal_minor(&self) -> u64 {
+        let ext = self.extended_config();
+        self.effective_director_approval_deal_minor_with_ext(&ext)
+    }
+
+    fn effective_director_approval_deal_minor_with_ext(
+        &self,
+        ext: &SalesGovernanceExtendedConfig,
+    ) -> u64 {
+        let cfo_cap = ext.cfo_approval_deal_minor.unwrap_or(u64::MAX);
+        match ext.director_approval_deal_minor {
+            Some(explicit_dir) => explicit_dir,
+            None => match self.manager_approval_deal_minor.checked_mul(4) {
+                Some(quad) if quad < cfo_cap => quad,
+                _ => {
+                    let span = cfo_cap.saturating_sub(self.manager_approval_deal_minor);
+                    self.manager_approval_deal_minor.saturating_add(span / 2)
+                }
+            },
+        }
+    }
+
+    /// Validates `params.tax_minor` against the policy's `[min_tax_rate_bps, max_tax_rate_bps]`
+    /// corridor (`0..=3_000` bps of `params.subtotal_minor` by default) using exact `u128`
+    /// cross-multiplication (`RT-41`).
+    pub fn validate_tax_corridor(
+        &self,
+        params: &NegotiationParameterVector,
+    ) -> Result<(), WebMcpGateError> {
+        let (min_bps, max_bps) = self.tax_corridor_bps();
+        if params.subtotal_minor == 0 {
+            if params.tax_minor != 0 {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: "proposal tax_minor must be 0 when net subtotal_minor is 0 (RT-41)"
+                        .to_string(),
+                });
+            }
+            return Ok(());
+        }
+        let subtotal = u128::from(params.subtotal_minor);
+        let tax_scaled = u128::from(params.tax_minor) * u128::from(BPS_DENOMINATOR);
+        let min_scaled = subtotal * u128::from(min_bps);
+        let max_scaled = subtotal * u128::from(max_bps);
+        if tax_scaled < min_scaled || tax_scaled > max_scaled {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "proposal tax_minor ({}) falls outside governance tax corridor [{min_bps}, {max_bps}] bps of subtotal_minor ({}) (RT-41)",
+                    params.tax_minor, params.subtotal_minor
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Builds a [`SalesGovernancePolicy`] directly from validated Safe YAML [`GovernanceYamlRules`],
     /// pinning `CurrencySpec` to `USD` (`2` decimals) by explicit constructor (`RT-07`).
     pub fn from_governance_yaml(
@@ -751,8 +1227,9 @@ impl SalesGovernancePolicy {
     }
 
     /// Builds a [`SalesGovernancePolicy`] with an explicit pinned [`CurrencySpec`] and optional
-    /// pinned SKU catalog (`RT-07`), compiling YAML Give-Get requirements into a conjunctive
-    /// [`GiveGetCombinator::AllOf`] rule (`RT-24`).
+    /// pinned SKU catalog (`RT-07`), ignoring any caller-supplied `rules.policy_jcs_blake3` and
+    /// unconditionally recomputing `policy_jcs_blake3` over the complete policy specification
+    /// including all 11 YAML scalar rules (`RT-24`, `RT-42`).
     pub fn from_governance_yaml_with_currency(
         policy_id: impl Into<String>,
         currency_spec: CurrencySpec,
@@ -782,6 +1259,17 @@ impl SalesGovernancePolicy {
             });
         }
 
+        let ext = SalesGovernanceExtendedConfig {
+            yaml_rule_scalars: Some(YamlRuleScalarBinding {
+                min_seller_reputation_for_hnp: rules.min_seller_reputation_for_hnp,
+                min_buyer_reputation_for_net_terms: rules.min_buyer_reputation_for_net_terms,
+                give_get_min_qty_for_high_discount: rules.give_get_min_qty_for_high_discount,
+                give_get_max_net_days_for_high_discount: rules
+                    .give_get_max_net_days_for_high_discount,
+            }),
+            ..SalesGovernanceExtendedConfig::default()
+        };
+
         let policy = Self {
             policy_id: policy_id.into(),
             policy_jcs_blake3: String::new(),
@@ -801,12 +1289,13 @@ impl SalesGovernancePolicy {
             manager_approval_deal_minor: rules.manager_approval_deal_minor,
             max_negotiation_rounds: rules.max_negotiation_rounds,
         };
-        policy.with_computed_digest()
+        policy.apply_extended_config(ext)
     }
 
-    /// Computes the deterministic 64-char hex RFC 8785 JCS BLAKE3 digest over all policy fields
-    /// including `currency_spec` and `allowed_skus` (`RT-07`).
-    pub fn compute_policy_jcs_blake3(&self) -> Result<String, WebMcpGateError> {
+    fn compute_policy_jcs_blake3_with_ext(
+        &self,
+        ext: &SalesGovernanceExtendedConfig,
+    ) -> Result<String, WebMcpGateError> {
         let payload = SalesGovernancePolicyDigestPayload {
             policy_id: &self.policy_id,
             currency_spec: &self.currency_spec,
@@ -821,35 +1310,60 @@ impl SalesGovernancePolicy {
             max_autonomous_deal_minor: self.max_autonomous_deal_minor,
             manager_approval_deal_minor: self.manager_approval_deal_minor,
             max_negotiation_rounds: self.max_negotiation_rounds,
+            min_tax_rate_bps: ext.min_tax_rate_bps,
+            max_tax_rate_bps: ext.max_tax_rate_bps,
+            director_approval_deal_minor: ext.director_approval_deal_minor,
+            director_approval_discount_bps: ext.director_approval_discount_bps,
+            cfo_approval_deal_minor: ext.cfo_approval_deal_minor,
+            yaml_rule_scalars: ext.yaml_rule_scalars,
         };
         jcs_blake3_hex(&payload)
     }
 
-    /// Validates all policy invariants and refreshes `policy_jcs_blake3` in place.
-    pub fn with_computed_digest(mut self) -> Result<Self, WebMcpGateError> {
-        self.policy_jcs_blake3.clear();
-        self.validate()?;
-        self.policy_jcs_blake3 = self.compute_policy_jcs_blake3()?;
-        Ok(self)
+    /// Computes the deterministic 64-char lowercase hex RFC 8785 JCS BLAKE3 digest over the
+    /// complete [`SalesGovernancePolicy`] specification (`RT-07`, `RT-42`).
+    pub fn compute_policy_jcs_blake3(&self) -> Result<String, WebMcpGateError> {
+        let ext = self.extended_config();
+        self.compute_policy_jcs_blake3_with_ext(&ext)
     }
 
-    fn kernel_doa_policy(&self) -> KernelDoaPolicy {
+    /// Validates all policy invariants and refreshes `policy_jcs_blake3` in place (`RT-42`).
+    pub fn with_computed_digest(self) -> Result<Self, WebMcpGateError> {
+        let ext = self.extended_config();
+        self.apply_extended_config(ext)
+    }
+
+    fn kernel_doa_policy_with_ext(&self, ext: &SalesGovernanceExtendedConfig) -> KernelDoaPolicy {
         KernelDoaPolicy {
             max_autonomous_discount_bps: self.max_autonomous_discount_bps,
             max_sales_manager_discount_bps: self.manager_approval_discount_bps,
-            max_director_discount_bps: self.manager_approval_discount_bps,
+            max_director_discount_bps: ext
+                .director_approval_discount_bps
+                .unwrap_or(self.manager_approval_discount_bps),
             max_cfo_discount_bps: self.cfo_approval_discount_bps,
             max_autonomous_deal_minor: self.max_autonomous_deal_minor,
             max_sales_manager_deal_minor: self.manager_approval_deal_minor,
-            max_director_deal_minor: self.manager_approval_deal_minor.saturating_mul(4),
-            max_cfo_deal_minor: u64::MAX,
+            max_director_deal_minor: self.effective_director_approval_deal_minor_with_ext(ext),
+            max_cfo_deal_minor: ext.cfo_approval_deal_minor.unwrap_or(u64::MAX),
         }
     }
 
-    /// Validates monotonic DoA tiers, GAAP margin floor feasibility, volume tiers, Give-Get rules,
-    /// and (when populated) `policy_jcs_blake3` integrity (`RT-23`, `RT-28`, `RT-42`).
-    pub fn validate(&self) -> Result<(), WebMcpGateError> {
-        validate_negotiation_identifier_hygiene("policy_id", &self.policy_id)?;
+    /// Builds the verified [`KernelDoaPolicy`] threshold table for this governance policy (`RT-28`, `RT-41`).
+    #[must_use]
+    pub fn kernel_doa_policy(&self) -> KernelDoaPolicy {
+        let ext = self.extended_config();
+        self.kernel_doa_policy_with_ext(&ext)
+    }
+
+    fn validate_with_ext(
+        &self,
+        ext: &SalesGovernanceExtendedConfig,
+    ) -> Result<(), WebMcpGateError> {
+        validate_negotiation_field_hygiene_bounded(
+            "policy_id",
+            &self.policy_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
         if self.list_unit_price_minor == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "SalesGovernancePolicy list_unit_price_minor must be > 0".to_string(),
@@ -860,12 +1374,36 @@ impl SalesGovernancePolicy {
                 reason: "SalesGovernancePolicy max_negotiation_rounds must be >= 1".to_string(),
             });
         }
-        self.kernel_doa_policy().validate().map_err(|_| {
-            WebMcpGateError::NegotiationPolicyViolation {
+        if ext.min_tax_rate_bps > ext.max_tax_rate_bps || ext.max_tax_rate_bps > BPS_DENOMINATOR {
+            return Err(WebMcpGateError::InvalidGovernancePolicy(format!(
+                "invalid tax corridor [{}, {}] bps (expected 0 <= min <= max <= {BPS_DENOMINATOR})",
+                ext.min_tax_rate_bps, ext.max_tax_rate_bps
+            )));
+        }
+        if self.allowed_skus.len() > MAX_ALLOWED_SKUS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "SalesGovernancePolicy::allowed_skus".to_string(),
+                limit: MAX_ALLOWED_SKUS,
+            });
+        }
+        if self.volume_tiers.len() > MAX_VOLUME_DISCOUNT_TIERS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "SalesGovernancePolicy::volume_tiers".to_string(),
+                limit: MAX_VOLUME_DISCOUNT_TIERS,
+            });
+        }
+        if self.give_get_rules.len() > MAX_GIVE_GET_RULES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "SalesGovernancePolicy::give_get_rules".to_string(),
+                limit: MAX_GIVE_GET_RULES,
+            });
+        }
+        self.kernel_doa_policy_with_ext(ext)
+            .validate()
+            .map_err(|_| WebMcpGateError::NegotiationPolicyViolation {
                 reason: "SalesGovernancePolicy DoA tiers must be non-decreasing within 10000 bps"
                     .to_string(),
-            }
-        })?;
+            })?;
 
         let _ = CurrencySpec::validate_decimals(
             self.currency_spec.code.as_str(),
@@ -896,32 +1434,55 @@ impl SalesGovernancePolicy {
             rule.validate()?;
         }
         if !self.policy_jcs_blake3.is_empty() {
-            let expected = self.compute_policy_jcs_blake3()?;
+            let _ = CanonicalHex64::parse(&self.policy_jcs_blake3).map_err(|e| {
+                WebMcpGateError::InvalidGovernancePolicy(format!(
+                    "SalesGovernancePolicy policy_jcs_blake3 is not canonical 64-char lowercase hex: {e}"
+                ))
+            })?;
+            let expected = self.compute_policy_jcs_blake3_with_ext(ext)?;
             if self.policy_jcs_blake3 != expected {
-                return Err(WebMcpGateError::NegotiationPolicyViolation {
-                    reason: "SalesGovernancePolicy policy_jcs_blake3 digest mismatch".to_string(),
-                });
+                return Err(WebMcpGateError::InvalidGovernancePolicy(
+                    "SalesGovernancePolicy policy_jcs_blake3 digest mismatch against recomputed policy JCS BLAKE3 (RT-42)"
+                        .to_string(),
+                ));
             }
         }
         Ok(())
     }
 
-    /// Evaluates `params` against every business governance invariant (checked math, list-price
-    /// pinning, true GAAP gross-margin ceiling & zero-cost guard, hard discount ceiling,
-    /// volume-tier caps, conjunctive Give-Get rules, plus optional [`GiveGetPolicyRule`]s and
-    /// Seller `max_warranty_months`) and classifies [`DoaApprovalTier`] on **gross list deal
-    /// value** (`RT-23`, `RT-24`, `RT-26`, `RT-28`).
+    /// Validates monotonic DoA tiers, tax corridor bounds, cardinality limits, GAAP margin floor
+    /// feasibility, volume tiers, Give-Get rules, and recomputed `policy_jcs_blake3` integrity
+    /// (`RT-23`, `RT-28`, `RT-35`, `RT-41`, `RT-42`).
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        let ext = self.extended_config();
+        self.validate_with_ext(&ext)
+    }
+
+    /// Evaluates `params` against every business governance invariant (recomputed
+    /// `policy_jcs_blake3` digest verification, checked math, `[min_tax_rate_bps, max_tax_rate_bps]`
+    /// tax corridor, list-price pinning, true GAAP gross-margin ceiling & zero-cost guard, hard
+    /// discount ceiling, volume-tier caps, conjunctive Give-Get rules, plus optional
+    /// [`GiveGetPolicyRule`]s and Seller `max_warranty_months`) and classifies [`DoaApprovalTier`]
+    /// on **gross list deal value** (`RT-23`, `RT-24`, `RT-26`, `RT-28`, `RT-41`, `RT-42`).
     pub fn evaluate_proposal_governance_with_policy_rules(
         &self,
         params: &NegotiationParameterVector,
         extra_policy_rules: &[GiveGetPolicyRule],
         max_seller_warranty_months: Option<u16>,
     ) -> Result<GovernanceEvaluation, WebMcpGateError> {
-        self.validate()?;
+        let ext = self.extended_config();
+        self.validate_with_ext(&ext)?;
+        if extra_policy_rules.len() > MAX_GIVE_GET_RULES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "NegotiationArbiter::policy_give_get_rules".to_string(),
+                limit: MAX_GIVE_GET_RULES,
+            });
+        }
         for rule in extra_policy_rules {
             rule.validate()?;
         }
         params.verify_checked_math()?;
+        self.validate_tax_corridor(params)?;
 
         let param_currency = validate_currency_code(&params.currency)?;
         if param_currency != self.currency_spec {
@@ -1017,7 +1578,7 @@ impl SalesGovernancePolicy {
         let kernel_tier = classify_gross_doa_tier(
             params.discount_bps,
             gross_deal_minor,
-            &self.kernel_doa_policy(),
+            &self.kernel_doa_policy_with_ext(&ext),
         );
         let required_tier = match kernel_tier {
             KernelDoaTier::Autonomous => DoaApprovalTier::Autonomous,
@@ -1026,7 +1587,7 @@ impl SalesGovernancePolicy {
             KernelDoaTier::CfoOrVpFinance => DoaApprovalTier::CfoOrVpFinance,
             KernelDoaTier::RejectedExceedsCap => return Err(opaque_envelope_violation()),
         };
-        let policy_hash = self.compute_policy_jcs_blake3()?;
+        let policy_hash = self.compute_policy_jcs_blake3_with_ext(&ext)?;
 
         Ok(GovernanceEvaluation {
             required_tier,
@@ -1155,8 +1716,13 @@ impl BatnaEnvelope {
             reason: format!("invalid BatnaEnvelope currency_spec: {e}"),
         })?;
         if let Some(ref sku) = self.pinned_sku {
-            validate_negotiation_identifier_hygiene("batna.pinned_sku", sku)?;
+            validate_negotiation_field_hygiene_bounded(
+                "batna.pinned_sku",
+                sku,
+                MAX_NEGOTIATION_SKU_BYTES,
+            )?;
         }
+        validate_confidential_markers_bounds(&self.confidential_markers)?;
         if self.max_rounds == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "BatnaEnvelope max_rounds must be >= 1".to_string(),
@@ -1276,9 +1842,21 @@ impl NegotiationParameterVector {
         let category = category.into();
         let currency = currency.into();
 
-        validate_negotiation_identifier_hygiene("parameters.sku", &sku)?;
-        validate_negotiation_identifier_hygiene("parameters.item_name", &item_name)?;
-        validate_negotiation_identifier_hygiene("parameters.category", &category)?;
+        validate_negotiation_field_hygiene_bounded(
+            "parameters.sku",
+            &sku,
+            MAX_NEGOTIATION_SKU_BYTES,
+        )?;
+        validate_negotiation_field_hygiene_bounded(
+            "parameters.item_name",
+            &item_name,
+            MAX_NEGOTIATION_ITEM_NAME_BYTES,
+        )?;
+        validate_negotiation_field_hygiene_bounded(
+            "parameters.category",
+            &category,
+            MAX_NEGOTIATION_CATEGORY_BYTES,
+        )?;
         validate_currency_code(&currency)?;
         if quantity == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
@@ -2235,6 +2813,7 @@ pub fn scan_outbound_for_reservation_leakage_with_governance(
     context_quantity_and_tax: Option<(u64, u64)>,
     classifier: Option<&dyn SemanticRiskClassifier>,
 ) -> Result<(), WebMcpGateError> {
+    validate_confidential_markers_bounds(&batna.confidential_markers)?;
     if text.chars().any(is_disallowed_control_char) || contains_html_comment_delimiter(text) {
         return Err(WebMcpGateError::ReservationLeakageDetected {
             field: field.to_string(),
@@ -2353,10 +2932,12 @@ pub fn sanitize_negotiation_text_with_classifier(
     raw_text: &str,
     classifier: &dyn SemanticRiskClassifier,
 ) -> Result<String, WebMcpGateError> {
-    if raw_text.chars().count() > MAX_NEGOTIATION_RATIONALE_CHARS {
+    if raw_text.len() > MAX_NEGOTIATION_RATIONALE_BYTES
+        || raw_text.chars().count() > MAX_NEGOTIATION_RATIONALE_CHARS
+    {
         return Err(WebMcpGateError::NegotiationPolicyViolation {
             reason: format!(
-                "text in '{field}' exceeds maximum character budget ({MAX_NEGOTIATION_RATIONALE_CHARS})"
+                "text in '{field}' exceeds maximum character/byte budget ({MAX_NEGOTIATION_RATIONALE_CHARS})"
             ),
         });
     }
@@ -2575,14 +3156,22 @@ impl NegotiationProposal {
     }
 
     fn validate_envelope_identifiers(&self) -> Result<(), WebMcpGateError> {
-        validate_negotiation_identifier_hygiene("proposal.negotiation_id", &self.negotiation_id)?;
-        validate_negotiation_identifier_hygiene("proposal.proposal_id", &self.proposal_id)?;
-        validate_negotiation_identifier_hygiene(
+        validate_negotiation_field_hygiene_bounded(
+            "proposal.negotiation_id",
+            &self.negotiation_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        validate_negotiation_field_hygiene_bounded(
+            "proposal.proposal_id",
+            &self.proposal_id,
+            MAX_NEGOTIATION_PROPOSAL_ID_BYTES,
+        )?;
+        let _ = validate_negotiation_principal_id(
             "proposal.proposer_agent_id",
             &self.proposer_agent_id,
         )?;
         for ch in self.sanitized_rationale.chars() {
-            if is_disallowed_control_char(ch) {
+            if is_disallowed_control_char(ch) || is_invisible_or_bidi_char(ch) {
                 return Err(WebMcpGateError::InvisibleUnicodeDetected {
                     field: "proposal.sanitized_rationale".to_string(),
                     codepoint: ch as u32,
@@ -2593,6 +3182,15 @@ impl NegotiationProposal {
             return Err(WebMcpGateError::ToolPoisoningDetected {
                 field: "proposal.sanitized_rationale".to_string(),
                 pattern: "html_comment_delimiter".to_string(),
+            });
+        }
+        if self.sanitized_rationale.len() > MAX_NEGOTIATION_RATIONALE_BYTES
+            || self.sanitized_rationale.chars().count() > MAX_NEGOTIATION_RATIONALE_CHARS
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "proposal.sanitized_rationale exceeds maximum rationale budget ({MAX_NEGOTIATION_RATIONALE_CHARS})"
+                ),
             });
         }
         Ok(())
@@ -2652,6 +3250,195 @@ impl NegotiationProposal {
             )));
         }
         self.compute_proposal_hash_sha256()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsignedDoaHitlApprovalTicketClaims<'a> {
+    ticket_id: &'a str,
+    negotiation_id: &'a str,
+    round: u32,
+    proposal_hash_sha256: &'a str,
+    governance_policy_hash: &'a str,
+    approved_doa_tier: DoaApprovalTier,
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    approver_kid: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EscalatedNegotiationMoveHashPayload<'a> {
+    negotiation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_proposal_hash: Option<&'a str>,
+    round: u32,
+    proposer_agent_id: &'a str,
+    proposer_role: NegotiationRole,
+    action: NegotiationAction,
+    parameters: &'a NegotiationParameterVector,
+    governance_policy_hash: &'a str,
+}
+
+/// Cryptographically signed Human-In-The-Loop Delegation of Authority (DoA) approval ticket
+/// ([`JwsArtifactTyp::A2aDoaHitlTicket`], JOSE `typ = "a2a-doa-hitl-ticket+jws"`) binding a
+/// specific escalated negotiation move (`negotiation_id`, `round`, `proposal_hash_sha256`,
+/// `governance_policy_hash`, `approved_doa_tier`, `approver_kid`, `expires_at_unix`) so an
+/// advisor cannot bypass [`NegotiationDecision::EscalateToHitl`] without human signing or replay
+/// an approval across altered parameters or sessions (`RT-41`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DoaHitlApprovalTicket {
+    #[serde(alias = "ticket_id")]
+    pub ticket_id: String,
+    #[serde(alias = "negotiation_id")]
+    pub negotiation_id: String,
+    pub round: u32,
+    #[serde(alias = "proposal_hash_sha256")]
+    pub proposal_hash_sha256: String,
+    #[serde(alias = "governance_policy_hash")]
+    pub governance_policy_hash: String,
+    #[serde(alias = "approved_doa_tier")]
+    pub approved_doa_tier: DoaApprovalTier,
+    #[serde(alias = "issued_at_unix")]
+    pub issued_at_unix: u64,
+    #[serde(alias = "expires_at_unix")]
+    pub expires_at_unix: u64,
+    #[serde(default, alias = "approver_kid")]
+    pub approver_kid: String,
+    #[serde(default, alias = "detached_jws")]
+    pub detached_jws: String,
+}
+
+impl DoaHitlApprovalTicket {
+    fn unsigned_claims(&self) -> UnsignedDoaHitlApprovalTicketClaims<'_> {
+        UnsignedDoaHitlApprovalTicketClaims {
+            ticket_id: &self.ticket_id,
+            negotiation_id: &self.negotiation_id,
+            round: self.round,
+            proposal_hash_sha256: &self.proposal_hash_sha256,
+            governance_policy_hash: &self.governance_policy_hash,
+            approved_doa_tier: self.approved_doa_tier,
+            issued_at_unix: self.issued_at_unix,
+            expires_at_unix: self.expires_at_unix,
+            approver_kid: &self.approver_kid,
+        }
+    }
+
+    fn validate_envelope_fields(&self) -> Result<(), WebMcpGateError> {
+        validate_negotiation_field_hygiene_bounded(
+            "doa_ticket.ticket_id",
+            &self.ticket_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        validate_negotiation_field_hygiene_bounded(
+            "doa_ticket.negotiation_id",
+            &self.negotiation_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        if self.round == 0 {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "DoaHitlApprovalTicket round must be >= 1".to_string(),
+            });
+        }
+        if !self.approved_doa_tier.requires_hitl() {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason:
+                    "DoaHitlApprovalTicket approved_doa_tier must be an elevated HITL tier (SalesManager, Director, or CfoOrVpFinance)"
+                        .to_string(),
+            });
+        }
+        let _ = CanonicalHex64::parse(&self.proposal_hash_sha256)?;
+        let _ = CanonicalHex64::parse(&self.governance_policy_hash)?;
+        if self.expires_at_unix <= self.issued_at_unix {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "DoaHitlApprovalTicket expires_at_unix must exceed issued_at_unix"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Binds `approver.kid()` and signs detached Ed25519 JWS with [`JwsArtifactTyp::A2aDoaHitlTicket`].
+    pub fn sign_with(&mut self, approver: &Ed25519Identity) -> Result<(), WebMcpGateError> {
+        self.validate_envelope_fields()?;
+        validate_negotiation_field_hygiene_bounded(
+            "doa_ticket.approver_kid",
+            approver.kid(),
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        self.approver_kid = approver.kid().to_string();
+        self.detached_jws = approver
+            .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::A2aDoaHitlTicket)?;
+        Ok(())
+    }
+
+    /// Constructs and cryptographically seals a [`DoaHitlApprovalTicket`] with `approver` (`RT-41`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_and_sign(
+        ticket_id: impl Into<String>,
+        negotiation_id: impl Into<String>,
+        round: u32,
+        proposal_hash_sha256: impl Into<String>,
+        governance_policy_hash: impl Into<String>,
+        approved_doa_tier: DoaApprovalTier,
+        issued_at_unix: u64,
+        expires_at_unix: u64,
+        approver: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut ticket = Self {
+            ticket_id: ticket_id.into(),
+            negotiation_id: negotiation_id.into(),
+            round,
+            proposal_hash_sha256: proposal_hash_sha256.into(),
+            governance_policy_hash: governance_policy_hash.into(),
+            approved_doa_tier,
+            issued_at_unix,
+            expires_at_unix,
+            approver_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        ticket.sign_with(approver)?;
+        Ok(ticket)
+    }
+
+    /// Verifies ticket field hygiene, non-expiration against `now_unix`, detached Ed25519 JWS
+    /// signature with explicit [`JwsArtifactTyp::A2aDoaHitlTicket`], and JOSE `kid` binding (`RT-41`).
+    pub fn verify_signature(
+        &self,
+        expected_approver_vk: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        self.validate_envelope_fields()?;
+        validate_negotiation_field_hygiene_bounded(
+            "doa_ticket.approver_kid",
+            &self.approver_kid,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        if now_unix >= self.expires_at_unix {
+            return Err(WebMcpGateError::AttestationError(
+                "DoaHitlApprovalTicket is expired".to_string(),
+            ));
+        }
+        if self.issued_at_unix > now_unix.saturating_add(60) {
+            return Err(WebMcpGateError::AttestationError(
+                "DoaHitlApprovalTicket issued_at_unix lies in the future".to_string(),
+            ));
+        }
+        let header = verify_detached_jws_with_typ(
+            &self.detached_jws,
+            &self.unsigned_claims(),
+            expected_approver_vk,
+            JwsArtifactTyp::A2aDoaHitlTicket,
+        )?;
+        if header.kid != self.approver_kid {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "DoaHitlApprovalTicket JWS header kid '{}' != approver_kid '{}'",
+                header.kid, self.approver_kid
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -2722,6 +3509,24 @@ pub struct NegotiationSession {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_counterparty_proposal: Option<NegotiationProposal>,
+    #[serde(
+        default,
+        alias = "seen_self_param_hashes",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub seen_self_param_hashes: BTreeSet<String>,
+    #[serde(
+        default,
+        alias = "seen_counterparty_param_hashes",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub seen_counterparty_param_hashes: BTreeSet<String>,
+    #[serde(
+        default,
+        alias = "spent_doa_ticket_ids",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub spent_doa_ticket_ids: BTreeSet<String>,
     #[serde(alias = "proposal_ttl_secs")]
     pub proposal_ttl_secs: u64,
 }
@@ -2746,6 +3551,9 @@ impl NegotiationSession {
             last_proposal_hash: None,
             last_self_parameters: None,
             last_counterparty_proposal: None,
+            seen_self_param_hashes: BTreeSet::new(),
+            seen_counterparty_param_hashes: BTreeSet::new(),
+            spent_doa_ticket_ids: BTreeSet::new(),
             proposal_ttl_secs,
         }
     }
@@ -2762,9 +3570,34 @@ impl NegotiationSession {
         self
     }
 
+    /// Checks whether an inbound counterparty `Offer` / `CounterOffer` repeats or oscillates back
+    /// to a previously submitted parameter vector in `seen_counterparty_param_hashes`, emitting
+    /// [`WebMcpGateError::NegotiationDeadlock`] (`RT-41`).
+    pub fn check_counterparty_deadlock(
+        &self,
+        proposal: &NegotiationProposal,
+    ) -> Result<(), WebMcpGateError> {
+        if !matches!(
+            proposal.action,
+            NegotiationAction::Offer | NegotiationAction::CounterOffer
+        ) {
+            return Ok(());
+        }
+        let param_hash = jcs_sha256_hex(&proposal.parameters)?;
+        if self.seen_counterparty_param_hashes.contains(&param_hash) {
+            return Err(WebMcpGateError::NegotiationDeadlock {
+                negotiation_id: self.negotiation_id.clone(),
+                round: proposal.round,
+                reason: "counterparty repeated or oscillated a previously submitted commercial parameter vector (RT-41)"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Appends a verified proposal onto the session hash chain, enforcing:
     /// - [`SessionLifecycle::Active`] (no mutations after `Accepted` or `WalkedAway`, `RT-25`),
-    /// - Identifier control-char & HTML-comment hygiene (`RT-22`),
+    /// - Identifier control-char & HTML-comment hygiene (`RT-22`, `RT-35`),
     /// - Exact `proposal.round == self.current_round.checked_add(1)` progression (blocking replays
     ///   and round-jump DoS, `RT-25`),
     /// - Strict `Buyer <-> Seller` role alternation and non-unilateral `Accept` (`RT-25`),
@@ -2781,8 +3614,12 @@ impl NegotiationSession {
                         .to_string(),
             });
         }
-        validate_negotiation_identifier_hygiene("session.negotiation_id", &self.negotiation_id)?;
-        validate_negotiation_identifier_hygiene("session.agent_id", &self.agent_id)?;
+        validate_negotiation_field_hygiene_bounded(
+            "session.negotiation_id",
+            &self.negotiation_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        let _ = validate_negotiation_principal_id("session.agent_id", &self.agent_id)?;
         proposal.validate_envelope_identifiers()?;
         proposal.parameters.verify_checked_math()?;
 
@@ -2871,6 +3708,33 @@ impl NegotiationSession {
         }
 
         let hash = proposal.compute_proposal_hash_sha256()?;
+        let param_hash = jcs_sha256_hex(&proposal.parameters)?;
+        if matches!(
+            proposal.action,
+            NegotiationAction::Offer | NegotiationAction::CounterOffer
+        ) {
+            if is_self {
+                if !self.seen_self_param_hashes.contains(&param_hash)
+                    && self.seen_self_param_hashes.len() >= MAX_SESSION_SEEN_PARAM_HASHES
+                {
+                    return Err(WebMcpGateError::CapacityExceeded {
+                        container: "NegotiationSession::seen_self_param_hashes".to_string(),
+                        limit: MAX_SESSION_SEEN_PARAM_HASHES,
+                    });
+                }
+                self.seen_self_param_hashes.insert(param_hash);
+            } else {
+                if !self.seen_counterparty_param_hashes.contains(&param_hash)
+                    && self.seen_counterparty_param_hashes.len() >= MAX_SESSION_SEEN_PARAM_HASHES
+                {
+                    return Err(WebMcpGateError::CapacityExceeded {
+                        container: "NegotiationSession::seen_counterparty_param_hashes".to_string(),
+                        limit: MAX_SESSION_SEEN_PARAM_HASHES,
+                    });
+                }
+                self.seen_counterparty_param_hashes.insert(param_hash);
+            }
+        }
         self.current_round = expected_round;
         self.last_turn_role = Some(proposal.proposer_role);
         self.round_retry_count = 0;
@@ -3088,11 +3952,17 @@ impl NegotiationArbiter {
     }
 
     /// Attaches extended [`GiveGetPolicyRule`]s (`AllOf` / `AnyOf` combinators + Seller-favorable
-    /// `required_max_warranty_months`, `RT-24`).
+    /// `required_max_warranty_months`, `RT-24`, `RT-35`).
     pub fn with_give_get_policy_rules(
         mut self,
         rules: Vec<GiveGetPolicyRule>,
     ) -> Result<Self, WebMcpGateError> {
+        if rules.len() > MAX_GIVE_GET_RULES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "NegotiationArbiter::policy_give_get_rules".to_string(),
+                limit: MAX_GIVE_GET_RULES,
+            });
+        }
         for rule in &rules {
             rule.validate()?;
         }
@@ -3241,6 +4111,8 @@ impl NegotiationArbiter {
                     self.classifier.as_ref(),
                 )?;
                 cp.parameters.verify_checked_math()?;
+                self.governance_policy
+                    .validate_tax_corridor(&cp.parameters)?;
                 let cp_currency = validate_currency_code(&cp.parameters.currency)?;
                 if cp_currency != self.governance_policy.currency_spec {
                     return Err(WebMcpGateError::NegotiationPolicyViolation {
@@ -3400,11 +4272,175 @@ impl NegotiationArbiter {
         }
     }
 
+    /// Computes the canonical 64-char lowercase hex SHA-256 digest over an escalated advisor move
+    /// (`negotiation_id`, `parent_proposal_hash`, `round`, `proposer_agent_id`, `proposer_role`,
+    /// `action`, `parameters`, and recomputed `governance_policy_hash`) bound into
+    /// [`DoaHitlApprovalTicket::proposal_hash_sha256`] (`RT-41`).
+    pub fn compute_escalated_move_hash_sha256(
+        &self,
+        session: &NegotiationSession,
+        advisor_move: &GeminiAdvisorMove,
+    ) -> Result<String, WebMcpGateError> {
+        validate_negotiation_field_hygiene_bounded(
+            "session.negotiation_id",
+            &session.negotiation_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        let _ = validate_negotiation_principal_id("session.agent_id", &session.agent_id)?;
+        let next_round = session.current_round.checked_add(1).ok_or_else(|| {
+            WebMcpGateError::NegotiationPolicyViolation {
+                reason: "negotiation round counter overflow".to_string(),
+            }
+        })?;
+        let policy_hash = self.governance_policy.compute_policy_jcs_blake3()?;
+        let payload = EscalatedNegotiationMoveHashPayload {
+            negotiation_id: &session.negotiation_id,
+            parent_proposal_hash: session.last_proposal_hash.as_deref(),
+            round: next_round,
+            proposer_agent_id: &session.agent_id,
+            proposer_role: self.batna.role,
+            action: advisor_move.action,
+            parameters: &advisor_move.proposed_parameters,
+            governance_policy_hash: &policy_hash,
+        };
+        jcs_sha256_hex(&payload)
+    }
+
+    fn enforce_concession_progress_and_deadlock(
+        &self,
+        session: &NegotiationSession,
+        curr: &NegotiationParameterVector,
+        next_round: u32,
+    ) -> Result<(), WebMcpGateError> {
+        let Some(prev) = &session.last_self_parameters else {
+            return Ok(());
+        };
+        let round_cap_bps = self.batna.max_concession_for_round_bps(next_round)?;
+        let (concession_bps, price_retracted, net_days_conc, sla_conc, warranty_conc, qty_conc) =
+            match self.batna.role {
+                NegotiationRole::Seller => (
+                    curr.discount_bps.saturating_sub(prev.discount_bps),
+                    curr.discount_bps < prev.discount_bps,
+                    curr.payment_net_days.saturating_sub(prev.payment_net_days),
+                    prev.delivery_sla_days
+                        .saturating_sub(curr.delivery_sla_days),
+                    curr.warranty_months.saturating_sub(prev.warranty_months),
+                    false,
+                ),
+                NegotiationRole::Buyer => (
+                    prev.discount_bps.saturating_sub(curr.discount_bps),
+                    curr.discount_bps > prev.discount_bps,
+                    prev.payment_net_days.saturating_sub(curr.payment_net_days),
+                    curr.delivery_sla_days
+                        .saturating_sub(prev.delivery_sla_days),
+                    prev.warranty_months.saturating_sub(curr.warranty_months),
+                    curr.quantity > prev.quantity,
+                ),
+            };
+
+        if concession_bps > round_cap_bps
+            || net_days_conc > MAX_SINGLE_ROUND_NET_DAYS_CONCESSION
+            || sla_conc > MAX_SINGLE_ROUND_DELIVERY_SLA_CONCESSION
+            || warranty_conc > MAX_SINGLE_ROUND_WARRANTY_MONTHS_CONCESSION
+        {
+            return Err(opaque_envelope_violation());
+        }
+
+        let curr_param_hash = jcs_sha256_hex(curr)?;
+        if session.seen_self_param_hashes.contains(&curr_param_hash)
+            && (curr != prev || round_cap_bps > 0)
+        {
+            return Err(WebMcpGateError::NegotiationDeadlock {
+                negotiation_id: session.negotiation_id.clone(),
+                round: next_round,
+                reason:
+                    "advisor proposed repeated or oscillating commercial parameter vector without progress (RT-41)"
+                        .to_string(),
+            });
+        }
+
+        let has_non_price_concession =
+            net_days_conc > 0 || sla_conc > 0 || warranty_conc > 0 || qty_conc;
+        if price_retracted && !has_non_price_concession {
+            return Err(WebMcpGateError::NegotiationDeadlock {
+                negotiation_id: session.negotiation_id.clone(),
+                round: next_round,
+                reason:
+                    "unilateral price retraction without compensating multi-issue concession (RT-41)"
+                        .to_string(),
+            });
+        }
+
+        let headroom_bps = match self.batna.role {
+            NegotiationRole::Seller => {
+                let margin_min = self
+                    .governance_policy
+                    .gross_margin_floor
+                    .min_allowed_net_unit_price_minor()?;
+                let seller_min = match self.batna.verified_reservation_limit()? {
+                    ReservationLimit::SellerMinUnitPriceMinor(v) => v.get().max(margin_min),
+                    ReservationLimit::BuyerMaxTotalMinor(_) => margin_min,
+                };
+                let floor_cap =
+                    max_discount_bps_preserving_min_unit(curr.list_unit_price_minor, seller_min);
+                let tier_cap = self
+                    .governance_policy
+                    .volume_tiers
+                    .iter()
+                    .filter(|t| t.matches_quantity(curr.quantity))
+                    .map(|t| t.max_discount_bps)
+                    .min()
+                    .unwrap_or(BPS_DENOMINATOR);
+                let auto_cap = self
+                    .governance_policy
+                    .max_autonomous_discount_bps
+                    .min(floor_cap)
+                    .min(tier_cap);
+                let cp_target = session
+                    .last_counterparty_proposal
+                    .as_ref()
+                    .map_or(auto_cap, |cp| cp.parameters.discount_bps.min(auto_cap));
+                cp_target.saturating_sub(prev.discount_bps)
+            }
+            NegotiationRole::Buyer => {
+                let buyer_max = match self.batna.verified_reservation_limit()? {
+                    ReservationLimit::BuyerMaxTotalMinor(v) => v.get(),
+                    ReservationLimit::SellerMinUnitPriceMinor(_) => 0,
+                };
+                let max_net_unit = buyer_max.saturating_sub(curr.tax_minor) / curr.quantity.max(1);
+                let min_disc =
+                    min_discount_bps_meeting_max_unit(curr.list_unit_price_minor, max_net_unit);
+                let cp_target = session
+                    .last_counterparty_proposal
+                    .as_ref()
+                    .map_or(min_disc, |cp| cp.parameters.discount_bps.max(min_disc));
+                prev.discount_bps.saturating_sub(cp_target)
+            }
+        };
+        let required_step_bps = self
+            .batna
+            .min_concession_step_bps
+            .min(round_cap_bps)
+            .min(headroom_bps);
+        if !has_non_price_concession && required_step_bps > 0 && concession_bps < required_step_bps
+        {
+            return Err(WebMcpGateError::NegotiationDeadlock {
+                negotiation_id: session.negotiation_id.clone(),
+                round: next_round,
+                reason:
+                    "concession step below required min_concession_step_bps without non-price tradeoff progress (RT-41)"
+                        .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Deterministically validates an advisor's proposed move against [`SessionLifecycle::Active`],
     /// strict `Buyer <-> Seller` turn alternation, bounded-round termination, two-pass NFKC +
     /// UTS #39 outbound DLP (+ fallible [`SemanticRiskClassifier`]), checked integer arithmetic,
     /// mandatory non-zero BATNA bounds, non-unilateral/non-expired/latest-hash `Accept`, 1-indexed
-    /// concession-decay caps, and gross-list DoA [`SalesGovernancePolicy`] (`RT-22`–`RT-28`).
+    /// concession-decay caps, 4-attribute progress & oscillation deadlock checks, tax corridor, and
+    /// gross-list DoA [`SalesGovernancePolicy`] (`RT-22`–`RT-28`, `RT-35`, `RT-41`, `RT-42`).
     pub fn validate_and_sign_advisor_move(
         &self,
         session: &NegotiationSession,
@@ -3426,8 +4462,12 @@ impl NegotiationArbiter {
                     .to_string(),
             });
         }
-        validate_negotiation_identifier_hygiene("session.negotiation_id", &session.negotiation_id)?;
-        validate_negotiation_identifier_hygiene("session.agent_id", &session.agent_id)?;
+        validate_negotiation_field_hygiene_bounded(
+            "session.negotiation_id",
+            &session.negotiation_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        let _ = validate_negotiation_principal_id("session.agent_id", &session.agent_id)?;
 
         let max_rounds = self.effective_max_rounds();
         let next_round = session.current_round.checked_add(1).ok_or_else(|| {
@@ -3590,31 +4630,24 @@ impl NegotiationArbiter {
             }
         }
 
-        // 4. Concession-decay cap enforcement with uniform opaque error (`RT-26`, Lean 4 Theorem 4).
-        if let Some(prev) = &session.last_self_parameters
-            && advisor_move.action != NegotiationAction::Accept
-        {
-            let round_cap_bps = self.batna.max_concession_for_round_bps(next_round)?;
-            let concession_bps = match self.batna.role {
-                NegotiationRole::Seller => advisor_move
-                    .proposed_parameters
-                    .discount_bps
-                    .saturating_sub(prev.discount_bps),
-                NegotiationRole::Buyer => prev
-                    .discount_bps
-                    .saturating_sub(advisor_move.proposed_parameters.discount_bps),
-            };
-            if concession_bps > round_cap_bps {
-                return Err(opaque_envelope_violation());
-            }
+        // 4. Concession-decay cap, 4-attribute progress, and oscillation deadlock checks (`RT-26`, `RT-41`).
+        if advisor_move.action != NegotiationAction::Accept {
+            self.enforce_concession_progress_and_deadlock(
+                session,
+                &advisor_move.proposed_parameters,
+                next_round,
+            )?;
         }
 
-        // 5. Business governance & sales procedures evaluation (GAAP margin floor, volume tier,
-        //    conjunctive Give-Get, Seller warranty cap, and gross-list DoA, `RT-23`, `RT-24`, `RT-28`).
+        // 5. Business governance & sales procedures evaluation (recomputed digest, tax corridor,
+        //    GAAP margin floor, volume tier, conjunctive Give-Get, Seller warranty cap, and
+        //    gross-list DoA, `RT-23`, `RT-24`, `RT-28`, `RT-41`, `RT-42`).
         let gov = self.evaluate_arbiter_governance(&advisor_move.proposed_parameters)?;
 
         if gov.required_tier.requires_hitl() {
             let params_hash = jcs_sha256_hex(&advisor_move.proposed_parameters)?;
+            let proposal_hash_sha256 =
+                self.compute_escalated_move_hash_sha256(session, advisor_move)?;
             let role_label = gov.required_tier.as_role_str();
             let reason = format!(
                 "Delegation of Authority requires '{role_label}' approval for negotiation '{}'",
@@ -3635,6 +4668,7 @@ impl NegotiationArbiter {
                         "totalMinor": advisor_move.proposed_parameters.total_minor,
                         "currency": advisor_move.proposed_parameters.currency,
                         "parametersHashSha256": params_hash,
+                        "proposalHashSha256": proposal_hash_sha256,
                         "governancePolicyHash": gov.policy_jcs_blake3,
                         "reason": reason,
                     }),
@@ -3642,6 +4676,7 @@ impl NegotiationArbiter {
                 }],
                 metadata: Some(json!({
                     "requiredRole": role_label,
+                    "proposalHashSha256": proposal_hash_sha256,
                     "governancePolicyHash": gov.policy_jcs_blake3,
                 })),
                 extensions: vec![EXT_UCP_AP2_MANDATE.to_string(), EXT_AP2_A2A_V1.to_string()],
@@ -3655,6 +4690,30 @@ impl NegotiationArbiter {
         }
 
         // 6. Hash-chained Ed25519 detached JWS signing.
+        let proposal = self.sign_validated_move_proposal(
+            session,
+            advisor_move,
+            next_round,
+            clean_rationale,
+            gov.policy_jcs_blake3,
+            signer,
+            now_unix,
+        )?;
+
+        Ok(NegotiationDecision::SignedProposal(proposal))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_validated_move_proposal(
+        &self,
+        session: &NegotiationSession,
+        advisor_move: &GeminiAdvisorMove,
+        next_round: u32,
+        clean_rationale: String,
+        governance_policy_hash: String,
+        signer: &Ed25519Identity,
+        now_unix: u64,
+    ) -> Result<NegotiationProposal, WebMcpGateError> {
         if session.proposal_ttl_secs == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "NegotiationSession proposal_ttl_secs must be >= 1".to_string(),
@@ -3667,7 +4726,11 @@ impl NegotiationArbiter {
             })?;
 
         let proposal_id = format!("{}-r{next_round}", session.negotiation_id);
-        validate_negotiation_identifier_hygiene("proposal.proposal_id", &proposal_id)?;
+        validate_negotiation_field_hygiene_bounded(
+            "proposal.proposal_id",
+            &proposal_id,
+            MAX_NEGOTIATION_PROPOSAL_ID_BYTES,
+        )?;
 
         let mut proposal = NegotiationProposal {
             negotiation_id: session.negotiation_id.clone(),
@@ -3680,13 +4743,150 @@ impl NegotiationArbiter {
             parameters: advisor_move.proposed_parameters.clone(),
             sanitized_rationale: clean_rationale,
             expires_at_unix,
-            governance_policy_hash: gov.policy_jcs_blake3,
+            governance_policy_hash,
             signer_kid: String::new(),
             detached_jws: String::new(),
         };
         let _ = proposal.sign_with(signer)?;
+        Ok(proposal)
+    }
 
-        Ok(NegotiationDecision::SignedProposal(proposal))
+    /// Resumes and signs a DoA-escalated negotiation move (`SalesManager`, `Director`, or
+    /// `CfoOrVpFinance`) using a cryptographically verified [`DoaHitlApprovalTicket`]
+    /// ([`JwsArtifactTyp::A2aDoaHitlTicket`]), emitting
+    /// [`WebMcpGateError::GovernanceEscalationRequired`] fail-closed whenever an advisor attempts
+    /// to force an unapproved, untrusted, expired, replayed, lower-tier, or parameter-tampered
+    /// `EscalateToHitl` move (`RT-41`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_hitl_escalated_move(
+        &self,
+        session: &mut NegotiationSession,
+        advisor_move: &GeminiAdvisorMove,
+        doa_ticket: Option<&DoaHitlApprovalTicket>,
+        trusted_doa_approvers: &BTreeMap<String, (DoaApprovalTier, [u8; 32])>,
+        agent_signer: &Ed25519Identity,
+        now_unix: u64,
+        classifier: Option<&dyn SemanticRiskClassifier>,
+    ) -> Result<NegotiationProposal, WebMcpGateError> {
+        if advisor_move.action == NegotiationAction::RejectWalkaway {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "RejectWalkaway move cannot be resumed as a signed HITL proposal"
+                    .to_string(),
+            });
+        }
+        let decision = self.validate_and_sign_advisor_move(
+            session,
+            advisor_move,
+            agent_signer,
+            now_unix,
+            classifier,
+        )?;
+        let required_role = match decision {
+            NegotiationDecision::SignedProposal(proposal) => return Ok(proposal),
+            NegotiationDecision::WalkawayBatna { reason, .. } => {
+                return Err(WebMcpGateError::NegotiationPolicyViolation { reason });
+            }
+            NegotiationDecision::EscalateToHitl { required_role, .. } => required_role,
+        };
+
+        let required_role_str = required_role.as_role_str().to_string();
+        let Some(ticket) = doa_ticket else {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: required_role_str.clone(),
+                reason: format!(
+                    "unapproved EscalateToHitl move for negotiation '{}' requires signed DoaHitlApprovalTicket for tier '{required_role_str}'",
+                    session.negotiation_id
+                ),
+            });
+        };
+
+        if session.spent_doa_ticket_ids.contains(&ticket.ticket_id) {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: required_role_str,
+                reason: format!(
+                    "DoaHitlApprovalTicket '{}' has already been consumed in session '{}'",
+                    ticket.ticket_id, session.negotiation_id
+                ),
+            });
+        }
+        if session.spent_doa_ticket_ids.len() >= MAX_SESSION_SPENT_DOA_TICKETS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "NegotiationSession::spent_doa_ticket_ids".to_string(),
+                limit: MAX_SESSION_SPENT_DOA_TICKETS,
+            });
+        }
+
+        let Some(&(approver_max_tier, approver_vk)) =
+            trusted_doa_approvers.get(&ticket.approver_kid)
+        else {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: required_role_str,
+                reason: format!(
+                    "untrusted DoaHitlApprovalTicket approver_kid '{}' for negotiation '{}'",
+                    ticket.approver_kid, session.negotiation_id
+                ),
+            });
+        };
+
+        ticket
+            .verify_signature(&approver_vk, now_unix)
+            .map_err(|e| WebMcpGateError::GovernanceEscalationRequired {
+                required_role: required_role_str.clone(),
+                reason: format!("invalid or expired DoaHitlApprovalTicket signature: {e}"),
+            })?;
+
+        if approver_max_tier < ticket.approved_doa_tier || ticket.approved_doa_tier < required_role
+        {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: required_role_str.clone(),
+                reason: format!(
+                    "DoaHitlApprovalTicket tier '{}' (approver ceiling '{}') is insufficient for required tier '{required_role_str}'",
+                    ticket.approved_doa_tier.as_role_str(),
+                    approver_max_tier.as_role_str()
+                ),
+            });
+        }
+
+        let next_round = session.current_round.checked_add(1).ok_or_else(|| {
+            WebMcpGateError::NegotiationPolicyViolation {
+                reason: "negotiation round counter overflow".to_string(),
+            }
+        })?;
+        let gov = self.evaluate_arbiter_governance(&advisor_move.proposed_parameters)?;
+        let expected_move_hash = self.compute_escalated_move_hash_sha256(session, advisor_move)?;
+        if ticket.negotiation_id != session.negotiation_id
+            || ticket.round != next_round
+            || ticket.governance_policy_hash != gov.policy_jcs_blake3
+            || ticket.proposal_hash_sha256 != expected_move_hash
+        {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: required_role_str,
+                reason:
+                    "DoaHitlApprovalTicket claim mismatch against negotiation_id, round, governance_policy_hash, or proposal_hash_sha256"
+                        .to_string(),
+            });
+        }
+
+        let active_clf: &dyn SemanticRiskClassifier =
+            classifier.unwrap_or_else(|| self.classifier.as_ref());
+        let clean_rationale = sanitize_negotiation_text_with_classifier(
+            "advisor_move.rationale",
+            &advisor_move.rationale,
+            active_clf,
+        )?;
+        let proposal = self.sign_validated_move_proposal(
+            session,
+            advisor_move,
+            next_round,
+            clean_rationale,
+            gov.policy_jcs_blake3,
+            agent_signer,
+            now_unix,
+        )?;
+        session
+            .spent_doa_ticket_ids
+            .insert(ticket.ticket_id.clone());
+        Ok(proposal)
     }
 
     /// Zero-LLM deterministic tit-for-tat + time-decay multi-attribute Pareto bargaining advisor
@@ -3741,6 +4941,8 @@ impl NegotiationArbiter {
         // considering acceptance or counter-offering (`RT-07`, `RT-25`).
         if let Some(cp) = latest_counterparty {
             cp.parameters.verify_checked_math()?;
+            self.governance_policy
+                .validate_tax_corridor(&cp.parameters)?;
             let cp_currency = validate_currency_code(&cp.parameters.currency)?;
             if cp_currency != self.governance_policy.currency_spec {
                 return Err(WebMcpGateError::NegotiationPolicyViolation {
@@ -3849,7 +5051,14 @@ impl NegotiationArbiter {
                         .discount_bps
                         .saturating_add(round_cap_bps)
                         .min(effective_cap);
-                    let min_allowed = prev.discount_bps.min(ceil_this_round);
+                    let cp_ceil = latest_counterparty.map_or(ceil_this_round, |cp| {
+                        cp.parameters.discount_bps.min(ceil_this_round)
+                    });
+                    let min_allowed = prev
+                        .discount_bps
+                        .saturating_add(min_step)
+                        .min(ceil_this_round)
+                        .min(cp_ceil);
                     let stepped = prev.discount_bps.saturating_add(step_bps);
                     let bounded_by_cp = latest_counterparty
                         .map_or(stepped, |cp| stepped.min(cp.parameters.discount_bps));
@@ -3947,7 +5156,17 @@ impl NegotiationArbiter {
                         .discount_bps
                         .saturating_sub(round_cap_bps)
                         .max(min_discount_for_batna);
-                    let max_allowed = prev.discount_bps.min(upper_cap).max(floor_this_round);
+                    let cp_floor = latest_counterparty.map_or(floor_this_round, |cp| {
+                        cp.parameters
+                            .discount_bps
+                            .clamp(floor_this_round, upper_cap)
+                    });
+                    let max_allowed = prev
+                        .discount_bps
+                        .saturating_sub(min_step)
+                        .min(upper_cap)
+                        .max(floor_this_round)
+                        .max(cp_floor);
                     let stepped = prev.discount_bps.saturating_sub(step_bps);
                     let bounded_by_cp = latest_counterparty
                         .map_or(stepped, |cp| stepped.max(cp.parameters.discount_bps));
@@ -4056,8 +5275,10 @@ impl NegotiationArbiter {
             sku_base_params.tax_minor,
         )?;
 
+        let proposed_hash = jcs_sha256_hex(&proposed)?;
         if self.batna.check_proposal_bounds(&proposed).is_err()
             || self.evaluate_arbiter_governance(&proposed).is_err()
+            || session.seen_self_param_hashes.contains(&proposed_hash)
         {
             return Ok(GeminiAdvisorMove {
                 action: NegotiationAction::RejectWalkaway,
@@ -8336,6 +9557,944 @@ max_negotiation_rounds: 6
         assert_ne!(open_2.proposed_parameters.total_minor, 9_150);
         assert!(open_1.proposed_parameters.total_minor <= 8_730);
         assert!(open_2.proposed_parameters.total_minor <= 9_150);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt35_enforces_strict_identifier_rationale_confidential_marker_and_policy_cardinality_caps()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x35_u8; 32];
+        let seller_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt35", "seller", &seed);
+
+        // 1. Exact byte caps on `sku` (<= 128), `item_name` (<= 256), `category` (<= 128).
+        let ok_sku = "s".repeat(MAX_NEGOTIATION_SKU_BYTES);
+        let ok_item = "i".repeat(MAX_NEGOTIATION_ITEM_NAME_BYTES);
+        let ok_cat = "c".repeat(MAX_NEGOTIATION_CATEGORY_BYTES);
+        let boundary_vec = NegotiationParameterVector::compute_checked(
+            &ok_sku, &ok_item, &ok_cat, 1, 10_000, 0, 15, 10, 12, "USD", 0,
+        )?;
+        boundary_vec.verify_checked_math()?;
+
+        assert!(
+            NegotiationParameterVector::compute_checked(
+                "s".repeat(MAX_NEGOTIATION_SKU_BYTES + 1),
+                "Widget",
+                "saas",
+                1,
+                10_000,
+                0,
+                15,
+                10,
+                12,
+                "USD",
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            NegotiationParameterVector::compute_checked(
+                "SKU-01",
+                "i".repeat(MAX_NEGOTIATION_ITEM_NAME_BYTES + 1),
+                "saas",
+                1,
+                10_000,
+                0,
+                15,
+                10,
+                12,
+                "USD",
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            NegotiationParameterVector::compute_checked(
+                "SKU-01",
+                "Widget",
+                "c".repeat(MAX_NEGOTIATION_CATEGORY_BYTES + 1),
+                1,
+                10_000,
+                0,
+                15,
+                10,
+                12,
+                "USD",
+                0,
+            )
+            .is_err()
+        );
+
+        // 2. `negotiation_id` (<= 128), `proposal_id` (<= 128), `proposer_agent_id` (PrincipalId <= 128), `rationale` (<= 2_048).
+        let pol = sample_seller_policy()?;
+        let ok_neg_id = "n".repeat(MAX_NEGOTIATION_ID_BYTES);
+        let ok_prop_id = "p".repeat(MAX_NEGOTIATION_PROPOSAL_ID_BYTES);
+        let ok_agent_id = "a".repeat(MAX_NEGOTIATION_PROPOSER_AGENT_ID_BYTES);
+        let ok_rationale = "r".repeat(MAX_NEGOTIATION_RATIONALE_CHARS);
+        let mut valid_prop = NegotiationProposal {
+            negotiation_id: ok_neg_id,
+            proposal_id: ok_prop_id,
+            parent_proposal_hash: None,
+            round: 1,
+            proposer_agent_id: ok_agent_id,
+            proposer_role: NegotiationRole::Seller,
+            action: NegotiationAction::Offer,
+            parameters: sample_params(1, 0, 15)?,
+            sanitized_rationale: ok_rationale,
+            expires_at_unix: 2_000,
+            governance_policy_hash: pol.policy_jcs_blake3.clone(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let _ = valid_prop.sign_with(&seller_id)?;
+
+        let mut over_neg = valid_prop.clone();
+        over_neg.negotiation_id = "n".repeat(MAX_NEGOTIATION_ID_BYTES + 1);
+        assert!(over_neg.sign_with(&seller_id).is_err());
+
+        let mut over_pid = valid_prop.clone();
+        over_pid.proposal_id = "p".repeat(MAX_NEGOTIATION_PROPOSAL_ID_BYTES + 1);
+        assert!(over_pid.sign_with(&seller_id).is_err());
+
+        for bad_principal in [
+            "a".repeat(MAX_NEGOTIATION_PROPOSER_AGENT_ID_BYTES + 1),
+            "UPPERCASE_AGENT".to_string(),
+            "agent with space".to_string(),
+        ] {
+            let mut bad_agent = valid_prop.clone();
+            bad_agent.proposer_agent_id = bad_principal;
+            assert!(matches!(
+                bad_agent.sign_with(&seller_id),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+        }
+
+        let mut over_rat = valid_prop.clone();
+        over_rat.sanitized_rationale = "r".repeat(MAX_NEGOTIATION_RATIONALE_CHARS + 1);
+        assert!(over_rat.sign_with(&seller_id).is_err());
+
+        // Multi-byte UTF-8 (`é` = 2 bytes): 1,025 chars == 2,050 bytes > 2,048 byte cap -> rejected!
+        let multibyte_over_bytes = "é".repeat(1_025);
+        assert!(sanitize_inbound_counterparty_rationale("r", &multibyte_over_bytes).is_err());
+
+        // 3. `confidential_markers` (<= 64 markers, <= 128 bytes each).
+        let mut ok_batna = sample_seller_batna();
+        ok_batna.confidential_markers = (0..MAX_CONFIDENTIAL_MARKERS)
+            .map(|_| "m".repeat(MAX_CONFIDENTIAL_MARKER_BYTES))
+            .collect();
+        ok_batna.validate()?;
+
+        let mut too_many_markers = sample_seller_batna();
+        too_many_markers.confidential_markers = (0..=MAX_CONFIDENTIAL_MARKERS)
+            .map(|i| format!("marker-{i}"))
+            .collect();
+        assert!(matches!(
+            too_many_markers.validate(),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_CONFIDENTIAL_MARKERS,
+                ..
+            })
+        ));
+        assert!(matches!(
+            scan_outbound_for_reservation_leakage(
+                "rationale",
+                "Clean rationale.",
+                &too_many_markers,
+                None,
+            ),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_CONFIDENTIAL_MARKERS,
+                ..
+            })
+        ));
+
+        let mut oversize_marker = sample_seller_batna();
+        oversize_marker.confidential_markers = vec!["m".repeat(MAX_CONFIDENTIAL_MARKER_BYTES + 1)];
+        assert!(matches!(
+            oversize_marker.validate(),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_CONFIDENTIAL_MARKER_BYTES,
+                ..
+            })
+        ));
+
+        // 4. `volume_tiers` (<= 32) and `give_get_rules` (<= 32).
+        let mut over_tiers_pol = sample_seller_policy()?;
+        over_tiers_pol.volume_tiers = (0..=MAX_VOLUME_DISCOUNT_TIERS)
+            .map(|i| VolumeDiscountTier {
+                min_qty: (i as u64) + 1,
+                max_qty: Some((i as u64) + 1),
+                max_discount_bps: 500,
+            })
+            .collect();
+        assert!(matches!(
+            over_tiers_pol.validate(),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_VOLUME_DISCOUNT_TIERS,
+                ..
+            })
+        ));
+
+        let mut over_gg_pol = sample_seller_policy()?;
+        over_gg_pol.give_get_rules = (0..=MAX_GIVE_GET_RULES)
+            .map(|_| GiveGetRule {
+                trigger_min_discount_bps: 500,
+                required_min_qty: Some(2),
+                required_max_net_days: None,
+                required_min_warranty_months: None,
+            })
+            .collect();
+        assert!(matches!(
+            over_gg_pol.validate(),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_GIVE_GET_RULES,
+                ..
+            })
+        ));
+
+        let arb = NegotiationArbiter::new(
+            sample_seller_batna(),
+            sample_seller_policy()?,
+            MultiAttributeUtilityModel::default(),
+            7_000,
+            10_000,
+        )?;
+        let over_policy_rules: Vec<GiveGetPolicyRule> = (0..=MAX_GIVE_GET_RULES)
+            .map(|_| GiveGetPolicyRule {
+                trigger_min_discount_bps: 500,
+                combinator: GiveGetCombinator::AllOf,
+                required_min_qty: Some(2),
+                required_max_net_days: None,
+                required_max_warranty_months: None,
+            })
+            .collect();
+        assert!(matches!(
+            arb.with_give_get_policy_rules(over_policy_rules),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_GIVE_GET_RULES,
+                ..
+            })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt41_enforces_tax_corridor_and_explicit_director_doa_ceiling_without_saturating_mul_wrap()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x41_u8; 32];
+        let buyer_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41", "buyer", &seed);
+        let seller_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41", "seller", &seed);
+        let policy = sample_seller_policy()?;
+        assert_eq!(
+            policy.tax_corridor_bps(),
+            (DEFAULT_MIN_TAX_RATE_BPS, DEFAULT_MAX_TAX_RATE_BPS)
+        );
+
+        // 1. Default [0, 3_000] bps (0..=30%) tax corridor:
+        //    4 units @ $100 list, 0% discount -> subtotal = 40_000.
+        //    30.00% tax (`12_000`) is admitted; 30.0025% tax (`12_001`) is rejected fail-closed!
+        let exact_30pct_tax = NegotiationParameterVector::compute_checked(
+            "SKU-ENT-01",
+            "Enterprise Seat License",
+            "saas",
+            4,
+            10_000,
+            0,
+            15,
+            10,
+            12,
+            "USD",
+            12_000,
+        )?;
+        assert!(
+            policy
+                .evaluate_proposal_governance(&exact_30pct_tax)
+                .is_ok()
+        );
+
+        let grief_tax_params = NegotiationParameterVector::compute_checked(
+            "SKU-ENT-01",
+            "Enterprise Seat License",
+            "saas",
+            4,
+            10_000,
+            0,
+            15,
+            10,
+            12,
+            "USD",
+            12_001,
+        )?;
+        assert!(matches!(
+            policy.evaluate_proposal_governance(&grief_tax_params),
+            Err(WebMcpGateError::NegotiationPolicyViolation { .. })
+        ));
+
+        let seller_arb = NegotiationArbiter::new(
+            sample_seller_batna(),
+            policy.clone(),
+            MultiAttributeUtilityModel::default(),
+            7_000,
+            10_000,
+        )?;
+        let sess = NegotiationSession::new("neg-rt41-tax", "did:web:seller", 300);
+        let mut grief_cp = NegotiationProposal {
+            negotiation_id: "neg-rt41-tax".to_string(),
+            proposal_id: "neg-rt41-tax-r1".to_string(),
+            parent_proposal_hash: None,
+            round: 1,
+            proposer_agent_id: "did:web:buyer".to_string(),
+            proposer_role: NegotiationRole::Buyer,
+            action: NegotiationAction::Offer,
+            parameters: grief_tax_params.clone(),
+            sanitized_rationale: "Inbound offer with >30% griefing tax.".to_string(),
+            expires_at_unix: 2_000,
+            governance_policy_hash: policy.policy_jcs_blake3.clone(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let _ = grief_cp.sign_with(&buyer_id)?;
+        assert!(
+            seller_arb
+                .build_redacted_advisor_view(&sess, Some(&grief_cp), 1_000)
+                .is_err()
+        );
+        assert!(
+            seller_arb
+                .propose_deterministic_counter(&sess, Some(&grief_cp), &sample_params(4, 0, 15)?)
+                .is_err()
+        );
+        assert!(
+            seller_arb
+                .validate_and_sign_advisor_move(
+                    &sess,
+                    &GeminiAdvisorMove {
+                        action: NegotiationAction::Offer,
+                        proposed_parameters: grief_tax_params,
+                        rationale: "Attempting outbound >30% tax.".to_string(),
+                    },
+                    &seller_id,
+                    1_000,
+                    None,
+                )
+                .is_err()
+        );
+
+        // Custom [500, 1_500] bps (5%..=15%) tax corridor binds into `policy_jcs_blake3` and enforces both bounds.
+        assert!(policy.clone().with_tax_corridor_bps(2_000, 1_000).is_err());
+        assert!(policy.clone().with_tax_corridor_bps(0, 10_001).is_err());
+        let strict_tax_pol = policy.clone().with_tax_corridor_bps(500, 1_500)?;
+        assert_ne!(strict_tax_pol.policy_jcs_blake3, policy.policy_jcs_blake3);
+        assert!(
+            strict_tax_pol
+                .evaluate_proposal_governance(&sample_params(4, 0, 15)?)
+                .is_err(),
+            "0 tax must be rejected when min_tax_rate_bps == 500"
+        );
+        let valid_10pct_tax = NegotiationParameterVector::compute_checked(
+            "SKU-ENT-01",
+            "Enterprise Seat License",
+            "saas",
+            4,
+            10_000,
+            0,
+            15,
+            10,
+            12,
+            "USD",
+            4_000,
+        )?;
+        assert!(
+            strict_tax_pol
+                .evaluate_proposal_governance(&valid_10pct_tax)
+                .is_ok()
+        );
+
+        // 2. Explicit `director_approval_deal_minor` (`500_000` instead of default `250_000 * 4 = 1_000_000`)
+        //    and explicit `cfo_approval_deal_minor` (`1_500_000`).
+        let mut doa_pol = sample_buyer_policy()?;
+        doa_pol.max_autonomous_deal_minor = 50_000;
+        doa_pol.manager_approval_deal_minor = 250_000;
+        doa_pol = doa_pol
+            .with_computed_digest()?
+            .with_director_approval_deal_minor(500_000)?
+            .with_cfo_approval_deal_minor(1_500_000)?;
+        assert_eq!(doa_pol.director_approval_deal_minor(), Some(500_000));
+        assert_eq!(doa_pol.effective_director_approval_deal_minor(), 500_000);
+
+        assert_eq!(
+            doa_pol
+                .evaluate_proposal_governance(&sample_params(5, 0, 15)?)?
+                .required_tier,
+            DoaApprovalTier::Autonomous
+        );
+        assert_eq!(
+            doa_pol
+                .evaluate_proposal_governance(&sample_params(20, 0, 15)?)?
+                .required_tier,
+            DoaApprovalTier::SalesManager
+        );
+        assert_eq!(
+            doa_pol
+                .evaluate_proposal_governance(&sample_params(50, 0, 15)?)?
+                .required_tier,
+            DoaApprovalTier::Director
+        );
+        assert_eq!(
+            doa_pol
+                .evaluate_proposal_governance(&sample_params(60, 0, 15)?)?
+                .required_tier,
+            DoaApprovalTier::CfoOrVpFinance
+        );
+        assert!(
+            doa_pol
+                .evaluate_proposal_governance(&sample_params(160, 0, 15)?)
+                .is_err(),
+            "deals exceeding explicit cfo_approval_deal_minor must fail closed"
+        );
+
+        // 3. Overflow-free fallback near `u64::MAX` (`manager_approval_deal_minor = u64::MAX / 2`):
+        //    `CfoOrVpFinance` MUST remain reachable instead of collapsing via `saturating_mul(4) == u64::MAX`!
+        let mut huge_pol = sample_buyer_policy()?;
+        huge_pol.max_autonomous_deal_minor = 100_000;
+        huge_pol.manager_approval_deal_minor = u64::MAX / 2;
+        huge_pol = huge_pol.with_computed_digest()?;
+        assert!(
+            huge_pol.effective_director_approval_deal_minor()
+                > huge_pol.manager_approval_deal_minor
+        );
+        assert!(huge_pol.effective_director_approval_deal_minor() < u64::MAX);
+        assert_eq!(
+            classify_gross_doa_tier(0, u64::MAX - 10, &huge_pol.kernel_doa_policy()),
+            KernelDoaTier::CfoOrVpFinance
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt41_detects_oscillation_stalled_repeats_sub_minimum_concession_and_counterparty_deadlock()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x42_u8; 32];
+        let seller_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41d", "seller", &seed);
+        let buyer_id = Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41d", "buyer", &seed);
+        let policy = sample_seller_policy()?;
+        let seller_arb = NegotiationArbiter::new(
+            sample_seller_batna(), // min_concession_step_bps = 100, max_concession_per_round_bps = 500
+            policy.clone(),
+            MultiAttributeUtilityModel::default(),
+            7_000,
+            10_000,
+        )?;
+        let mut sess = NegotiationSession::new("neg-rt41-deadlock", "did:web:seller", 300);
+
+        // Round 1 (Seller): 200 bps discount.
+        let mv_r1 = GeminiAdvisorMove {
+            action: NegotiationAction::Offer,
+            proposed_parameters: sample_params(4, 200, 15)?,
+            rationale: "Opening offer at 2% off.".to_string(),
+        };
+        let NegotiationDecision::SignedProposal(p_r1) =
+            seller_arb.validate_and_sign_advisor_move(&sess, &mv_r1, &seller_id, 1_000, None)?
+        else {
+            return Err(WebMcpGateError::EvalFailure("expected p_r1".to_string()));
+        };
+        sess.record_proposal(&p_r1, true)?;
+
+        // Round 2 (Buyer): 900 bps discount.
+        let mut p_r2 = NegotiationProposal {
+            negotiation_id: "neg-rt41-deadlock".to_string(),
+            proposal_id: "neg-rt41-deadlock-r2".to_string(),
+            parent_proposal_hash: sess.last_proposal_hash.clone(),
+            round: 2,
+            proposer_agent_id: "did:web:buyer".to_string(),
+            proposer_role: NegotiationRole::Buyer,
+            action: NegotiationAction::CounterOffer,
+            parameters: sample_params(4, 900, 30)?,
+            sanitized_rationale: "Requesting 9% discount.".to_string(),
+            expires_at_unix: 2_000,
+            governance_policy_hash: policy.policy_jcs_blake3.clone(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let _ = p_r2.sign_with(&buyer_id)?;
+        sess.check_counterparty_deadlock(&p_r2)?;
+        sess.record_proposal(&p_r2, false)?;
+
+        // Round 3 (Seller): valid concession to 400 bps (+200 bps >= min_concession_step_bps 100).
+        let mv_r3 = GeminiAdvisorMove {
+            action: NegotiationAction::CounterOffer,
+            proposed_parameters: sample_params(4, 400, 15)?,
+            rationale: "Conceding to 4% discount.".to_string(),
+        };
+        let NegotiationDecision::SignedProposal(p_r3) =
+            seller_arb.validate_and_sign_advisor_move(&sess, &mv_r3, &seller_id, 1_010, None)?
+        else {
+            return Err(WebMcpGateError::EvalFailure("expected p_r3".to_string()));
+        };
+        sess.record_proposal(&p_r3, true)?;
+
+        // Round 4 (Buyer): concedes to 800 bps.
+        let mut p_r4 = NegotiationProposal {
+            negotiation_id: "neg-rt41-deadlock".to_string(),
+            proposal_id: "neg-rt41-deadlock-r4".to_string(),
+            parent_proposal_hash: sess.last_proposal_hash.clone(),
+            round: 4,
+            proposer_agent_id: "did:web:buyer".to_string(),
+            proposer_role: NegotiationRole::Buyer,
+            action: NegotiationAction::CounterOffer,
+            parameters: sample_params(4, 800, 30)?,
+            sanitized_rationale: "Conceding to 8% discount.".to_string(),
+            expires_at_unix: 2_000,
+            governance_policy_hash: policy.policy_jcs_blake3.clone(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let _ = p_r4.sign_with(&buyer_id)?;
+        sess.check_counterparty_deadlock(&p_r4)?;
+        sess.record_proposal(&p_r4, false)?;
+
+        // Round 5a (Seller oscillation `200 -> 400 -> 200`): MUST emit `NegotiationDeadlock`!
+        let osc_back = GeminiAdvisorMove {
+            action: NegotiationAction::CounterOffer,
+            proposed_parameters: sample_params(4, 200, 15)?,
+            rationale: "Oscillating back to round-1 offer.".to_string(),
+        };
+        assert!(matches!(
+            seller_arb.validate_and_sign_advisor_move(&sess, &osc_back, &seller_id, 1_020, None),
+            Err(WebMcpGateError::NegotiationDeadlock { round: 5, .. })
+        ));
+
+        // Round 5b (Seller stalled zero-progress repeat `400 -> 400`): MUST emit `NegotiationDeadlock`!
+        let stall_repeat = GeminiAdvisorMove {
+            action: NegotiationAction::CounterOffer,
+            proposed_parameters: sample_params(4, 400, 15)?,
+            rationale: "Repeating identical 4% offer.".to_string(),
+        };
+        assert!(matches!(
+            seller_arb.validate_and_sign_advisor_move(
+                &sess,
+                &stall_repeat,
+                &seller_id,
+                1_020,
+                None
+            ),
+            Err(WebMcpGateError::NegotiationDeadlock { round: 5, .. })
+        ));
+
+        // Round 5c (Seller sub-minimum 25 bps concession `400 -> 425` < `min_concession_step_bps` 100):
+        // MUST emit `NegotiationDeadlock`!
+        let micro_step = GeminiAdvisorMove {
+            action: NegotiationAction::CounterOffer,
+            proposed_parameters: sample_params(4, 425, 15)?,
+            rationale: "Micro-stepping below min_concession_step_bps.".to_string(),
+        };
+        assert!(matches!(
+            seller_arb.validate_and_sign_advisor_move(&sess, &micro_step, &seller_id, 1_020, None),
+            Err(WebMcpGateError::NegotiationDeadlock { round: 5, .. })
+        ));
+
+        // Round 5d (Seller single-round non-price dumping: `Net-15 -> Net-90` = +75 days > 45 cap):
+        // MUST fail closed with `NegotiationPolicyViolation`!
+        let excessive_net_dump = GeminiAdvisorMove {
+            action: NegotiationAction::CounterOffer,
+            proposed_parameters: sample_params(4, 400, 90)?,
+            rationale: "Dumping payment terms by +75 days in one round.".to_string(),
+        };
+        assert!(matches!(
+            seller_arb.validate_and_sign_advisor_move(
+                &sess,
+                &excessive_net_dump,
+                &seller_id,
+                1_020,
+                None
+            ),
+            Err(WebMcpGateError::NegotiationPolicyViolation { .. })
+        ));
+
+        // Round 5e (Seller bounded non-price tradeoff concession: `400 bps` + `Net-15 -> Net-30`): succeeds!
+        let valid_multi_issue = GeminiAdvisorMove {
+            action: NegotiationAction::CounterOffer,
+            proposed_parameters: sample_params(4, 400, 30)?,
+            rationale: "Holding 4% discount while extending payment terms to Net-30.".to_string(),
+        };
+        let NegotiationDecision::SignedProposal(p_r5) = seller_arb.validate_and_sign_advisor_move(
+            &sess,
+            &valid_multi_issue,
+            &seller_id,
+            1_020,
+            None,
+        )?
+        else {
+            return Err(WebMcpGateError::EvalFailure("expected p_r5".to_string()));
+        };
+        sess.record_proposal(&p_r5, true)?;
+
+        // Round 6 (Counterparty oscillation: Buyer repeats its Round-2 `900 bps, Net-30` vector):
+        // `check_counterparty_deadlock` MUST emit `NegotiationDeadlock`!
+        let mut p_r6_osc = p_r2;
+        p_r6_osc.proposal_id = "neg-rt41-deadlock-r6".to_string();
+        p_r6_osc.parent_proposal_hash = sess.last_proposal_hash.clone();
+        p_r6_osc.round = 6;
+        let _ = p_r6_osc.sign_with(&buyer_id)?;
+        assert!(matches!(
+            sess.check_counterparty_deadlock(&p_r6_osc),
+            Err(WebMcpGateError::NegotiationDeadlock { round: 6, .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt41_enforces_signed_doa_hitl_approval_ticket_for_escalated_move_resume()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x43_u8; 32];
+        let seller_agent =
+            Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41h", "seller-agent", &seed);
+        let mgr_approver =
+            Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41h", "sales-mgr", &seed)
+                .with_kid("doa-mgr-01");
+        let dir_approver =
+            Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41h", "director", &seed)
+                .with_kid("doa-dir-01");
+        let untrusted_approver =
+            Ed25519Identity::derive_scoped("webmcp-gate.neg.rt41h", "rogue", &seed)
+                .with_kid("doa-rogue-01");
+
+        let policy = sample_seller_policy()?
+            .with_director_approval_deal_minor(700_000)?
+            .with_cfo_approval_deal_minor(2_000_000)?;
+        let seller_arb = NegotiationArbiter::new(
+            sample_seller_batna(),
+            policy.clone(),
+            MultiAttributeUtilityModel::default(),
+            7_000,
+            10_000,
+        )?;
+        let mut session = NegotiationSession::new("neg-rt41-hitl", "did:web:seller", 600);
+
+        // 50 units @ $100 list = 500_000 gross (> 250_000 SalesManager cap, <= 700_000 Director cap),
+        // 1_500 bps discount with Net-15 satisfying Give-Get -> requires `DoaApprovalTier::Director`!
+        let escalated_mv = GeminiAdvisorMove {
+            action: NegotiationAction::Offer,
+            proposed_parameters: sample_params(50, 1_500, 15)?,
+            rationale: "Enterprise 50-seat offer at 15% discount on Net-15 settlement.".to_string(),
+        };
+        let decision = seller_arb.validate_and_sign_advisor_move(
+            &session,
+            &escalated_mv,
+            &seller_agent,
+            1_000,
+            None,
+        )?;
+        assert!(matches!(
+            decision,
+            NegotiationDecision::EscalateToHitl {
+                required_role: DoaApprovalTier::Director,
+                ..
+            }
+        ));
+
+        let mut trusted_approvers = BTreeMap::new();
+        trusted_approvers.insert(
+            mgr_approver.kid().to_string(),
+            (
+                DoaApprovalTier::SalesManager,
+                mgr_approver.verifying_key_bytes(),
+            ),
+        );
+        trusted_approvers.insert(
+            dir_approver.kid().to_string(),
+            (
+                DoaApprovalTier::Director,
+                dir_approver.verifying_key_bytes(),
+            ),
+        );
+
+        // 1. Missing ticket (`None`) -> `GovernanceEscalationRequired { required_role: "director", .. }`.
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                None,
+                &trusted_approvers,
+                &seller_agent,
+                1_005,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired {
+                ref required_role,
+                ..
+            }) if required_role == "director"
+        ));
+
+        let move_hash = seller_arb.compute_escalated_move_hash_sha256(&session, &escalated_mv)?;
+
+        // 2. Insufficient approver tier (`SalesManager` ticket for `Director` deal) -> rejected!
+        let mgr_ticket = DoaHitlApprovalTicket::seal_and_sign(
+            "tkt-mgr-1",
+            &session.negotiation_id,
+            1,
+            &move_hash,
+            &policy.policy_jcs_blake3,
+            DoaApprovalTier::SalesManager,
+            1_000,
+            1_300,
+            &mgr_approver,
+        )?;
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                Some(&mgr_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_005,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        // 3. `SalesManager` key attempting privilege escalation by claiming `approved_doa_tier: Director` -> rejected!
+        let escalated_mgr_ticket = DoaHitlApprovalTicket::seal_and_sign(
+            "tkt-mgr-priv-esc",
+            &session.negotiation_id,
+            1,
+            &move_hash,
+            &policy.policy_jcs_blake3,
+            DoaApprovalTier::Director,
+            1_000,
+            1_300,
+            &mgr_approver,
+        )?;
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                Some(&escalated_mgr_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_005,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        // 4. Untrusted approver key -> rejected!
+        let rogue_ticket = DoaHitlApprovalTicket::seal_and_sign(
+            "tkt-rogue-1",
+            &session.negotiation_id,
+            1,
+            &move_hash,
+            &policy.policy_jcs_blake3,
+            DoaApprovalTier::Director,
+            1_000,
+            1_300,
+            &untrusted_approver,
+        )?;
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                Some(&rogue_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_005,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        // 5. Valid `Director` ticket signed with `JwsArtifactTyp::A2aDoaHitlTicket`:
+        let valid_dir_ticket = DoaHitlApprovalTicket::seal_and_sign(
+            "tkt-dir-ok-1",
+            &session.negotiation_id,
+            1,
+            &move_hash,
+            &policy.policy_jcs_blake3,
+            DoaApprovalTier::Director,
+            1_000,
+            1_300,
+            &dir_approver,
+        )?;
+
+        // Expired timestamp (`now_unix = 1_300 >= expires_at_unix`) -> rejected!
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                Some(&valid_dir_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_300,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        // Wrong JOSE `typ` (`A2aNegotiationProposal` instead of `A2aDoaHitlTicket`) -> rejected!
+        let mut wrong_typ_ticket = valid_dir_ticket.clone();
+        wrong_typ_ticket.detached_jws = dir_approver.sign_detached_jws_typed(
+            &wrong_typ_ticket.unsigned_claims(),
+            JwsArtifactTyp::A2aNegotiationProposal,
+        )?;
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                Some(&wrong_typ_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_005,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        // Parameter substitution after ticket issuance (`1_500 -> 1_600` bps) -> rejected!
+        let mut mutated_mv = escalated_mv.clone();
+        mutated_mv.proposed_parameters = sample_params(50, 1_600, 15)?;
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &mutated_mv,
+                Some(&valid_dir_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_005,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        // Unmodified approved move resumes and emits a valid agent-signed `NegotiationProposal`!
+        let resumed_proposal = seller_arb.resume_hitl_escalated_move(
+            &mut session,
+            &escalated_mv,
+            Some(&valid_dir_ticket),
+            &trusted_approvers,
+            &seller_agent,
+            1_005,
+            None,
+        )?;
+        let _ = resumed_proposal.verify_signature(&seller_agent.verifying_key_bytes())?;
+        assert!(session.spent_doa_ticket_ids.contains("tkt-dir-ok-1"));
+
+        // Replaying the same `ticket_id` in the same session fails closed!
+        assert!(matches!(
+            seller_arb.resume_hitl_escalated_move(
+                &mut session,
+                &escalated_mv,
+                Some(&valid_dir_ticket),
+                &trusted_approvers,
+                &seller_agent,
+                1_006,
+                None,
+            ),
+            Err(WebMcpGateError::GovernanceEscalationRequired { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt42_always_recomputes_full_policy_jcs_blake3_and_rejects_64char_hex_tamper()
+    -> Result<(), WebMcpGateError> {
+        let policy = sample_seller_policy()?;
+        let params = sample_params(4, 500, 15)?;
+        assert_eq!(policy.policy_jcs_blake3.len(), 64);
+        assert_eq!(
+            policy.policy_jcs_blake3,
+            policy.compute_policy_jcs_blake3()?
+        );
+
+        // 1. Forged 64-char lowercase hex `policy_jcs_blake3` MUST fail closed with `InvalidGovernancePolicy`
+        //    (never blindly trusted just because `.len() == 64`!).
+        let mut forged_hex_pol = policy.clone();
+        forged_hex_pol.policy_jcs_blake3 = "a".repeat(64);
+        assert!(matches!(
+            forged_hex_pol.validate(),
+            Err(WebMcpGateError::InvalidGovernancePolicy(_))
+        ));
+        assert!(matches!(
+            forged_hex_pol.evaluate_proposal_governance(&params),
+            Err(WebMcpGateError::InvalidGovernancePolicy(_))
+        ));
+
+        // Uppercase 64-char hex is also rejected as non-canonical (`CanonicalHex64`).
+        let mut upper_hex_pol = policy.clone();
+        upper_hex_pol.policy_jcs_blake3 = policy.policy_jcs_blake3.to_ascii_uppercase();
+        assert!(matches!(
+            upper_hex_pol.validate(),
+            Err(WebMcpGateError::InvalidGovernancePolicy(_))
+        ));
+
+        // 2. Mutating ANY policy field without recomputing `policy_jcs_blake3` fails closed with `InvalidGovernancePolicy`.
+        let mut mutated_price = policy.clone();
+        mutated_price.list_unit_price_minor = 10_001;
+        assert!(matches!(
+            mutated_price.validate(),
+            Err(WebMcpGateError::InvalidGovernancePolicy(_))
+        ));
+
+        let mut mutated_cost = policy.clone();
+        mutated_cost.gross_margin_floor.unit_cost_basis_minor = 4_999;
+        assert!(matches!(
+            mutated_cost.evaluate_proposal_governance(&params),
+            Err(WebMcpGateError::InvalidGovernancePolicy(_))
+        ));
+
+        let mut mutated_disc = policy.clone();
+        mutated_disc.max_autonomous_discount_bps = 1_100;
+        assert!(matches!(
+            mutated_disc.validate(),
+            Err(WebMcpGateError::InvalidGovernancePolicy(_))
+        ));
+
+        // 3. `from_governance_yaml` NEVER trusts a spoofed 64-char `rules.policy_jcs_blake3` — it
+        //    unconditionally recomputes `policy_jcs_blake3` over the complete `SalesGovernancePolicy`
+        //    including ALL 11 scalar YAML rules!
+        let mut rules_a = GovernanceYamlRules::default();
+        rules_a.policy_jcs_blake3 = rules_a.compute_policy_jcs_blake3()?;
+        let mut spoofed_rules = rules_a.clone();
+        spoofed_rules.policy_jcs_blake3 = "b".repeat(64);
+        let pol_from_spoofed_rules = SalesGovernancePolicy::from_governance_yaml(
+            "pol-yaml-full",
+            10_000,
+            5_000,
+            &spoofed_rules,
+        )?;
+        assert_ne!(pol_from_spoofed_rules.policy_jcs_blake3, "b".repeat(64));
+
+        let pol_yaml_a =
+            SalesGovernancePolicy::from_governance_yaml("pol-yaml-full", 10_000, 5_000, &rules_a)?;
+        assert_eq!(
+            pol_from_spoofed_rules.policy_jcs_blake3,
+            pol_yaml_a.policy_jcs_blake3
+        );
+        let mut rules_b = rules_a;
+        rules_b.min_seller_reputation_for_hnp =
+            rules_b.min_seller_reputation_for_hnp.saturating_sub(1);
+        rules_b.policy_jcs_blake3 = rules_b.compute_policy_jcs_blake3()?;
+        let pol_yaml_b =
+            SalesGovernancePolicy::from_governance_yaml("pol-yaml-full", 10_000, 5_000, &rules_b)?;
+        assert_ne!(
+            pol_yaml_a.policy_jcs_blake3, pol_yaml_b.policy_jcs_blake3,
+            "all 11 YAML scalar rules must be bound into SalesGovernancePolicy::policy_jcs_blake3"
+        );
+
+        // 4. Serde JSON round-trip & spoofed JSON `policyJcsBlake3` rejection:
+        let json_valid = serde_json::to_string(&policy)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let restored: SalesGovernancePolicy = serde_json::from_str(&json_valid)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(restored, policy);
+
+        let mut spoofed_val = serde_json::to_value(&policy)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        spoofed_val["policyJcsBlake3"] = serde_json::Value::String("c".repeat(64));
+        assert!(serde_json::from_value::<SalesGovernancePolicy>(spoofed_val).is_err());
 
         Ok(())
     }
