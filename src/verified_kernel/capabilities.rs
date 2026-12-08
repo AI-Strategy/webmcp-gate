@@ -1,4 +1,4 @@
-use crate::types::{CanonicalOrigin, PrincipalId};
+use crate::types::{CanonicalCallerId, CanonicalOrigin, PrincipalId};
 
 use super::{KernelDoaTier, KernelSafetyTier};
 
@@ -163,5 +163,100 @@ impl VerifiedReputationMutation {
     #[must_use]
     pub const fn attestor(&self) -> Option<&PrincipalId> {
         self.attestor.as_ref()
+    }
+}
+
+/// Witness proving an inbound MCP or HTTP/A2A request passed `OwaspSecurityMonitor` checks
+/// (emergency halt, forbidden callers, rogue-agent quarantine, fail-closed saturation, circuit
+/// breaker, and caller rate limit) (`RT2-01`, `RT2-02`, `RT2-36`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedOwaspGuard {
+    pub(super) caller_id: CanonicalCallerId,
+    pub(super) circuit_key: String,
+    pub(super) rate_remaining: u32,
+    pub(super) consecutive_failures: u32,
+    pub(super) _seal: (),
+}
+
+impl AdmittedOwaspGuard {
+    #[must_use]
+    pub const fn caller_id(&self) -> &CanonicalCallerId {
+        &self.caller_id
+    }
+
+    #[must_use]
+    pub fn circuit_key(&self) -> &str {
+        &self.circuit_key
+    }
+
+    #[must_use]
+    pub const fn rate_remaining(&self) -> u32 {
+        self.rate_remaining
+    }
+
+    #[must_use]
+    pub const fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+/// Witness proving a request route path passed RFC 3986 unreserved percent-decoding, matrix-param
+/// (`;`) and traversal rejection, and canonical locked-down prefix classification (`RT2-04`, `RT2-36`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalRoutePath {
+    pub(super) canonical_path: String,
+    pub(super) is_locked_down: bool,
+    pub(super) _seal: (),
+}
+
+impl CanonicalRoutePath {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.canonical_path
+    }
+
+    #[must_use]
+    pub const fn is_locked_down(&self) -> bool {
+        self.is_locked_down
+    }
+}
+
+/// Witness proving an `x402` stablecoin settlement passed signature/receipt verification, single-spend
+/// cross-rail mutual exclusion, strict `now_unix < expires_at_unix` non-expiry, exact cart-amount
+/// parity, and server-pinned payee destination & CAIP-19/CAIP-2 asset/network parity (`RT2-11`, `RT2-34`, `RT2-37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmittedX402Settlement {
+    pub(super) checkout_hash: [u8; 32],
+    pub(super) payee_destination_hash: [u8; 32],
+    pub(super) amount_minor: u64,
+    pub(super) settled_at_unix: u64,
+    pub(super) expires_at_unix: u64,
+    pub(super) _seal: (),
+}
+
+impl AdmittedX402Settlement {
+    #[must_use]
+    pub const fn checkout_hash(&self) -> &[u8; 32] {
+        &self.checkout_hash
+    }
+
+    #[must_use]
+    pub const fn payee_destination_hash(&self) -> &[u8; 32] {
+        &self.payee_destination_hash
+    }
+
+    #[must_use]
+    pub const fn amount_minor(&self) -> u64 {
+        self.amount_minor
+    }
+
+    #[must_use]
+    pub const fn settled_at_unix(&self) -> u64 {
+        self.settled_at_unix
+    }
+
+    #[must_use]
+    pub const fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
     }
 }

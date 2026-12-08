@@ -12,10 +12,12 @@
 //!   floating-point arithmetic**, **zero `HashMap` operations**, **zero `dyn Trait` dynamic
 //!   dispatch**, **zero interior mutability**, and **zero `unsafe`**, ensuring clean MIR-to-LLBC
 //!   lowering via Charon/Aeneas and 1-to-1 executable parity with `proofs/WebMcpKernel/*.lean`.
-//! - **8 Bit-Precise Kani CBMC Harnesses (`RT-48`):** Commits 8 SAT/SMT bit-vector proof harnesses
-//!   under `#[cfg(kani)]` verifying absence of integer overflow, GAAP ceiling exactness, 4-tier
-//!   gross-value DoA monotonicity, 1-indexed concession decay, cart conservation, HNP anti-smurfing,
-//!   irreversible A2A/UCP security latches, and reputation anti-armor / slash dominance.
+//! - **15 Bit-Precise Kani CBMC Harnesses (`RT-48`, `RT2-51`):** Commits 15 SAT/SMT bit-vector
+//!   proof harnesses under `#[cfg(kani)]` verifying absence of integer overflow, GAAP ceiling
+//!   exactness, 4-tier gross-value DoA monotonicity, 1-indexed concession decay, cart conservation,
+//!   HNP 3-tier anti-smurfing, Net-Terms credit exposure conservation, irreversible 8-state A2A/UCP
+//!   security latches, strict bilateral deal & x402 expiry, OWASP guard monotonicity, RFC 3986
+//!   unreserved percent-decoding, and reputation anti-armor / slash dominance.
 
 mod arithmetic_and_tiers;
 pub mod capabilities;
@@ -237,13 +239,14 @@ pub struct KernelReputationScore {
     pub quarantined: bool,
 }
 
-/// A2A task lifecycle states modeled for absorbing-terminal & UCP-latch verification (`RT-17`).
+/// A2A task lifecycle states modeled for absorbing-terminal & UCP-latch verification (`RT-17`, `RT2-51`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelA2aTaskLifecycle {
     Submitted,
     Working,
     InputRequired,
+    AuthRequired,
     Completed,
     Failed,
     Canceled,
