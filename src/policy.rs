@@ -13,14 +13,26 @@
 //!   treat [`WebMcpToolSourceKind::Imperative`] as `is_human_staged_form_without_autosubmit == false`
 //!   regardless of `annotations.autosubmit`.
 //! - **Strict CDP Path Grammar & Complete-Mediation Witness Admission (`RT-08`, `RT-10`):**
-//!   [`WebMcpGatePolicy::validate_cdp_endpoint`] rejects CR, LF, whitespace, ASCII control bytes,
-//!   `?`, `#`, `\`, `%`, empty segments, and `..` traversal in `/devtools/...` paths, while
-//!   [`WebMcpGatePolicy::admit_live_tool_invocation`] re-verifies live browser descriptors and
+//!   [`WebMcpGatePolicy::validate_cdp_endpoint`] restricts targets strictly to `/devtools/browser`,
+//!   `/devtools/browser/<id>`, or `/devtools/page/<id>` (`1..=128` `[A-Za-z0-9._~-]` bytes; zero CR,
+//!   LF, whitespace, ASCII control bytes, `?`, `#`, `\`, `%`, empty segments, or `..` traversal),
+//!   while [`WebMcpGatePolicy::admit_live_tool_invocation`] re-verifies live browser descriptors and
 //!   mints unforgeable [`AdmittedToolInvocation`] capability witnesses.
+//! - **Epoch-Bound `WebMcpCapabilityToken` (`SOTA-06`):** [`PinnedToolRegistry`] maintains a
+//!   `Zeroizing<[u8; 32]>` per-session keyed-BLAKE3 MAC key and per-origin monotonic `nav_epoch`
+//!   counters. [`PinnedToolRegistry::issue_capability_token`] and
+//!   [`PinnedToolRegistry::verify_capability_token`] cryptographically bind
+//!   `(canonical_origin, tool_name, safety_tier, schema_jcs_blake3, nav_epoch)`, while
+//!   [`PinnedToolRegistry::bump_navigation_epoch`] invalidates pre-navigation capability tokens on
+//!   SPA or top-level frame navigation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_blake3_hex;
@@ -458,10 +470,12 @@ impl WebMcpGatePolicy {
                         .to_string(),
             });
         }
-        for segment in path[1..].split('/') {
+        let segments: Vec<&str> = path[1..].split('/').collect();
+        for segment in &segments {
             if segment.is_empty()
-                || segment == "."
-                || segment == ".."
+                || segment.len() > 128
+                || *segment == "."
+                || *segment == ".."
                 || !segment
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
@@ -469,10 +483,22 @@ impl WebMcpGatePolicy {
                 return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
                     endpoint: raw_ep.clone(),
                     reason:
-                        "CDP path must match strict '^/devtools/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$' grammar"
+                        "CDP path must match strict '^/devtools/(browser(/[A-Za-z0-9._~-]{1,128})?|page/[A-Za-z0-9._~-]{1,128})$' grammar"
                             .to_string(),
                 });
             }
+        }
+        let valid_target_shape = matches!(
+            segments.as_slice(),
+            ["devtools", "browser"] | ["devtools", "browser", _] | ["devtools", "page", _]
+        );
+        if !valid_target_shape {
+            return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
+                endpoint: raw_ep.clone(),
+                reason:
+                    "CDP path must target '/devtools/browser', '/devtools/browser/<id>', or '/devtools/page/<id>'"
+                        .to_string(),
+            });
         }
 
         let (host, port_str) = if let Some(v6) = authority.strip_prefix("[::1]:") {
@@ -991,18 +1017,177 @@ impl PinnedToolSummary {
     }
 }
 
+/// Per-session, navigation-epoch-bound keyed-BLAKE3 capability token authorizing invocation of a
+/// pinned WebMCP tool (`SOTA-06`).
+///
+/// Binds `(origin, tool_name, safety_tier, schema_jcs_blake3, nav_epoch)` under the session's
+/// non-exportable 256-bit `PinnedToolRegistry` MAC key so SPA or frame navigation immediately
+/// invalidates stale capability tokens even if the same tool name is re-registered afterward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebMcpCapabilityToken {
+    pub origin: String,
+    pub tool_name: String,
+    pub safety_tier: SalesToolSafetyTier,
+    pub schema_jcs_blake3: String,
+    pub nav_epoch: u64,
+    pub mac_blake3_hex: String,
+}
+
+static REGISTRY_FALLBACK_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn generate_session_mac_key() -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0_u8; 32]);
+    if getrandom::getrandom(&mut *key).is_ok() && *key != [0_u8; 32] {
+        return key;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517c_c1b7_2722_0a95);
+    let seq = REGISTRY_FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut h = blake3::Hasher::new_derive_key("webmcp-gate.registry-fallback-mac-key.v1");
+    h.update(&nanos.to_le_bytes());
+    h.update(&seq.to_le_bytes());
+    *key = *h.finalize().as_bytes();
+    key
+}
+
+fn safety_tier_domain_tag(tier: SalesToolSafetyTier) -> u8 {
+    match tier {
+        SalesToolSafetyTier::ReadOnlyDiscovery => 0x01,
+        SalesToolSafetyTier::HumanStagedFormOrCartDraft => 0x02,
+        SalesToolSafetyTier::ConsequentialMandateGated => 0x03,
+    }
+}
+
+fn hash_len_prefixed_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    hasher.update(&len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn compute_capability_token_mac(
+    session_mac_key: &[u8; 32],
+    origin: &CanonicalOrigin,
+    tool_name: &str,
+    safety_tier: SalesToolSafetyTier,
+    schema_digest_bytes: &[u8; 32],
+    nav_epoch: u64,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(session_mac_key);
+    hash_len_prefixed_field(&mut h, b"webmcp-gate.capability-token.v1");
+    hash_len_prefixed_field(&mut h, origin.as_str().as_bytes());
+    hash_len_prefixed_field(&mut h, tool_name.as_bytes());
+    h.update(&[safety_tier_domain_tag(safety_tier)]);
+    h.update(schema_digest_bytes);
+    h.update(&nav_epoch.to_be_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn constant_time_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
+    let mut diff = 0_u8;
+    let mut i = 0;
+    while i < 32 {
+        diff |= lhs[i] ^ rhs[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+fn normalize_registry_origin_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        if !authority.is_empty() && !authority.contains('@') {
+            let norm = authority
+                .strip_suffix(":443")
+                .unwrap_or(authority)
+                .to_ascii_lowercase();
+            return format!("https://{norm}");
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        if !authority.is_empty() && !authority.contains('@') {
+            let norm = authority
+                .strip_suffix(":80")
+                .unwrap_or(authority)
+                .to_ascii_lowercase();
+            return format!("http://{norm}");
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Session-scoped WebMCP tool registry enforcing JCS+BLAKE3 schema pinning against mid-session
-/// rug-pulls (CVE-2025-54136 / TOCTOU) and progressive tool disclosure.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// rug-pulls (CVE-2025-54136 / TOCTOU), progressive tool disclosure, and `nav_epoch`-bound
+/// [`WebMcpCapabilityToken`] issuance/verification (`SOTA-06`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PinnedToolRegistry {
     by_origin_and_name: BTreeMap<(String, String), ProjectedWebMcpTool>,
+    nav_epochs_by_origin: BTreeMap<String, u64>,
+    session_mac_key: Zeroizing<[u8; 32]>,
+}
+
+impl Default for PinnedToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for PinnedToolRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedToolRegistry")
+            .field("by_origin_and_name", &self.by_origin_and_name)
+            .field("nav_epochs_by_origin", &self.nav_epochs_by_origin)
+            .field("session_mac_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl PinnedToolRegistry {
-    /// Creates an empty [`PinnedToolRegistry`].
+    /// Creates an empty [`PinnedToolRegistry`] with a fresh 256-bit per-session CSPRNG MAC key.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            by_origin_and_name: BTreeMap::new(),
+            nav_epochs_by_origin: BTreeMap::new(),
+            session_mac_key: generate_session_mac_key(),
+        }
+    }
+
+    /// Fallible CSPRNG constructor failing closed if OS entropy is unavailable.
+    pub fn try_new_csprng() -> Result<Self, WebMcpGateError> {
+        let mut key = Zeroizing::new([0_u8; 32]);
+        getrandom::getrandom(&mut *key).map_err(|e| {
+            WebMcpGateError::AttestationError(format!(
+                "OS CSPRNG failed minting PinnedToolRegistry session MAC key: {e}"
+            ))
+        })?;
+        if *key == [0_u8; 32] {
+            return Err(WebMcpGateError::AttestationError(
+                "rejected all-zero PinnedToolRegistry session MAC key".to_string(),
+            ));
+        }
+        Ok(Self {
+            by_origin_and_name: BTreeMap::new(),
+            nav_epochs_by_origin: BTreeMap::new(),
+            session_mac_key: key,
+        })
+    }
+
+    /// Constructs a [`PinnedToolRegistry`] with an explicit non-zero 256-bit session MAC key.
+    pub fn with_session_mac_key(mac_key: [u8; 32]) -> Result<Self, WebMcpGateError> {
+        if mac_key == [0_u8; 32] {
+            return Err(WebMcpGateError::AttestationError(
+                "PinnedToolRegistry session MAC key must not be all-zero".to_string(),
+            ));
+        }
+        Ok(Self {
+            by_origin_and_name: BTreeMap::new(),
+            nav_epochs_by_origin: BTreeMap::new(),
+            session_mac_key: Zeroizing::new(mac_key),
+        })
     }
 
     /// Number of currently pinned `(origin, tool_name)` entries.
@@ -1017,15 +1202,193 @@ impl PinnedToolRegistry {
         self.by_origin_and_name.is_empty()
     }
 
-    /// Clears all pinned tools (e.g. on explicit session reset).
-    pub fn clear(&mut self) {
-        self.by_origin_and_name.clear();
+    /// Returns the active monotonic navigation epoch for `origin` (starting at `0`, `SOTA-06`).
+    #[must_use]
+    pub fn navigation_epoch(&self, origin: &CanonicalOrigin) -> u64 {
+        self.nav_epochs_by_origin
+            .get(origin.as_str())
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Clears pinned tools belonging to a specific `origin` (e.g. after verified top-level tab navigation).
+    /// Advances the navigation epoch for `origin` on SPA or frame navigation and evicts stale
+    /// pre-navigation tool pins for `origin`, immediately invalidating all prior
+    /// [`WebMcpCapabilityToken`] handles (`SOTA-06`).
+    pub fn bump_navigation_epoch(&mut self, origin: &CanonicalOrigin) -> u64 {
+        let key = origin.as_str().to_string();
+        let next_epoch = self
+            .nav_epochs_by_origin
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.nav_epochs_by_origin.insert(key.clone(), next_epoch);
+        self.by_origin_and_name.retain(|(o, _), _| o != &key);
+        next_epoch
+    }
+
+    /// Clears all pinned tools and advances all tracked origin navigation epochs.
+    pub fn clear(&mut self) {
+        let origins: BTreeSet<String> = self
+            .by_origin_and_name
+            .keys()
+            .map(|(o, _)| o.clone())
+            .chain(self.nav_epochs_by_origin.keys().cloned())
+            .collect();
+        self.by_origin_and_name.clear();
+        for origin_key in origins {
+            let next = self
+                .nav_epochs_by_origin
+                .get(&origin_key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.nav_epochs_by_origin.insert(origin_key, next);
+        }
+    }
+
+    /// Clears pinned tools belonging to a specific `origin` and advances its navigation epoch.
     pub fn clear_origin(&mut self, origin: &str) {
-        let target = origin.trim();
-        self.by_origin_and_name.retain(|(o, _), _| o != target);
+        let target = normalize_registry_origin_key(origin);
+        self.by_origin_and_name.retain(|(o, _), _| o != &target);
+        let next = self
+            .nav_epochs_by_origin
+            .get(&target)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.nav_epochs_by_origin.insert(target, next);
+    }
+
+    /// Issues an epoch-bound keyed-BLAKE3 [`WebMcpCapabilityToken`] for an already-pinned
+    /// `(origin, tool_name)` entry (`SOTA-06`).
+    pub fn issue_capability_token(
+        &self,
+        origin: &CanonicalOrigin,
+        tool_name: &str,
+    ) -> Result<WebMcpCapabilityToken, WebMcpGateError> {
+        if tool_name.trim().is_empty() {
+            return Err(WebMcpGateError::InvalidJson(
+                "issue_capability_token requires a non-empty tool_name".to_string(),
+            ));
+        }
+        let key = (origin.as_str().to_string(), tool_name.to_string());
+        let Some(pinned) = self.by_origin_and_name.get(&key) else {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: "<pinned_tool_required>".to_string(),
+                actual_digest: "<unpinned>".to_string(),
+            });
+        };
+        let digest_hex = CanonicalHex64::parse(&pinned.schema_jcs_blake3)?;
+        let safety_tier = classify_tool_safety_tier(pinned);
+        let nav_epoch = self.navigation_epoch(origin);
+        let mac_bytes = compute_capability_token_mac(
+            &self.session_mac_key,
+            origin,
+            tool_name,
+            safety_tier,
+            &digest_hex.to_bytes(),
+            nav_epoch,
+        );
+        Ok(WebMcpCapabilityToken {
+            origin: origin.as_str().to_string(),
+            tool_name: tool_name.to_string(),
+            safety_tier,
+            schema_jcs_blake3: digest_hex.as_str().to_string(),
+            nav_epoch,
+            mac_blake3_hex: CanonicalHex64::from_bytes(&mac_bytes).into_inner(),
+        })
+    }
+
+    /// Verifies a [`WebMcpCapabilityToken`] in constant time against this registry's session MAC
+    /// key, active `nav_epoch`, pinned 8-field `schema_jcs_blake3`, and classified
+    /// [`SalesToolSafetyTier`] (`SOTA-06`).
+    pub fn verify_capability_token(
+        &self,
+        token: &WebMcpCapabilityToken,
+        expected_origin: &CanonicalOrigin,
+        expected_tool_name: &str,
+    ) -> Result<&ProjectedWebMcpTool, WebMcpGateError> {
+        if token.origin != expected_origin.as_str() {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: expected_origin.as_str().to_string(),
+                reason: "WebMcpCapabilityToken origin mismatched requested canonical origin"
+                    .to_string(),
+            });
+        }
+        if token.tool_name != expected_tool_name {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "WebMcpCapabilityToken tool_name '{}' mismatched requested tool '{}'",
+                token.tool_name, expected_tool_name
+            )));
+        }
+        let schema_hex = CanonicalHex64::parse(&token.schema_jcs_blake3).map_err(|_| {
+            WebMcpGateError::AttestationError(
+                "WebMcpCapabilityToken contains malformed schema_jcs_blake3".to_string(),
+            )
+        })?;
+        let provided_mac = CanonicalHex64::parse(&token.mac_blake3_hex).map_err(|_| {
+            WebMcpGateError::AttestationError(
+                "WebMcpCapabilityToken contains malformed mac_blake3_hex".to_string(),
+            )
+        })?;
+
+        let expected_mac = compute_capability_token_mac(
+            &self.session_mac_key,
+            expected_origin,
+            &token.tool_name,
+            token.safety_tier,
+            &schema_hex.to_bytes(),
+            token.nav_epoch,
+        );
+        if !constant_time_eq_32(&expected_mac, &provided_mac.to_bytes()) {
+            return Err(WebMcpGateError::AttestationError(
+                "invalid or forged WebMcpCapabilityToken keyed-BLAKE3 MAC".to_string(),
+            ));
+        }
+
+        let current_epoch = self.navigation_epoch(expected_origin);
+        if token.nav_epoch != current_epoch {
+            return Err(WebMcpGateError::StaleWorkflowStateRejected {
+                resource_id: format!("{}#{}", expected_origin.as_str(), expected_tool_name),
+                expected_version: current_epoch,
+                actual_version: token.nav_epoch,
+                reason: "WebMcpCapabilityToken invalidated by SPA/frame navigation epoch bump"
+                    .to_string(),
+            });
+        }
+
+        let key = (
+            expected_origin.as_str().to_string(),
+            expected_tool_name.to_string(),
+        );
+        let Some(pinned) = self.by_origin_and_name.get(&key) else {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: schema_hex.as_str().to_string(),
+                actual_digest: "<unpinned>".to_string(),
+            });
+        };
+        if pinned.schema_jcs_blake3 != schema_hex.as_str() {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: schema_hex.as_str().to_string(),
+                actual_digest: pinned.schema_jcs_blake3.clone(),
+            });
+        }
+        let actual_tier = classify_tool_safety_tier(pinned);
+        if actual_tier != token.safety_tier {
+            return Err(WebMcpGateError::AttestationError(
+                "WebMcpCapabilityToken safety_tier mismatched pinned tool classification"
+                    .to_string(),
+            ));
+        }
+
+        Ok(pinned)
     }
 
     /// Validates origins, filters out `annotations.debugging == true` tools (when disabled by
@@ -1045,8 +1408,11 @@ impl PinnedToolRegistry {
                 continue;
             }
 
-            let digest = raw_tool.compute_schema_jcs_blake3()?;
-            let key = (raw_tool.origin.trim().to_string(), raw_tool.name.clone());
+            let norm_origin = normalize_registry_origin_key(&raw_tool.origin);
+            let mut canonical_tool = raw_tool.clone();
+            canonical_tool.origin = norm_origin.clone();
+            let digest = canonical_tool.compute_schema_jcs_blake3()?;
+            let key = (norm_origin, canonical_tool.name.clone());
 
             if let Some(existing) = self.by_origin_and_name.get(&key)
                 && existing.schema_jcs_blake3 != digest
@@ -1059,13 +1425,13 @@ impl PinnedToolRegistry {
                 });
             }
 
-            let mut pinned = raw_tool.clone();
-            pinned.origin = key.0.clone();
-            pinned.schema_jcs_blake3 = digest;
+            canonical_tool.schema_jcs_blake3 = digest;
 
-            let summary =
-                PinnedToolSummary::from_pinned_tool(&pinned, ToolSearchDetailLevel::Summary);
-            self.by_origin_and_name.insert(key, pinned);
+            let summary = PinnedToolSummary::from_pinned_tool(
+                &canonical_tool,
+                ToolSearchDetailLevel::Summary,
+            );
+            self.by_origin_and_name.insert(key, canonical_tool);
             summaries.push(summary);
         }
 
@@ -1112,7 +1478,7 @@ impl PinnedToolRegistry {
     /// Retrieves the full pinned [`ProjectedWebMcpTool`] for `(origin, tool_name)` on demand.
     #[must_use]
     pub fn inspect_tool(&self, origin: &str, tool_name: &str) -> Option<&ProjectedWebMcpTool> {
-        let key = (origin.trim().to_string(), tool_name.to_string());
+        let key = (normalize_registry_origin_key(origin), tool_name.to_string());
         self.by_origin_and_name.get(&key)
     }
 
@@ -1127,16 +1493,17 @@ impl PinnedToolRegistry {
         live_tool: &ProjectedWebMcpTool,
         expected_schema_jcs_blake3: &str,
     ) -> Result<&ProjectedWebMcpTool, WebMcpGateError> {
+        let norm_origin = normalize_registry_origin_key(&live_tool.origin);
         let Ok(expected_hex) = CanonicalHex64::parse(expected_schema_jcs_blake3) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
-                origin: live_tool.origin.trim().to_string(),
+                origin: norm_origin,
                 tool_name: live_tool.name.clone(),
                 expected_digest: expected_schema_jcs_blake3.to_string(),
                 actual_digest: "<invalid_expected_digest>".to_string(),
             });
         };
 
-        let key = (live_tool.origin.trim().to_string(), live_tool.name.clone());
+        let key = (norm_origin, live_tool.name.clone());
         let Some(pinned) = self.by_origin_and_name.get(&key) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,
@@ -1155,7 +1522,9 @@ impl PinnedToolRegistry {
             });
         }
 
-        let live_digest = live_tool.compute_schema_jcs_blake3()?;
+        let mut canonical_live = live_tool.clone();
+        canonical_live.origin = key.0.clone();
+        let live_digest = canonical_live.compute_schema_jcs_blake3()?;
         if live_digest != pinned.schema_jcs_blake3 {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,
@@ -1535,6 +1904,8 @@ mod tests {
             "ws://127.0.0.1:9222/devtools//page/1",
             "ws://127.0.0.1:9222/devtools/page/1/",
             "ws://127.0.0.1:9222/devtools/",
+            "ws://127.0.0.1:9222/devtools/worker/sw-1",
+            "ws://127.0.0.1:9222/devtools/page/1/subpath",
         ];
         for hostile in hostile_cases {
             let p = WebMcpGatePolicy {
@@ -1659,6 +2030,109 @@ mod tests {
             "https://seller.example.com"
         );
         assert_eq!(witness.nav_epoch(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn sota06_capability_token_mac_verification_and_nav_epoch_invalidation()
+    -> Result<(), WebMcpGateError> {
+        let mut policy = seller_policy();
+        policy
+            .allowed_https_domains
+            .insert("other.seller.example".to_string());
+
+        let origin = CanonicalOrigin::parse_with_policy("https://seller.example.com", &policy)?;
+        let other_origin =
+            CanonicalOrigin::parse_with_policy("https://other.seller.example", &policy)?;
+
+        let mut registry = PinnedToolRegistry::with_session_mac_key([0x5A; 32])?;
+        assert!(format!("{registry:?}").contains("[REDACTED]"));
+        assert_eq!(registry.navigation_epoch(&origin), 0);
+
+        // Unpinned tool cannot mint a capability token.
+        assert!(matches!(
+            registry.issue_capability_token(&origin, "search_products"),
+            Err(WebMcpGateError::ToolRugPullDetected { .. })
+        ));
+
+        let search_tool = catalog_search_tool();
+        let mut other_tool = catalog_search_tool();
+        other_tool.origin = "https://other.seller.example".to_string();
+        registry.pin_tools(&[search_tool.clone(), other_tool], &policy)?;
+
+        let token_e0 = registry.issue_capability_token(&origin, "search_products")?;
+        let other_token_e0 = registry.issue_capability_token(&other_origin, "search_products")?;
+        assert_eq!(token_e0.nav_epoch, 0);
+        assert_eq!(token_e0.safety_tier, SalesToolSafetyTier::ReadOnlyDiscovery);
+
+        let verified = registry.verify_capability_token(&token_e0, &origin, "search_products")?;
+        assert_eq!(verified.name, "search_products");
+
+        // Cross-session registry (different session MAC key) rejects token MAC fail-closed.
+        let mut other_session_registry = PinnedToolRegistry::with_session_mac_key([0xA5; 32])?;
+        other_session_registry.pin_tools(std::slice::from_ref(&search_tool), &policy)?;
+        assert!(matches!(
+            other_session_registry.verify_capability_token(&token_e0, &origin, "search_products"),
+            Err(WebMcpGateError::AttestationError(_))
+        ));
+
+        // Tampering with safety_tier, nav_epoch, or mac_blake3_hex invalidates MAC.
+        let mut tampered_tier = token_e0.clone();
+        tampered_tier.safety_tier = SalesToolSafetyTier::ConsequentialMandateGated;
+        assert!(matches!(
+            registry.verify_capability_token(&tampered_tier, &origin, "search_products"),
+            Err(WebMcpGateError::AttestationError(_))
+        ));
+
+        let mut tampered_epoch = token_e0.clone();
+        tampered_epoch.nav_epoch = 1;
+        assert!(matches!(
+            registry.verify_capability_token(&tampered_epoch, &origin, "search_products"),
+            Err(WebMcpGateError::AttestationError(_))
+        ));
+
+        // SPA / frame navigation on `origin` bumps `nav_epoch` (0 -> 1) without affecting `other_origin`.
+        let next_epoch = registry.bump_navigation_epoch(&origin);
+        assert_eq!(next_epoch, 1);
+        assert_eq!(registry.navigation_epoch(&origin), 1);
+        assert_eq!(registry.navigation_epoch(&other_origin), 0);
+
+        // Other origin's token remains valid!
+        assert!(
+            registry
+                .verify_capability_token(&other_token_e0, &other_origin, "search_products")
+                .is_ok()
+        );
+
+        // Pre-navigation token for `origin` fails closed with StaleWorkflowStateRejected!
+        assert!(matches!(
+            registry.verify_capability_token(&token_e0, &origin, "search_products"),
+            Err(WebMcpGateError::StaleWorkflowStateRejected {
+                expected_version: 1,
+                actual_version: 0,
+                ..
+            })
+        ));
+
+        // Even after re-discovering and re-pinning the exact same tool on the new route (`nav_epoch == 1`),
+        // replaying the stale `nav_epoch == 0` token STILL fails closed!
+        registry.pin_tools(std::slice::from_ref(&search_tool), &policy)?;
+        assert!(matches!(
+            registry.verify_capability_token(&token_e0, &origin, "search_products"),
+            Err(WebMcpGateError::StaleWorkflowStateRejected {
+                expected_version: 1,
+                actual_version: 0,
+                ..
+            })
+        ));
+
+        // Newly issued `nav_epoch == 1` capability token verifies cleanly.
+        let token_e1 = registry.issue_capability_token(&origin, "search_products")?;
+        assert_eq!(token_e1.nav_epoch, 1);
+        assert_ne!(token_e0.mac_blake3_hex, token_e1.mac_blake3_hex);
+        let verified_e1 =
+            registry.verify_capability_token(&token_e1, &origin, "search_products")?;
+        assert_eq!(verified_e1.name, "search_products");
         Ok(())
     }
 }

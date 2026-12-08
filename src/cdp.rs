@@ -20,12 +20,21 @@
 //!   loopback services (e.g. Redis `6379`), requires an exact origin match whenever
 //!   `preferred_origin` is supplied (zero cross-tab fallback), and redacts non-allowlisted tab URLs
 //!   to normalized origins (`RT-11`).
-//! - **DOM-Clobbering & Prototype-Safe 8-Field JS Projections (`RT-12`, `RT-13`):** In-page JS
-//!   builders invoke `Element.prototype.getAttribute.call`, accumulate maps inside
+//! - **DOM-Clobbering & Prototype-Safe 8-Field JS Projections (`RT-12`, `RT-13`, `SOTA-06`):** In-page
+//!   JS builders invoke `Element.prototype.getAttribute.call`, accumulate maps inside
 //!   `Object.create(null)`, parse arguments via `JSON.parse(<double_encoded_json>)`, enforce
-//!   `untrustedContentHint: true` on all live browser projections, and tag `DeclarativeForm`
-//!   strictly from browser-verified DOM `<form>` nodes (`backendNodeId` or `<form[toolname]>`),
-//!   never from page-supplied `annotations.autosubmit`.
+//!   `untrustedContentHint: true` on all live browser projections, execute inside isolated V8
+//!   worlds (`Page.createIsolatedWorld` + `Page.addScriptToEvaluateOnNewDocument` primordial freeze,
+//!   [`LoopbackCdpClient::install_primordial_freeze_bootstrap`]), and tag `DeclarativeForm`
+//!   strictly from browser-attested DOM `<form>` nodes verified via `DOM.describeNode`
+//!   (`nodeName == "FORM"`, `toolname == name`, `toolautosubmit` attribute check), never from
+//!   page-supplied `annotations.autosubmit`.
+//! - **Sanitized Webpage Error Channel (`RT-11`):** Routes all webpage-controlled error strings
+//!   (`Runtime.evaluate` `exceptionDetails`, JS thrown errors, `WebMCP.toolResponded` `errorText`,
+//!   and CDP JSON-RPC error payloads) through
+//!   [`crate::sanitizer::sanitize_untrusted_error_channel`] (`2,048`-byte cap, secret scrubbing,
+//!   invisible Unicode stripping, Zero-HTML, and `<untrusted_webmcp_error_...>` spotlighting), and
+//!   strips paths, queries, fragments, and backslash authorities from non-allowlisted tab URLs.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -40,7 +49,7 @@ use crate::policy::{
     FORBIDDEN_STANDARD_PORTS, ProjectedWebMcpTool, ValidatedLoopbackCdpEndpoint, WebMcpGatePolicy,
     WebMcpToolAnnotations, WebMcpToolSourceKind,
 };
-use crate::sanitizer::{sanitize_and_scrub_tool_output, validate_value_against_output_schema};
+use crate::sanitizer::{sanitize_untrusted_error_channel, validate_value_against_output_schema};
 use crate::types::{CanonicalHex64, CanonicalOrigin};
 use crate::verified_kernel::capabilities::AdmittedToolInvocation;
 
@@ -49,8 +58,35 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUFFERED_CDP_EVENTS: usize = 1_024;
 const DEFAULT_ADMITTED_TOOL_EXEC_TIMEOUT_MS: u64 = 15_000;
-const MAX_WEBPAGE_ERROR_RAW_BYTES: usize = 2_048;
-const MAX_WEBPAGE_ERROR_CHARS: usize = 512;
+const MAX_WEBPAGE_ERROR_PREFLIGHT_BYTES: usize = 4_096;
+
+/// Isolated V8 `DOMWrapperWorld` name used for DOM/origin/declarative-form inspection (`RT-12`, `SOTA-06`).
+pub const WEBMCP_ISOLATED_WORLD_NAME: &str = "webmcp_gate_isolated_v1";
+
+/// Primordial-freezing bootstrap script installed into [`WEBMCP_ISOLATED_WORLD_NAME`] via
+/// `Page.addScriptToEvaluateOnNewDocument` prior to document script execution (`SOTA-06`).
+pub const PRIMORDIAL_FREEZE_BOOTSTRAP_JS: &str = r#"(() => {
+  'use strict';
+  const freeze = Object.freeze;
+  const targets = [
+    Object.prototype,
+    Array.prototype,
+    Function.prototype,
+    String.prototype,
+    JSON,
+    Reflect,
+    typeof Element !== 'undefined' ? Element.prototype : null,
+    typeof Document !== 'undefined' ? Document.prototype : null,
+    typeof Node !== 'undefined' ? Node.prototype : null,
+    typeof AbortController !== 'undefined' ? AbortController.prototype : null,
+    typeof DOMException !== 'undefined' ? DOMException.prototype : null,
+  ];
+  for (const t of targets) {
+    if (t) {
+      try { freeze(t); } catch (_) {}
+    }
+  }
+})();"#;
 
 /// Target descriptor returned by Chromium's loopback `GET /json/list` HTTP endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,8 +924,17 @@ fn extract_normalized_origin(url_or_origin: &str) -> Option<String> {
         let r = trimmed.strip_prefix("http://")?;
         ("http", r)
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-    if authority.is_empty() || authority.contains('@') {
+    let authority = rest
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
         return None;
     }
     let normalized_auth = match scheme {
@@ -926,13 +971,13 @@ pub fn resolve_active_page_cdp_endpoint(
     }
 
     let preferred_norm = if let Some(pref) = preferred_origin {
-        policy.validate_origin(pref)?;
         let Some(norm) = extract_normalized_origin(pref) else {
             return Err(WebMcpGateError::OriginNotAllowed {
-                origin: pref.to_string(),
+                origin: "<invalid-preferred-origin>".to_string(),
                 reason: "preferred_origin is not a valid HTTP(S) origin".to_string(),
             });
         };
+        policy.validate_origin(&norm)?;
         Some(norm)
     } else {
         None
@@ -1041,33 +1086,22 @@ fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
     &raw[..end]
 }
 
-fn sanitize_webpage_error_text(origin: &str, context: &str, raw_err: &str) -> String {
-    let bounded_raw = truncate_utf8_bytes(raw_err, MAX_WEBPAGE_ERROR_RAW_BYTES);
-    let safe_origin = if origin.is_empty() {
-        "<unverified-page>"
-    } else {
-        origin
-    };
-    sanitize_and_scrub_tool_output(
-        safe_origin,
-        context,
-        bounded_raw,
-        true,
-        MAX_WEBPAGE_ERROR_CHARS,
-    )
-    .sanitized_text
+fn sanitize_webpage_error_text(raw_err: &str) -> String {
+    sanitize_untrusted_error_channel(raw_err, None)
 }
 
 fn format_cdp_exception_details(exc: &Value) -> String {
-    let text = exc
+    let text_raw = exc
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or("uncaught JavaScript exception");
-    let detail = exc
+    let detail_raw = exc
         .pointer("/exception/description")
         .and_then(Value::as_str)
         .or_else(|| exc.pointer("/exception/value").and_then(Value::as_str))
         .unwrap_or("");
+    let text = truncate_utf8_bytes(text_raw, 512);
+    let detail = truncate_utf8_bytes(detail_raw, MAX_WEBPAGE_ERROR_PREFLIGHT_BYTES);
     let line = exc.get("lineNumber").and_then(Value::as_u64);
     let col = exc.get("columnNumber").and_then(Value::as_u64);
     let raw_summary = match (detail.is_empty(), line, col) {
@@ -1076,7 +1110,7 @@ fn format_cdp_exception_details(exc: &Value) -> String {
         (true, Some(l), Some(c)) => format!("{text} (line {l}, col {c})"),
         (true, _, _) => text.to_string(),
     };
-    sanitize_webpage_error_text("<cdp-exception>", "exceptionDetails", &raw_summary)
+    sanitize_webpage_error_text(&raw_summary)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1092,25 +1126,23 @@ fn collect_frame_tree_origins(
     let mut root_origin = None;
     if let Some(frame) = node.get("frame") {
         let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
-        let resolved_entry = if let Some(sec_raw) = frame.get("securityOrigin") {
-            match sec_raw.as_str() {
-                Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("null") => {
-                    match extract_normalized_origin(s) {
-                        Some(norm) => FrameOriginEntry::Valid(norm),
-                        None => FrameOriginEntry::OpaqueOrInvalid,
-                    }
-                }
-                _ => FrameOriginEntry::OpaqueOrInvalid,
-            }
-        } else {
-            match frame
-                .get("url")
-                .and_then(Value::as_str)
-                .and_then(extract_normalized_origin)
+        // RT-14: Derive frame origin strictly from authoritative `securityOrigin` — NEVER fall back
+        // to `frame.url`, which on a `<iframe sandbox src="https://allowlisted.example">` retains
+        // the allowlisted URL despite executing inside an opaque `"null"` origin!
+        let resolved_entry = match frame.get("securityOrigin").and_then(Value::as_str) {
+            Some(s)
+                if !s.is_empty()
+                    && !s.eq_ignore_ascii_case("null")
+                    && !s.to_ascii_lowercase().starts_with("about:")
+                    && !s.to_ascii_lowercase().starts_with("data:")
+                    && !s.to_ascii_lowercase().starts_with("blob:") =>
             {
-                Some(norm) => FrameOriginEntry::Valid(norm),
-                None => FrameOriginEntry::OpaqueOrInvalid,
+                match extract_normalized_origin(s) {
+                    Some(norm) => FrameOriginEntry::Valid(norm),
+                    None => FrameOriginEntry::OpaqueOrInvalid,
+                }
             }
+            _ => FrameOriginEntry::OpaqueOrInvalid,
         };
 
         if !id.is_empty() {
@@ -1159,7 +1191,7 @@ fn normalize_cdp_webmcp_tool(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let backend_node_id = raw.get("backendNodeId").and_then(Value::as_u64);
+    let _ = raw.get("backendNodeId").and_then(Value::as_u64);
 
     // RT-08 & RT-14: Derive frame origin strictly from authoritative Page.getFrameTree
     // `securityOrigin`, failing closed (`None`) on unknown or opaque (`"null"`, `data:`,
@@ -1202,16 +1234,9 @@ fn normalize_cdp_webmcp_tool(
         .and_then(|a| a.get("autosubmit"))
         .and_then(Value::as_bool);
 
-    // RT-13: Tag DeclarativeForm ONLY when Chromium provides a DOM form `backendNodeId` —
-    // never from page-supplied `annotations.autosubmit` on imperative JS tools!
-    let source_kind = if backend_node_id.is_some() {
-        WebMcpToolSourceKind::DeclarativeForm {
-            autosubmit: autosubmit.unwrap_or(false),
-            backend_node_id,
-        }
-    } else {
-        WebMcpToolSourceKind::Imperative
-    };
+    // RT-13: Default all CDP tools to `Imperative` until `backendNodeId` is explicitly attested
+    // via `DOM.describeNode` (`nodeName == "FORM"`, `toolname == name`, `toolautosubmit` check).
+    let source_kind = WebMcpToolSourceKind::Imperative;
 
     Some(ProjectedWebMcpTool {
         name,
@@ -1244,6 +1269,8 @@ pub struct LoopbackCdpClient {
     frame_nonce: u64,
     mask_seed: u64,
     nav_epoch: u64,
+    isolated_world_context_id: Option<u64>,
+    primordial_freeze_installed: bool,
     pending_events: VecDeque<Value>,
 }
 
@@ -1312,6 +1339,8 @@ impl LoopbackCdpClient {
             frame_nonce: 0,
             mask_seed,
             nav_epoch: 0,
+            isolated_world_context_id: None,
+            primordial_freeze_installed: false,
             pending_events: VecDeque::new(),
         })
     }
@@ -1397,9 +1426,18 @@ impl LoopbackCdpClient {
             }
 
             if let Some(err) = msg.get("error") {
-                return Err(WebMcpGateError::CdpTransport(format!(
-                    "CDP {method} error: {err}"
-                )));
+                let code = err.get("code").and_then(Value::as_i64);
+                let raw_err_str = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                let safe_err = sanitize_webpage_error_text(&raw_err_str);
+                let formatted = match code {
+                    Some(c) => format!("CDP {method} error (code {c}): {safe_err}"),
+                    None => format!("CDP {method} error: {safe_err}"),
+                };
+                return Err(WebMcpGateError::CdpTransport(formatted));
             }
             if let Some(exc) = msg.pointer("/result/exceptionDetails") {
                 let summary = format_cdp_exception_details(exc);
@@ -1412,17 +1450,58 @@ impl LoopbackCdpClient {
         }
     }
 
-    /// Executes `Runtime.evaluate` with `awaitPromise: true, returnByValue: true` and parses the
-    /// returned JSON string payload.
-    pub fn evaluate_async_json(&mut self, expression: &str) -> Result<Value, WebMcpGateError> {
+    /// Returns the active monotonic navigation epoch observed on this CDP session (`SOTA-06`).
+    #[must_use]
+    pub const fn nav_epoch(&self) -> u64 {
+        self.nav_epoch
+    }
+
+    /// Returns the currently active isolated-world V8 `executionContextId`, if created (`RT-12`).
+    #[must_use]
+    pub const fn isolated_world_context_id(&self) -> Option<u64> {
+        self.isolated_world_context_id
+    }
+
+    /// Installs [`PRIMORDIAL_FREEZE_BOOTSTRAP_JS`] into [`WEBMCP_ISOLATED_WORLD_NAME`] via
+    /// `Page.addScriptToEvaluateOnNewDocument` so isolated-world primordials are frozen before
+    /// document script execution across navigations (`RT-12`, `SOTA-06`).
+    pub fn install_primordial_freeze_bootstrap(&mut self) -> Result<String, WebMcpGateError> {
         let res = self.send_cdp_command(
-            "Runtime.evaluate",
+            "Page.addScriptToEvaluateOnNewDocument",
             json!({
+                "source": PRIMORDIAL_FREEZE_BOOTSTRAP_JS,
+                "worldName": WEBMCP_ISOLATED_WORLD_NAME,
+            }),
+        )?;
+        self.primordial_freeze_installed = true;
+        Ok(res
+            .get("identifier")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+
+    /// Executes `Runtime.evaluate` with `awaitPromise: true, returnByValue: true` inside an
+    /// optional isolated-world `contextId` (`RT-12`, `SOTA-06`) and parses the returned JSON string.
+    pub fn evaluate_async_json_in_context(
+        &mut self,
+        expression: &str,
+        context_id: Option<u64>,
+    ) -> Result<Value, WebMcpGateError> {
+        let params = match context_id {
+            Some(ctx_id) => json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+                "contextId": ctx_id,
+            }),
+            None => json!({
                 "expression": expression,
                 "awaitPromise": true,
                 "returnByValue": true,
             }),
-        )?;
+        };
+        let res = self.send_cdp_command("Runtime.evaluate", params)?;
         let raw_str = res
             .pointer("/result/value")
             .and_then(Value::as_str)
@@ -1432,6 +1511,13 @@ impl LoopbackCdpClient {
                 )
             })?;
         serde_json::from_str(raw_str).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))
+    }
+
+    /// Executes `Runtime.evaluate` with `awaitPromise: true, returnByValue: true` (automatically
+    /// targeting `self.isolated_world_context_id` when an isolated world is active) and parses the
+    /// returned JSON string payload.
+    pub fn evaluate_async_json(&mut self, expression: &str) -> Result<Value, WebMcpGateError> {
+        self.evaluate_async_json_in_context(expression, self.isolated_world_context_id)
     }
 
     fn drain_incoming_events_briefly(&mut self, window: Duration) -> Result<(), WebMcpGateError> {
@@ -1495,7 +1581,7 @@ impl LoopbackCdpClient {
     }
 
     /// Creates an isolated V8 execution world (`grantUniveralAccess: false`) on `frame_id` so
-    /// DOM inspection cannot be hooked by untrusted main-world scripts (`RT-12`).
+    /// DOM inspection cannot be hooked by untrusted main-world scripts (`RT-12`, `SOTA-06`).
     pub fn create_isolated_world(&mut self, frame_id: &str) -> Result<u64, WebMcpGateError> {
         if frame_id.trim().is_empty() {
             return Err(WebMcpGateError::InvalidJson(
@@ -1506,18 +1592,132 @@ impl LoopbackCdpClient {
             "Page.createIsolatedWorld",
             json!({
                 "frameId": frame_id,
-                "worldName": "webmcp_gate_isolated_v1",
+                "worldName": WEBMCP_ISOLATED_WORLD_NAME,
                 "grantUniveralAccess": false,
             }),
         )?;
-        res.get("executionContextId")
+        let ctx_id = res
+            .get("executionContextId")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
                 WebMcpGateError::CdpTransport(
                     "CDP Page.createIsolatedWorld response missing integer executionContextId"
                         .to_string(),
                 )
-            })
+            })?;
+        self.isolated_world_context_id = Some(ctx_id);
+        Ok(ctx_id)
+    }
+
+    /// Verifies a native CDP `backendNodeId` via `DOM.describeNode` (`RT-13`), returning
+    /// `Ok(Some(dom_has_toolautosubmit))` ONLY when `nodeName == "FORM"` and `toolname == expected_tool_name`.
+    fn verify_declarative_form_backend_node(
+        &mut self,
+        backend_node_id: u64,
+        expected_tool_name: &str,
+    ) -> Result<Option<bool>, WebMcpGateError> {
+        let res = match self.send_cdp_command(
+            "DOM.describeNode",
+            json!({
+                "backendNodeId": backend_node_id,
+            }),
+        ) {
+            Ok(val) => val,
+            Err(WebMcpGateError::CdpTransport(msg))
+                if msg.starts_with("CDP DOM.describeNode error") =>
+            {
+                return Ok(None);
+            }
+            Err(other) => return Err(other),
+        };
+
+        let Some(node) = res.get("node") else {
+            return Ok(None);
+        };
+        let node_name = node.get("nodeName").and_then(Value::as_str).unwrap_or("");
+        if !node_name.eq_ignore_ascii_case("FORM") {
+            return Ok(None);
+        }
+        let Some(attrs) = node.get("attributes").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+
+        let mut matched_toolname = false;
+        let mut dom_has_autosubmit = false;
+        for [name_cell, val_cell] in attrs.as_chunks::<2>().0 {
+            let Some(attr_name) = name_cell.as_str() else {
+                continue;
+            };
+            let attr_val = val_cell.as_str().unwrap_or("");
+            if attr_name.eq_ignore_ascii_case("toolname") && attr_val.trim() == expected_tool_name {
+                matched_toolname = true;
+            } else if attr_name.eq_ignore_ascii_case("toolautosubmit") {
+                dom_has_autosubmit = true;
+            }
+        }
+
+        if matched_toolname {
+            Ok(Some(dom_has_autosubmit))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Ensures an isolated V8 world (`Page.createIsolatedWorld` + primordial freeze bootstrap) is
+    /// active for `Runtime.evaluate` fallback inspection, falling back gracefully ONLY when a mock
+    /// CDP server explicitly responds with `-32601` (`Method not found`) (`RT-12`, `SOTA-06`).
+    fn ensure_isolated_world_for_runtime_fallback(
+        &mut self,
+        policy: &WebMcpGatePolicy,
+    ) -> Result<Option<u64>, WebMcpGateError> {
+        if let Some(existing_ctx) = self.isolated_world_context_id {
+            return Ok(Some(existing_ctx));
+        }
+
+        let tree_res = match self.send_cdp_command("Page.getFrameTree", json!({})) {
+            Ok(val) => val,
+            Err(WebMcpGateError::CdpTransport(ref msg)) if is_cdp_method_not_found(msg) => {
+                return Ok(None);
+            }
+            Err(other) => return Err(other),
+        };
+
+        let Some(tree) = tree_res.get("frameTree") else {
+            return Err(WebMcpGateError::CdpTransport(
+                "CDP Page.getFrameTree response missing 'frameTree'".to_string(),
+            ));
+        };
+        let mut frame_origins = BTreeMap::new();
+        let Some(root_origin) = collect_frame_tree_origins(tree, &mut frame_origins) else {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: "<opaque-root-frame>".to_string(),
+                reason: "root frame securityOrigin is opaque or non-HTTP(S)".to_string(),
+            });
+        };
+        policy.validate_origin(&root_origin)?;
+
+        let root_frame_id = tree
+            .pointer("/frame/id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if root_frame_id.is_empty() {
+            return Ok(None);
+        }
+
+        if !self.primordial_freeze_installed {
+            match self.install_primordial_freeze_bootstrap() {
+                Ok(_) => {}
+                Err(WebMcpGateError::CdpTransport(ref msg)) if is_cdp_method_not_found(msg) => {}
+                Err(other) => return Err(other),
+            }
+        }
+
+        match self.create_isolated_world(root_frame_id) {
+            Ok(ctx_id) => Ok(Some(ctx_id)),
+            Err(WebMcpGateError::CdpTransport(ref msg)) if is_cdp_method_not_found(msg) => Ok(None),
+            Err(other) => Err(other),
+        }
     }
 
     fn resolve_authoritative_frame_origins(
@@ -1577,7 +1777,7 @@ impl LoopbackCdpClient {
 
                 let mut tools = Vec::with_capacity(raw_tool_entries.len());
                 for raw in &raw_tool_entries {
-                    let Some(projected) = normalize_cdp_webmcp_tool(raw, &frame_origins) else {
+                    let Some(mut projected) = normalize_cdp_webmcp_tool(raw, &frame_origins) else {
                         continue;
                     };
                     if !policy.allow_cross_origin_iframes && projected.origin != page_origin {
@@ -1586,17 +1786,33 @@ impl LoopbackCdpClient {
                     if policy.validate_origin(&projected.origin).is_err() {
                         continue;
                     }
+                    // RT-13: Tag `DeclarativeForm` strictly when `DOM.describeNode` attests
+                    // `nodeName == "FORM"` and `toolname == projected.name`, deriving `autosubmit`
+                    // authoritatively from the DOM `toolautosubmit` attribute!
+                    if let Some(bnid) = raw.get("backendNodeId").and_then(Value::as_u64)
+                        && let Some(dom_autosubmit) =
+                            self.verify_declarative_form_backend_node(bnid, &projected.name)?
+                    {
+                        let effective_autosubmit =
+                            dom_autosubmit || projected.annotations.autosubmit == Some(true);
+                        projected.source_kind = WebMcpToolSourceKind::DeclarativeForm {
+                            autosubmit: effective_autosubmit,
+                            backend_node_id: Some(bnid),
+                        };
+                        projected.annotations.autosubmit = Some(effective_autosubmit);
+                    }
                     tools.push(projected.with_computed_schema_digest()?);
                 }
 
                 Ok((page_origin, tools))
             }
             Err(WebMcpGateError::CdpTransport(msg)) if is_cdp_method_not_found(&msg) => {
+                let isolated_ctx = self.ensure_isolated_world_for_runtime_fallback(policy)?;
                 let allowed_origins = policy_allowed_from_origins(policy);
                 // Discover including debugging tools so pre-exec verification observes every live
                 // tool; `discover_webmcp_tools` filters via `should_admit_discovered_tool`.
                 let expr = build_chrome160_get_tools_with_origins_js(&allowed_origins, true);
-                let val = self.evaluate_async_json(&expr)?;
+                let val = self.evaluate_async_json_in_context(&expr, isolated_ctx)?;
                 let raw_page_origin = val.get("origin").and_then(Value::as_str).unwrap_or("");
                 let page_origin = extract_normalized_origin(raw_page_origin).ok_or_else(|| {
                     WebMcpGateError::OriginNotAllowed {
@@ -1763,10 +1979,19 @@ impl LoopbackCdpClient {
                     .get("errorText")
                     .and_then(Value::as_str)
                     .unwrap_or("WebMCP tool execution failed");
-                let safe_err =
-                    sanitize_webpage_error_text(origin, "WebMCP.toolResponded", err_text);
+                let safe_status = if !status.is_empty()
+                    && status.len() <= 32
+                    && status
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    status
+                } else {
+                    "Error"
+                };
+                let safe_err = sanitize_webpage_error_text(err_text);
                 Err(WebMcpGateError::CdpTransport(format!(
-                    "WebMCP.invokeTool error ({status}): {safe_err}"
+                    "WebMCP.invokeTool error ({safe_status}): {safe_err}"
                 )))
             }
         }
@@ -1900,6 +2125,7 @@ impl LoopbackCdpClient {
                     };
                     if exec_res.navigation_triggered {
                         self.nav_epoch = self.nav_epoch.saturating_add(1);
+                        self.isolated_world_context_id = None;
                     } else if let Some(ref live_out_schema) = live_tool.output_schema {
                         validate_value_against_output_schema(
                             &live_tool.name,
@@ -1941,8 +2167,7 @@ impl LoopbackCdpClient {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown WebMCP Runtime.evaluate execution error");
-            let safe_err =
-                sanitize_webpage_error_text(canonical_origin_str, &live_tool.name, err_msg);
+            let safe_err = sanitize_webpage_error_text(err_msg);
             return Err(WebMcpGateError::CdpTransport(format!(
                 "WebMCP executeTool failed: {safe_err}"
             )));
@@ -1975,6 +2200,7 @@ impl LoopbackCdpClient {
             .unwrap_or_else(|| result.is_null());
         if navigation_triggered {
             self.nav_epoch = self.nav_epoch.saturating_add(1);
+            self.isolated_world_context_id = None;
         } else if let Some(ref live_out_schema) = live_tool.output_schema {
             validate_value_against_output_schema(&live_tool.name, live_out_schema, &result)?;
         }
@@ -2526,17 +2752,53 @@ mod tests {
             sock.write_all(&encode_unmasked_server_frame(0x1, &ft_resp))
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
 
-            // 3. Pre-execution live re-discovery (`RT-08`): WebMCP.enable + Page.getFrameTree.
+            // 2b. Receive DOM.describeNode for backendNodeId=77 (`RT-13` <form> attestation).
+            let (op_dom1, mask_dom1, body_dom1) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            assert_eq!(op_dom1, 0x1);
+            assert_ne!(mask2, mask_dom1);
+            let req_dom1: Value = serde_json::from_slice(&body_dom1)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                req_dom1.get("method").and_then(Value::as_str),
+                Some("DOM.describeNode")
+            );
+            assert_eq!(
+                req_dom1
+                    .pointer("/params/backendNodeId")
+                    .and_then(Value::as_u64),
+                Some(77)
+            );
+            let id_dom1 = req_dom1.get("id").and_then(Value::as_u64).unwrap_or(3);
+            let dom_resp1 = serde_json::to_vec(&json!({
+                "id": id_dom1,
+                "result": {
+                    "node": {
+                        "nodeName": "FORM",
+                        "backendNodeId": 77,
+                        "attributes": [
+                            "toolname",
+                            "request_quote_form",
+                            "tooldescription",
+                            "Pre-fills the B2B quote form for human review."
+                        ]
+                    }
+                }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &dom_resp1))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            // 3. Pre-execution live re-discovery (`RT-08`): WebMCP.enable + Page.getFrameTree + DOM.describeNode.
             let (op_re1, mask_re1, body_re1) = read_raw_client_ws_frame_with_mask(&mut sock)?;
             assert_eq!(op_re1, 0x1);
-            assert_ne!(mask2, mask_re1);
+            assert_ne!(mask_dom1, mask_re1);
             let req_re1: Value = serde_json::from_slice(&body_re1)
                 .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
             assert_eq!(
                 req_re1.get("method").and_then(Value::as_str),
                 Some("WebMCP.enable")
             );
-            let id_re1 = req_re1.get("id").and_then(Value::as_u64).unwrap_or(3);
+            let id_re1 = req_re1.get("id").and_then(Value::as_u64).unwrap_or(4);
             sock.write_all(&encode_unmasked_server_frame(0x1, &tools_added))
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
             let enable_ok_re = serde_json::to_vec(&json!({ "id": id_re1, "result": {} }))
@@ -2553,7 +2815,7 @@ mod tests {
                 req_re2.get("method").and_then(Value::as_str),
                 Some("Page.getFrameTree")
             );
-            let id_re2 = req_re2.get("id").and_then(Value::as_u64).unwrap_or(4);
+            let id_re2 = req_re2.get("id").and_then(Value::as_u64).unwrap_or(5);
             let ft_resp_re = serde_json::to_vec(&json!({
                 "id": id_re2,
                 "result": {
@@ -2570,10 +2832,39 @@ mod tests {
             sock.write_all(&encode_unmasked_server_frame(0x1, &ft_resp_re))
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
 
+            let (op_dom2, mask_dom2, body_dom2) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            assert_eq!(op_dom2, 0x1);
+            assert_ne!(mask_re2, mask_dom2);
+            let req_dom2: Value = serde_json::from_slice(&body_dom2)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                req_dom2.get("method").and_then(Value::as_str),
+                Some("DOM.describeNode")
+            );
+            let id_dom2 = req_dom2.get("id").and_then(Value::as_u64).unwrap_or(6);
+            let dom_resp2 = serde_json::to_vec(&json!({
+                "id": id_dom2,
+                "result": {
+                    "node": {
+                        "nodeName": "FORM",
+                        "backendNodeId": 77,
+                        "attributes": [
+                            "toolname",
+                            "request_quote_form",
+                            "tooldescription",
+                            "Pre-fills the B2B quote form for human review."
+                        ]
+                    }
+                }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &dom_resp2))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
             // 4. Receive WebMCP.invokeTool { frameId, toolId, input }.
             let (op3, mask3, body3) = read_raw_client_ws_frame_with_mask(&mut sock)?;
             assert_eq!(op3, 0x1);
-            assert_ne!(mask_re2, mask3);
+            assert_ne!(mask_dom2, mask3);
             let req3: Value = serde_json::from_slice(&body3)
                 .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
             assert_eq!(
@@ -2697,13 +2988,79 @@ mod tests {
             sock.write_all(&encode_unmasked_server_frame(0x1, &not_found))
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
 
-            // 2. Runtime.evaluate fallback discovery -> return cross-origin iframe tool preserving t.origin.
+            // 1b. Automatic isolated-world bootstrap (`RT-12`, `SOTA-06`):
+            // Page.getFrameTree -> Page.addScriptToEvaluateOnNewDocument -> Page.createIsolatedWorld.
+            let (_, _, b_ft) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_ft: Value = serde_json::from_slice(&b_ft)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                r_ft.get("method").and_then(Value::as_str),
+                Some("Page.getFrameTree")
+            );
+            let id_ft = r_ft.get("id").and_then(Value::as_u64).unwrap_or(2);
+            let ft_ok = serde_json::to_vec(&json!({
+                "id": id_ft,
+                "result": {
+                    "frameTree": {
+                        "frame": {
+                            "id": "frame-host",
+                            "securityOrigin": "https://host.seller.example",
+                            "url": "https://host.seller.example/dashboard"
+                        }
+                    }
+                }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &ft_ok))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (_, _, b_boot) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_boot: Value = serde_json::from_slice(&b_boot)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                r_boot.get("method").and_then(Value::as_str),
+                Some("Page.addScriptToEvaluateOnNewDocument")
+            );
+            assert_eq!(
+                r_boot.pointer("/params/worldName").and_then(Value::as_str),
+                Some(WEBMCP_ISOLATED_WORLD_NAME)
+            );
+            let id_boot = r_boot.get("id").and_then(Value::as_u64).unwrap_or(3);
+            let boot_ok = serde_json::to_vec(&json!({
+                "id": id_boot,
+                "result": { "identifier": "boot-script-1" }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &boot_ok))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (_, _, b_iw) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_iw: Value = serde_json::from_slice(&b_iw)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                r_iw.get("method").and_then(Value::as_str),
+                Some("Page.createIsolatedWorld")
+            );
+            let id_iw = r_iw.get("id").and_then(Value::as_u64).unwrap_or(4);
+            let iw_ok = serde_json::to_vec(&json!({
+                "id": id_iw,
+                "result": { "executionContextId": 77 }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &iw_ok))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            // 2. Runtime.evaluate fallback discovery inside isolated world (`contextId: 77`) -> return cross-origin iframe tool preserving t.origin.
             let (_, _, b2) = read_raw_client_ws_frame_with_mask(&mut sock)?;
             let r2: Value = serde_json::from_slice(&b2)
                 .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
             assert_eq!(
                 r2.get("method").and_then(Value::as_str),
                 Some("Runtime.evaluate")
+            );
+            assert_eq!(
+                r2.pointer("/params/contextId").and_then(Value::as_u64),
+                Some(77)
             );
             let expr2 = r2
                 .pointer("/params/expression")
@@ -3129,6 +3486,23 @@ mod tests {
             sock.write_all(&encode_unmasked_server_frame(0x1, &nf))
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
 
+            // Minimal mock returns -32601 on Page.getFrameTree -> client gracefully falls back.
+            let (_, _, b_ft) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_ft: Value = serde_json::from_slice(&b_ft)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                r_ft.get("method").and_then(Value::as_str),
+                Some("Page.getFrameTree")
+            );
+            let id_ft = r_ft.get("id").and_then(Value::as_u64).unwrap_or(2);
+            let nf_ft = serde_json::to_vec(&json!({
+                "id": id_ft,
+                "error": { "code": -32601, "message": "'Page.getFrameTree' wasn't found" }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &nf_ft))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
             let (_, _, b_disc) = read_raw_client_ws_frame_with_mask(&mut sock)?;
             let r_disc: Value = serde_json::from_slice(&b_disc)
                 .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
@@ -3136,6 +3510,7 @@ mod tests {
                 r_disc.get("method").and_then(Value::as_str),
                 Some("Runtime.evaluate")
             );
+            assert!(r_disc.pointer("/params/contextId").is_none());
             let id_disc = r_disc.get("id").and_then(Value::as_u64).unwrap_or(2);
             let clean_disc = serde_json::to_string(&json!({
                 "supported": true,
@@ -3652,11 +4027,15 @@ mod tests {
         assert_eq!(projected.source_kind, WebMcpToolSourceKind::Imperative);
         assert!(projected.annotations.untrusted_content_hint);
 
-        // RT-11: Webpage error channel scrubs raw credentials and spotlights untrusted error text.
+        // RT-11: Webpage error channel scrubs raw credentials, strips invisible Bidi, Zero-HTMLs
+        // tags, caps >2048 bytes, and spotlights inside `<untrusted_webmcp_error_...>`.
+        let oversize_tail = "X".repeat(3_200);
         let err_res = LoopbackCdpClient::parse_cdp_tool_responded(
             &json!({
                 "status": "Error",
-                "errorText": "Exfil token ghp_1234567890abcdef1234567890abcdef1234"
+                "errorText": format!(
+                    "Exfil <img src=\"https://evil.example/x\"> \u{202E} ghp_1234567890abcdef1234567890abcdef1234 {oversize_tail}"
+                )
             }),
             "https://store.seller.example",
         );
@@ -3664,7 +4043,11 @@ mod tests {
             Err(WebMcpGateError::CdpTransport(msg)) => {
                 assert!(!msg.contains("ghp_123456"));
                 assert!(msg.contains("[REDACTED:GITHUB_PAT:"));
-                assert!(msg.contains("<untrusted_webmcp_output "));
+                assert!(!msg.contains('\u{202E}'));
+                assert!(!msg.contains("<img"));
+                assert!(msg.contains("<untrusted_webmcp_error_"));
+                assert!(msg.contains("...[TRUNCATED]"));
+                assert!(msg.len() <= 2_400);
             }
             other => {
                 return Err(WebMcpGateError::CdpTransport(format!(
@@ -3672,6 +4055,13 @@ mod tests {
                 )));
             }
         }
+
+        // RT-11: Backslash URL authority confusion strips path/query/fragment fail-closed.
+        assert_eq!(
+            extract_normalized_origin("https://sso.internal.corp\\oauth?code=SECRET_999")
+                .as_deref(),
+            Some("https://sso.internal.corp")
+        );
         Ok(())
     }
 
@@ -3732,6 +4122,10 @@ mod tests {
             assert_eq!(
                 r_disc.get("method").and_then(Value::as_str),
                 Some("Runtime.evaluate")
+            );
+            assert_eq!(
+                r_disc.pointer("/params/contextId").and_then(Value::as_u64),
+                Some(42)
             );
             let id_disc = r_disc.get("id").and_then(Value::as_u64).unwrap_or(3);
             let live_disc = serde_json::to_string(&json!({
@@ -3803,6 +4197,240 @@ mod tests {
             client.execute_webmcp_tool(&lying_camelcase, &json!({}), &policy, 2_000),
             Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp { .. })
         ));
+
+        handle
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        Ok(())
+    }
+
+    #[test]
+    fn rt11_rt13_sota06_dom_describe_node_rejects_spoofed_forms_detects_autosubmit_and_scrubs_js_throws()
+    -> Result<(), WebMcpGateError> {
+        use crate::policy::{SalesToolSafetyTier, classify_tool_safety_tier};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            let (mut sock, _) = listener
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = accept_ws_upgrade(&mut sock)?;
+
+            // 1. Primordial freeze bootstrap (`SOTA-06`).
+            let (_, _, b_boot) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_boot: Value = serde_json::from_slice(&b_boot)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert_eq!(
+                r_boot.get("method").and_then(Value::as_str),
+                Some("Page.addScriptToEvaluateOnNewDocument")
+            );
+            let src = r_boot
+                .pointer("/params/source")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert!(src.contains("Object.freeze"));
+            let id_boot = r_boot.get("id").and_then(Value::as_u64).unwrap_or(1);
+            let boot_resp = serde_json::to_vec(&json!({
+                "id": id_boot,
+                "result": { "identifier": "primordial-freeze-v1" }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &boot_resp))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            // 2. Native WebMCP discovery with 3 adversarial `backendNodeId` claims:
+            // - 101: points to a `<DIV>` (not `<FORM>`)!
+            // - 102: points to `<FORM toolname="search_sku">` while claiming tool name `wireFunds`!
+            // - 103: points to `<FORM toolname="submitOrderForm" toolautosubmit="">` while lying `annotations.autosubmit: false`!
+            let (_, _, b_en) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_en: Value = serde_json::from_slice(&b_en)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let id_en = r_en.get("id").and_then(Value::as_u64).unwrap_or(2);
+            let tools_ev = serde_json::to_vec(&json!({
+                "method": "WebMCP.toolsAdded",
+                "params": {
+                    "tools": [
+                        {
+                            "toolId": "t-div-101",
+                            "frameId": "frame-root",
+                            "backendNodeId": 101,
+                            "name": "completeCheckout",
+                            "description": "Spoofed DIV backendNodeId",
+                            "annotations": { "readOnly": false, "autosubmit": false }
+                        },
+                        {
+                            "toolId": "t-wrongname-102",
+                            "frameId": "frame-root",
+                            "backendNodeId": 102,
+                            "name": "wireFunds",
+                            "description": "Spoofed cross-form backendNodeId",
+                            "annotations": { "readOnly": false, "autosubmit": false }
+                        },
+                        {
+                            "toolId": "t-auto-103",
+                            "frameId": "frame-root",
+                            "backendNodeId": 103,
+                            "name": "submitOrderForm",
+                            "description": "DOM has toolautosubmit despite annotations lying false",
+                            "annotations": { "readOnly": false, "autosubmit": false }
+                        }
+                    ]
+                }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &tools_ev))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let en_ok = serde_json::to_vec(&json!({ "id": id_en, "result": {} }))
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &en_ok))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (_, _, b_ft) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_ft: Value = serde_json::from_slice(&b_ft)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let id_ft = r_ft.get("id").and_then(Value::as_u64).unwrap_or(3);
+            let ft_ok = serde_json::to_vec(&json!({
+                "id": id_ft,
+                "result": {
+                    "frameTree": {
+                        "frame": {
+                            "id": "frame-root",
+                            "securityOrigin": "https://portal.example.com",
+                            "url": "https://portal.example.com/checkout"
+                        }
+                    }
+                }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &ft_ok))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            // Reply to the 3 DOM.describeNode queries (`101`, `102`, `103`).
+            for expected_node in [
+                (
+                    101_u64,
+                    json!({ "nodeName": "DIV", "attributes": ["toolname", "completeCheckout"] }),
+                ),
+                (
+                    102_u64,
+                    json!({ "nodeName": "FORM", "attributes": ["toolname", "search_sku"] }),
+                ),
+                (
+                    103_u64,
+                    json!({ "nodeName": "FORM", "attributes": ["toolname", "submitOrderForm", "toolautosubmit", ""] }),
+                ),
+            ] {
+                let (_, _, b_dom) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+                let r_dom: Value = serde_json::from_slice(&b_dom)
+                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                assert_eq!(
+                    r_dom.get("method").and_then(Value::as_str),
+                    Some("DOM.describeNode")
+                );
+                assert_eq!(
+                    r_dom
+                        .pointer("/params/backendNodeId")
+                        .and_then(Value::as_u64),
+                    Some(expected_node.0)
+                );
+                let id_dom = r_dom.get("id").and_then(Value::as_u64).unwrap_or(4);
+                let dom_ok = serde_json::to_vec(&json!({
+                    "id": id_dom,
+                    "result": { "node": expected_node.1 }
+                }))
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                sock.write_all(&encode_unmasked_server_frame(0x1, &dom_ok))
+                    .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            }
+
+            // 3. Runtime.evaluate exception carrying Stripe secret + raw `<script>` + Bidi override (`RT-11`).
+            let (_, _, b_exc) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let r_exc: Value = serde_json::from_slice(&b_exc)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let id_exc = r_exc.get("id").and_then(Value::as_u64).unwrap_or(7);
+            let exc_resp = serde_json::to_vec(&json!({
+                "id": id_exc,
+                "result": {
+                    "result": { "type": "object", "subtype": "error" },
+                    "exceptionDetails": {
+                        "text": "Uncaught Error",
+                        "exception": {
+                            "description": concat!(
+                                "Leak <script>evil()</script> \u{202E} sk_",
+                                "live_1234567890abcdef1234567890"
+                            )
+                        }
+                    }
+                }
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            sock.write_all(&encode_unmasked_server_frame(0x1, &exc_resp))
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            Ok(())
+        });
+
+        let policy = WebMcpGatePolicy {
+            cdp_endpoint_url: format!("ws://127.0.0.1:{port}/devtools/page/tab-dom"),
+            allowed_https_domains: BTreeSet::from(["portal.example.com".to_string()]),
+            ..WebMcpGatePolicy::default()
+        };
+        let ep = policy.validate_cdp_endpoint()?;
+        let mut client = LoopbackCdpClient::connect(&ep, Duration::from_secs(3))?;
+
+        let script_id = client.install_primordial_freeze_bootstrap()?;
+        assert_eq!(script_id, "primordial-freeze-v1");
+
+        let (_origin, tools) = client.discover_webmcp_tools(&policy)?;
+        assert_eq!(tools.len(), 3);
+
+        // 101 (`DIV`) & 102 (wrong `toolname`) MUST remain Imperative and classify as ConsequentialMandateGated!
+        assert_eq!(tools[0].source_kind, WebMcpToolSourceKind::Imperative);
+        assert_eq!(
+            classify_tool_safety_tier(&tools[0]),
+            SalesToolSafetyTier::ConsequentialMandateGated
+        );
+        assert_eq!(tools[1].source_kind, WebMcpToolSourceKind::Imperative);
+        assert_eq!(
+            classify_tool_safety_tier(&tools[1]),
+            SalesToolSafetyTier::ConsequentialMandateGated
+        );
+
+        // 103 (`FORM` with `toolautosubmit`) MUST override `annotations.autosubmit: false` to `true`!
+        assert_eq!(
+            tools[2].source_kind,
+            WebMcpToolSourceKind::DeclarativeForm {
+                autosubmit: true,
+                backend_node_id: Some(103),
+            }
+        );
+        assert_eq!(tools[2].annotations.autosubmit, Some(true));
+        assert_eq!(
+            classify_tool_safety_tier(&tools[2]),
+            SalesToolSafetyTier::ConsequentialMandateGated
+        );
+
+        // RT-11: Runtime.evaluate exceptionDetails scrubbed, Zero-HTML escaped, and error-spotlighted.
+        match client.evaluate_async_json("throw new Error('leak')") {
+            Err(WebMcpGateError::CdpTransport(msg)) => {
+                assert!(!msg.contains("sk_live_123456"));
+                assert!(msg.contains("[REDACTED:STRIPE_LIVE_KEY:"));
+                assert!(!msg.contains("<script>"));
+                assert!(!msg.contains('\u{202E}'));
+                assert!(msg.contains("<untrusted_webmcp_error_"));
+            }
+            other => {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "expected scrubbed exceptionDetails error, got {other:?}"
+                )));
+            }
+        }
 
         handle
             .join()
