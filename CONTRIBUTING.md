@@ -71,3 +71,32 @@ WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets
 ## Security Issues
 
 For suspected security vulnerabilities, **do not open a public issue or PR**. Follow [SECURITY.md](./SECURITY.md) to submit a private advisory.
+
+---
+
+## Tokens, Credentials & Publishing Guide (Zero-Secrets OSS Policy)
+
+**No tokens, API keys, or private signing keys are ever committed to this repository.** All credentials live strictly outside Git (in local environment variables, local user credential files, or encrypted GitHub Actions Secrets).
+
+### 1. End Users (Installing & Running `webmcp-gate`)
+- **Core CLI, MCP Server, HTTP `serve`, Simulations & Evals:** **Zero tokens required.** Install via `cargo install webmcp-gate`, download a prebuilt archive from GitHub Releases, or build from source with `cargo build --release`.
+- **Optional — Chrome WebMCP Origin Trial (`4163014905550602241`) for Public Storefronts:**
+  - Not needed for local dev (launch Chrome with `--enable-features=WebMCP --remote-debugging-port=9222`).
+  - For public HTTPS origins, register your own domain at `https://developer.chrome.com/origintrials/#/register_trial/4163014905550602241` and pass your token into `webmcp_gate::producer::OriginTrialDeliveryMode` (or `webmcp-gate-middleware`) via runtime config/env vars.
+- **Optional — Live Gemini Decisions / Negotiator (`GEMINI_API_KEY`):**
+  - Not needed for offline deterministic tests, `decide --dry-run`, or `cargo run --example gemini_a2a_negotiator_demo`.
+  - To enable live Gemini API calls, create a key in Google AI Studio and export it in your shell (never commit it):
+    - **Windows PowerShell:** `$env:GEMINI_API_KEY = "<your-key>"`
+    - **macOS / Linux:** `export GEMINI_API_KEY="<your-key>"`
+
+### 2. Maintainers (Publishing Releases to GitHub & `crates.io`)
+- **GitHub Releases (`v*.*.*` tags):** Pushing a version tag triggers `.github/workflows/release.yml` to build all 4 platform binaries (`win32-x64`, `linux-x64`, `darwin-arm64`, `darwin-x64`). To enable Ed25519 manifest signing in CI, store your PKCS#8 private key in GitHub **Settings -> Secrets and variables -> Actions** as `WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM`.
+- **Publishing to `crates.io` (Local or CI):**
+  1. Sign in at `https://crates.io/settings/tokens` and create an API token with `publish-new` and `publish-update` scopes.
+  2. Either run `cargo login` locally (saves to `~/.cargo/credentials.toml`, outside this repo) **or** store the token in GitHub Actions Secrets as `CARGO_REGISTRY_TOKEN`.
+  3. Publish in workspace dependency order (root crate first, then companions once indexed):
+     ```bash
+     cargo publish -p webmcp-gate
+     cargo publish -p webmcp-gate-middleware
+     cargo publish -p webmcp-gate-wasm
+     ```
