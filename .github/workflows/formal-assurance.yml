@@ -93,7 +93,6 @@ jobs:
       matrix:
         harness:
           - kani_gross_doa_4tier_monotonicity_u64
-          - kani_concession_decay_1indexed_u16
           - kani_hnp_cumulative_budget_no_overflow
           - kani_a2a_terminal_and_ucp_latch_irreversible
           - kani_reputation_bounded_armor_and_slash_zero
@@ -121,6 +120,7 @@ jobs:
         harness:
           - kani_gaap_gross_margin_no_panic_no_undercut
           - kani_cart_checked_math_conservation_u64
+          - kani_concession_decay_1indexed_u16
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
