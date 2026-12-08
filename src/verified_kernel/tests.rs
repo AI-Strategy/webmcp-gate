@@ -339,3 +339,262 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn mint_sanitized_output_envelope_anchors_tags_and_enforces_zero_html_rt2_33() {
+    let nonce = *b"0123456789abcdef0123456789abcdef";
+
+    // Valid anchored bare opening tag
+    let valid_bare = "<untrusted_webmcp_data_0123456789abcdef0123456789abcdef>\nclean\n</untrusted_webmcp_data_0123456789abcdef0123456789abcdef>".to_string();
+    assert!(mint_sanitized_output_envelope(valid_bare, nonce, true, 500).is_ok());
+
+    // Valid anchored attributed opening tag (as emitted by sanitizer/json_ast.rs)
+    let valid_attrs = "<untrusted_webmcp_data_0123456789abcdef0123456789abcdef origin=\"https://shop.example\" tool=\"search\" sha256=\"abc\">\nclean\n</untrusted_webmcp_data_0123456789abcdef0123456789abcdef>".to_string();
+    assert!(mint_sanitized_output_envelope(valid_attrs, nonce, true, 500).is_ok());
+
+    // Un-anchored prefix outside opening tag MUST fail closed
+    let unanchored_prefix = "evil<untrusted_webmcp_data_0123456789abcdef0123456789abcdef>clean</untrusted_webmcp_data_0123456789abcdef0123456789abcdef>".to_string();
+    assert_eq!(
+        mint_sanitized_output_envelope(unanchored_prefix, nonce, true, 500),
+        Err(KernelErrorClass::SecretOrInjectionBlocked)
+    );
+
+    // Reversed closing tag before opening tag MUST fail closed
+    let reversed = "</untrusted_webmcp_data_0123456789abcdef0123456789abcdef>pwn<untrusted_webmcp_data_0123456789abcdef0123456789abcdef>".to_string();
+    assert_eq!(
+        mint_sanitized_output_envelope(reversed, nonce, true, 500),
+        Err(KernelErrorClass::SecretOrInjectionBlocked)
+    );
+
+    // Raw HTML `<script>` inside anchored wrapper MUST fail closed
+    let raw_html = "<untrusted_webmcp_data_0123456789abcdef0123456789abcdef>\n<script>alert(1)</script>\n</untrusted_webmcp_data_0123456789abcdef0123456789abcdef>".to_string();
+    assert_eq!(
+        mint_sanitized_output_envelope(raw_html, nonce, true, 500),
+        Err(KernelErrorClass::SecretOrInjectionBlocked)
+    );
+
+    // Raw `<` or `>` when spotlight wrapper is disabled MUST fail closed
+    assert_eq!(
+        mint_sanitized_output_envelope("hello <b>world</b>".to_string(), nonce, false, 500),
+        Err(KernelErrorClass::SecretOrInjectionBlocked)
+    );
+    assert!(mint_sanitized_output_envelope("hello world".to_string(), nonce, false, 500).is_ok());
+
+    // Interlinear annotation anchors U+FFF9..=U+FFFB MUST fail closed
+    let interlinear = "<untrusted_webmcp_data_0123456789abcdef0123456789abcdef>hi\u{FFF9}x</untrusted_webmcp_data_0123456789abcdef0123456789abcdef>".to_string();
+    assert_eq!(
+        mint_sanitized_output_envelope(interlinear, nonce, true, 500),
+        Err(KernelErrorClass::SecretOrInjectionBlocked)
+    );
+}
+
+#[test]
+fn bilateral_deal_and_time_bounded_witness_enforce_strict_ge_expiry_rt2_37() {
+    // Exact boundary `now_unix == expires_at_unix` MUST be rejected (expired).
+    assert_eq!(
+        check_time_bounded_expiry(2_000, 2_000),
+        Err(KernelErrorClass::OutsideAdmissibleEnvelope)
+    );
+    assert_eq!(check_time_bounded_expiry(1_999, 2_000), Ok(()));
+
+    assert_eq!(
+        decide_bilateral_deal_compilation(
+            [0x22; 32], true, true, 1, 2, true, 2_000, 2_500, 2_000, false
+        ),
+        Err(KernelErrorClass::OutsideAdmissibleEnvelope)
+    );
+    assert_eq!(
+        decide_bilateral_deal_compilation(
+            [0x22; 32], true, true, 1, 2, true, 2_500, 2_000, 2_000, false
+        ),
+        Err(KernelErrorClass::OutsideAdmissibleEnvelope)
+    );
+    assert!(
+        decide_bilateral_deal_compilation(
+            [0x22; 32], true, true, 1, 2, true, 2_000, 2_000, 1_999, false
+        )
+        .is_ok()
+    );
+
+    // Checked bilateral deal also enforces move kinds and quantity > 0
+    assert_eq!(
+        decide_bilateral_deal_compilation_checked(
+            [0x22; 32], true, true, false, true, 1, 2, true, 100, 1, 0, 0, 2_000, 2_000, 1_999, false
+        ),
+        Err(KernelErrorClass::InvalidTurnOrAccept)
+    );
+    assert_eq!(
+        decide_bilateral_deal_compilation_checked(
+            [0x22; 32], true, true, true, true, 1, 2, true, 100, 0, 0, 0, 2_000, 2_000, 1_999, false
+        ),
+        Err(KernelErrorClass::InvalidTurnOrAccept)
+    );
+}
+
+#[test]
+fn new_r2_capability_witnesses_and_financial_kernels_enforce_invariants() -> Result<(), WebMcpGateError> {
+    // 1. AdmittedOwaspGuard (RT2-01, RT2-02, RT2-36)
+    let caller = CanonicalCallerId::parse("agent_alpha")?;
+    let forbidden = BTreeSet::from([CanonicalCallerId::parse("banned_agent")?]);
+    let ok_guard = decide_owasp_guard_admission(OwaspGuardDecisionInput {
+        caller_id: &caller,
+        forbidden_callers: &forbidden,
+        circuit_key: "https://shop.example:443".to_string(),
+        emergency_halted: false,
+        caller_quarantined: false,
+        table_saturated: false,
+        circuit_open: false,
+        rate_count: 5,
+        rate_limit: 10,
+        consecutive_failures: 1,
+        max_consecutive_failures: 3,
+    })
+    .map_err(|e| e.into_gate_error("owasp"))?;
+    assert_eq!(ok_guard.rate_remaining(), 4);
+
+    // Table saturation MUST fail closed!
+    assert_eq!(
+        decide_owasp_guard_admission(OwaspGuardDecisionInput {
+            caller_id: &caller,
+            forbidden_callers: &forbidden,
+            circuit_key: "https://shop.example:443".to_string(),
+            emergency_halted: false,
+            caller_quarantined: false,
+            table_saturated: true,
+            circuit_open: false,
+            rate_count: 0,
+            rate_limit: 10,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+        }),
+        Err(KernelErrorClass::SafetyTierBlocked)
+    );
+
+    // 2. CanonicalRoutePath (RT2-04, RT2-36)
+    let prefixes = ["/admin", "/security", "/auth"];
+    let pct_admin = canonicalize_and_classify_route_path("/%61dmin/users", &prefixes)
+        .map_err(|e| e.into_gate_error("route"))?;
+    assert_eq!(pct_admin.as_str(), "/admin/users");
+    assert!(pct_admin.is_locked_down());
+
+    // Matrix parameters (`;`) and encoded delimiters (`%2f`) MUST be rejected fail-closed!
+    assert_eq!(
+        canonicalize_and_classify_route_path("/admin;v=1/users", &prefixes),
+        Err(KernelErrorClass::OriginInvalid)
+    );
+    assert_eq!(
+        canonicalize_and_classify_route_path("/%2fadmin", &prefixes),
+        Err(KernelErrorClass::OriginInvalid)
+    );
+    assert_eq!(
+        canonicalize_and_classify_route_path("/public/%2e%2e/admin", &prefixes),
+        Err(KernelErrorClass::OriginInvalid)
+    );
+    let public_route = canonicalize_and_classify_route_path("/api/v1/catalog", &prefixes)
+        .map_err(|e| e.into_gate_error("route"))?;
+    assert!(!public_route.is_locked_down());
+
+    // 3. AdmittedX402Settlement (RT2-11, RT2-34, RT2-37)
+    let x402_in = X402SettlementDecisionInput {
+        checkout_hash: [0xAA; 32],
+        expected_checkout_hash: [0xAA; 32],
+        payee_destination_hash: [0xBB; 32],
+        allowed_payee_destination_hash: [0xBB; 32],
+        asset_and_network_hash: [0xCC; 32],
+        expected_asset_and_network_hash: [0xCC; 32],
+        amount_minor: 50_000_000,
+        expected_cart_total_minor: 50_000_000,
+        now_unix: 1_999,
+        expires_at_unix: 2_000,
+        signature_and_receipt_verified: true,
+        already_replayed_or_settled_on_other_rail: false,
+    };
+    let x402_w = decide_x402_settlement(x402_in).map_err(|e| e.into_gate_error("x402"))?;
+    assert_eq!(x402_w.amount_minor(), 50_000_000);
+
+    // BEC payee redirection MUST fail closed!
+    let mut bec_in = x402_in;
+    bec_in.payee_destination_hash = [0xEE; 32];
+    assert_eq!(
+        decide_x402_settlement(bec_in),
+        Err(KernelErrorClass::InvalidPaymentInstrument)
+    );
+
+    // 1-minor-unit amount bypass MUST fail closed!
+    let mut amount_bypass = x402_in;
+    amount_bypass.amount_minor = 1;
+    assert_eq!(
+        decide_x402_settlement(amount_bypass),
+        Err(KernelErrorClass::InvalidPaymentInstrument)
+    );
+
+    // Witness-typed A2A completion with AdmittedX402Settlement
+    let a2a_w = decide_a2a_completion_with_witnesses(
+        "task-x402".to_string(),
+        KernelA2aTaskLifecycle::AuthRequired,
+        true,
+        true,
+        true,
+        true,
+        KernelSafetyTier::ConsequentialMandateGated,
+        None,
+        Some(&x402_w),
+    )
+    .map_err(|e| e.into_gate_error("a2a"))?;
+    assert_eq!(a2a_w.ap2_checkout_hash(), Some(&[0xAA; 32]));
+
+    // 4. 3-tier HNP structuring check (RT2-15)
+    let hnp3 = ThreeTierHnpBudgetInput {
+        tx_amount_minor: 1_000,
+        tier1_rolling_spent_minor: 2_000,
+        tier1_max_per_tx_minor: 5_000,
+        tier1_max_rolling_window_minor: 10_000,
+        tx_amount_micro_usd: 10_000_000,
+        tier2_agent_rolling_micro_usd: 20_000_000,
+        tier2_agent_max_per_tx_micro_usd: 50_000_000,
+        tier2_agent_max_rolling_micro_usd: 50_000_000,
+        tier3_company_rolling_micro_usd: 95_000_000,
+        tier3_company_max_per_tx_micro_usd: 100_000_000,
+        tier3_company_max_rolling_micro_usd: 100_000_000,
+    };
+    // Tier 3 company-wide aggregate (95M + 10M > 100M) blocks multi-agent structuring!
+    assert_eq!(
+        check_hnp_three_tier_budget(hnp3),
+        Err(KernelErrorClass::HnpBudgetExceeded)
+    );
+    let mut hnp3_ok = hnp3;
+    hnp3_ok.tier3_company_rolling_micro_usd = 85_000_000;
+    let after = check_hnp_three_tier_budget(hnp3_ok).map_err(|e| e.into_gate_error("hnp3"))?;
+    assert_eq!(after.tier3_company_after_micro_usd, 95_000_000);
+
+    // 5. Net-Terms credit exposure conservation check (RT2-14)
+    let nt = NetTermsCreditExposureInput {
+        has_negotiated_terms: true,
+        payment_net_days: 60,
+        max_allowed_net_days: 60,
+        order_amount_micro_usd: 50_000_000, // $50
+        pair_open_credit_micro_usd: 0,
+        global_open_credit_micro_usd: 0,
+        policy_max_open_credit_micro_usd: 10_000_000_000, // $10,000 policy max
+        trailing_90d_paid_upfront_micro_usd: 30_000_000,  // $30 farmed upfront
+        credit_multiplier_bps: 10_000,                    // 1.0x earned cap = $30
+    };
+    // Bust-out blocked: $50 > $30 earned cap despite $10,000 policy cap!
+    assert_eq!(
+        check_net_terms_credit_exposure(nt),
+        Err(KernelErrorClass::HnpBudgetExceeded)
+    );
+    let mut nt_missing_terms = nt;
+    nt_missing_terms.has_negotiated_terms = false;
+    assert_eq!(
+        check_net_terms_credit_exposure(nt_missing_terms),
+        Err(KernelErrorClass::InvalidPaymentInstrument)
+    );
+    let mut nt_ok = nt;
+    nt_ok.order_amount_micro_usd = 25_000_000;
+    let nt_after = check_net_terms_credit_exposure(nt_ok).map_err(|e| e.into_gate_error("nt"))?;
+    assert_eq!(nt_after.effective_credit_cap_micro_usd, 30_000_000);
+    assert_eq!(nt_after.global_after_micro_usd, 25_000_000);
+
+    Ok(())
+}

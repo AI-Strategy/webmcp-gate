@@ -521,3 +521,238 @@ pub const fn step_a2a_lifecycle_and_latch(
     Ok((requested_next_state, next_security_locked))
 }
 
+// ============================================================================
+// 6. Strict Time-Bounded Expiry, 3-Tier HNP Structuring, Net-Terms Credit
+//    Exposure Conservation, OWASP Guard Monotonicity & RFC 3986 Route Decoding
+//    (`RT2-04`, `RT2-14`, `RT2-15`, `RT2-36`, `RT2-37`)
+// ============================================================================
+
+/// Enforces strict `now_unix < expires_at_unix` non-expiry (`now_unix >= expires_at_unix` is
+/// expired), matching Lean Theorems 23 & 25 (`RT2-37`).
+pub const fn check_time_bounded_expiry(
+    now_unix: u64,
+    expires_at_unix: u64,
+) -> Result<(), KernelErrorClass> {
+    if now_unix >= expires_at_unix {
+        return Err(KernelErrorClass::OutsideAdmissibleEnvelope);
+    }
+    Ok(())
+}
+
+/// Inputs for 3-tier cumulative HNP anti-structuring enforcement (`RT2-15`):
+/// 1. Per-`(company, agent, currency)` minor-unit rolling budget.
+/// 2. Per-`(company, agent)` FX-normalized micro-USD rolling budget across all currencies.
+/// 3. Per-`company` aggregate FX-normalized micro-USD rolling budget across all agents & currencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreeTierHnpBudgetInput {
+    pub tx_amount_minor: u64,
+    pub tier1_rolling_spent_minor: u64,
+    pub tier1_max_per_tx_minor: u64,
+    pub tier1_max_rolling_window_minor: u64,
+    pub tx_amount_micro_usd: u64,
+    pub tier2_agent_rolling_micro_usd: u64,
+    pub tier2_agent_max_per_tx_micro_usd: u64,
+    pub tier2_agent_max_rolling_micro_usd: u64,
+    pub tier3_company_rolling_micro_usd: u64,
+    pub tier3_company_max_per_tx_micro_usd: u64,
+    pub tier3_company_max_rolling_micro_usd: u64,
+}
+
+/// Post-transaction rolling spend totals returned by [`check_hnp_three_tier_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreeTierHnpBudgetAfter {
+    pub tier1_after_minor: u64,
+    pub tier2_agent_after_micro_usd: u64,
+    pub tier3_company_after_micro_usd: u64,
+}
+
+/// Pure 3-tier cumulative HNP structuring check (`RT2-15`).
+///
+/// Prevents $M \times N$ multi-agent and multi-currency autonomous spend structuring by enforcing
+/// checked `u64` additive conservation across all three tiers simultaneously.
+pub const fn check_hnp_three_tier_budget(
+    input: ThreeTierHnpBudgetInput,
+) -> Result<ThreeTierHnpBudgetAfter, KernelErrorClass> {
+    if input.tx_amount_minor == 0 || input.tx_amount_micro_usd == 0 {
+        return Err(KernelErrorClass::HitlRequiredOrInvalid);
+    }
+
+    let tier1_after = match check_hnp_cumulative_budget(
+        input.tier1_rolling_spent_minor,
+        input.tx_amount_minor,
+        input.tier1_max_per_tx_minor,
+        input.tier1_max_rolling_window_minor,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+
+    let tier2_after = match check_hnp_cumulative_budget(
+        input.tier2_agent_rolling_micro_usd,
+        input.tx_amount_micro_usd,
+        input.tier2_agent_max_per_tx_micro_usd,
+        input.tier2_agent_max_rolling_micro_usd,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+
+    let tier3_after = match check_hnp_cumulative_budget(
+        input.tier3_company_rolling_micro_usd,
+        input.tx_amount_micro_usd,
+        input.tier3_company_max_per_tx_micro_usd,
+        input.tier3_company_max_rolling_micro_usd,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+
+    Ok(ThreeTierHnpBudgetAfter {
+        tier1_after_minor: tier1_after,
+        tier2_agent_after_micro_usd: tier2_after,
+        tier3_company_after_micro_usd: tier3_after,
+    })
+}
+
+/// Inputs for Net-Terms (`InvoiceNetTerms`) B2B bust-out credit exposure conservation (`RT2-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetTermsCreditExposureInput {
+    pub has_negotiated_terms: bool,
+    pub payment_net_days: u16,
+    pub max_allowed_net_days: u16,
+    pub order_amount_micro_usd: u64,
+    pub pair_open_credit_micro_usd: u64,
+    pub global_open_credit_micro_usd: u64,
+    pub policy_max_open_credit_micro_usd: u64,
+    pub trailing_90d_paid_upfront_micro_usd: u64,
+    pub credit_multiplier_bps: u32,
+}
+
+/// Post-order credit exposure state returned by [`check_net_terms_credit_exposure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetTermsCreditExposureAfter {
+    pub pair_after_micro_usd: u64,
+    pub global_after_micro_usd: u64,
+    pub effective_credit_cap_micro_usd: u64,
+}
+
+/// Pure Net-Terms credit exposure conservation check (`RT2-14`).
+///
+/// Rejects `InvoiceNetTerms` orders missing `negotiated_terms`, having `payment_net_days == 0`,
+/// exceeding `max_allowed_net_days`, having zero order amount, or pushing either per-pair or
+/// buyer-global open credit exposure above
+/// `min(policy_max_open_credit_micro_usd, floor(trailing_90d_paid_upfront_micro_usd * credit_multiplier_bps / 10_000))`.
+pub const fn check_net_terms_credit_exposure(
+    input: NetTermsCreditExposureInput,
+) -> Result<NetTermsCreditExposureAfter, KernelErrorClass> {
+    if !input.has_negotiated_terms
+        || input.payment_net_days == 0
+        || input.payment_net_days > input.max_allowed_net_days
+        || input.order_amount_micro_usd == 0
+    {
+        return Err(KernelErrorClass::InvalidPaymentInstrument);
+    }
+
+    let earned_u128 = ((input.trailing_90d_paid_upfront_micro_usd as u128)
+        * (input.credit_multiplier_bps as u128))
+        / (BPS_DENOMINATOR as u128);
+    let earned_cap = if earned_u128 > (u64::MAX as u128) {
+        u64::MAX
+    } else {
+        earned_u128 as u64
+    };
+    let effective_cap = if input.policy_max_open_credit_micro_usd < earned_cap {
+        input.policy_max_open_credit_micro_usd
+    } else {
+        earned_cap
+    };
+
+    let pair_after = match checked_add_u64(
+        input.pair_open_credit_micro_usd,
+        input.order_amount_micro_usd,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let global_after = match checked_add_u64(
+        input.global_open_credit_micro_usd,
+        input.order_amount_micro_usd,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+
+    if pair_after > effective_cap || global_after > effective_cap {
+        return Err(KernelErrorClass::HnpBudgetExceeded);
+    }
+
+    Ok(NetTermsCreditExposureAfter {
+        pair_after_micro_usd: pair_after,
+        global_after_micro_usd: global_after,
+        effective_credit_cap_micro_usd: effective_cap,
+    })
+}
+
+/// Pure scalar OWASP guard admission monitor (`RT2-01`, `RT2-02`, `RT2-36`).
+///
+/// Fails closed on emergency halt, forbidden caller, caller quarantine, table saturation
+/// (`MAX_CIRCUIT_KEYS` / `MAX_WATCHDOG_CALLERS`), open circuit / failure threshold, or exhausted
+/// rate budget. Returns remaining rate quota on admission.
+#[allow(clippy::too_many_arguments)]
+pub const fn check_owasp_guard_monotone(
+    emergency_halted: bool,
+    caller_forbidden: bool,
+    caller_quarantined: bool,
+    table_saturated: bool,
+    circuit_open: bool,
+    rate_count: u32,
+    rate_limit: u32,
+    consecutive_failures: u32,
+    max_consecutive_failures: u32,
+) -> Result<u32, KernelErrorClass> {
+    if emergency_halted {
+        return Err(KernelErrorClass::SafetyTierBlocked);
+    }
+    if caller_forbidden {
+        return Err(KernelErrorClass::CallerForbidden);
+    }
+    if caller_quarantined {
+        return Err(KernelErrorClass::QuarantinedPrincipal);
+    }
+    if table_saturated || circuit_open {
+        return Err(KernelErrorClass::SafetyTierBlocked);
+    }
+    if max_consecutive_failures > 0 && consecutive_failures >= max_consecutive_failures {
+        return Err(KernelErrorClass::SafetyTierBlocked);
+    }
+    if rate_limit == 0 || rate_count >= rate_limit {
+        return Err(KernelErrorClass::SafetyTierBlocked);
+    }
+    Ok(rate_limit - rate_count - 1)
+}
+
+/// Decodes a 2-byte ASCII hex pair `%XX` strictly when the decoded byte is an RFC 3986 §2.3
+/// unreserved character (`ALPHA / DIGIT / "-" / "." / "_" / "~"`). Rejects invalid hex digits
+/// and any encoded reserved delimiter (`/`, `\`, `;`, `?`, `#`, `%`, control bytes) (`RT2-04`).
+#[must_use]
+pub const fn decode_unreserved_percent_byte(hi: u8, lo: u8) -> Option<u8> {
+    let hi_val = match hi {
+        b'0'..=b'9' => hi - b'0',
+        b'a'..=b'f' => hi - b'a' + 10,
+        b'A'..=b'F' => hi - b'A' + 10,
+        _ => return None,
+    };
+    let lo_val = match lo {
+        b'0'..=b'9' => lo - b'0',
+        b'a'..=b'f' => lo - b'a' + 10,
+        b'A'..=b'F' => lo - b'A' + 10,
+        _ => return None,
+    };
+    let decoded = (hi_val << 4) | lo_val;
+    if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+

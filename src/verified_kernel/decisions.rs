@@ -82,8 +82,9 @@ pub fn decide_tool_invocation(
     })
 }
 
-/// Validates invisible/control absence, character budget, and 128-bit hex nonce delimiter balance
-/// before minting [`capabilities::SanitizedOutputEnvelope`].
+/// Validates invisible/control absence (including `U+FFF9..=U+FFFB`), character budget,
+/// anchored 128-bit hex nonce delimiters, and strict interior Zero-HTML (`<`/`>` absence)
+/// before minting [`capabilities::SanitizedOutputEnvelope`] (`RT2-33`).
 pub fn mint_sanitized_output_envelope(
     text: String,
     nonce_hex: [u8; 32],
@@ -96,7 +97,11 @@ pub fn mint_sanitized_output_envelope(
     {
         return Err(KernelErrorClass::InvalidJson);
     }
-    if has_invisible_bidi_or_control(&text) {
+    if has_invisible_bidi_or_control(&text)
+        || text
+            .chars()
+            .any(|ch| matches!(ch as u32, 0xFFF9..=0xFFFB))
+    {
         return Err(KernelErrorClass::SecretOrInjectionBlocked);
     }
     if max_total_chars > 0 && text.chars().count() > max_total_chars {
@@ -109,9 +114,37 @@ pub fn mint_sanitized_output_envelope(
         };
         let open_prefix = format!("<untrusted_webmcp_data_{nonce_str}");
         let close_tag = format!("</untrusted_webmcp_data_{nonce_str}>");
-        if text.matches(&open_prefix).count() != 1 || text.matches(&close_tag).count() != 1 {
+
+        // Strictly anchor the opening tag at byte 0 (`RT2-33`).
+        let Some(after_prefix) = text.strip_prefix(&open_prefix) else {
+            return Err(KernelErrorClass::SecretOrInjectionBlocked);
+        };
+        let after_open = if let Some(rest) = after_prefix.strip_prefix('>') {
+            rest
+        } else if let Some(attr_rest) = after_prefix.strip_prefix(' ') {
+            let Some(gt_idx) = attr_rest.find('>') else {
+                return Err(KernelErrorClass::SecretOrInjectionBlocked);
+            };
+            let attrs = &attr_rest[..gt_idx];
+            if attrs.contains('<') || attrs.contains('\n') || attrs.contains('\r') {
+                return Err(KernelErrorClass::SecretOrInjectionBlocked);
+            }
+            &attr_rest[gt_idx + 1..]
+        } else {
+            return Err(KernelErrorClass::SecretOrInjectionBlocked);
+        };
+
+        // Strictly anchor the closing tag at the very end of the string (`RT2-33`).
+        let Some(inner) = after_open.strip_suffix(&close_tag) else {
+            return Err(KernelErrorClass::SecretOrInjectionBlocked);
+        };
+
+        // Strict Zero-HTML inside the spotlighted payload: zero `<` or `>` characters allowed.
+        if inner.contains('<') || inner.contains('>') {
             return Err(KernelErrorClass::SecretOrInjectionBlocked);
         }
+    } else if text.contains('<') || text.contains('>') {
+        return Err(KernelErrorClass::SecretOrInjectionBlocked);
     }
 
     Ok(capabilities::SanitizedOutputEnvelope {
@@ -310,7 +343,7 @@ pub const fn decide_bilateral_deal_compilation(
     if accept_round != expected_accept_round {
         return Err(KernelErrorClass::InvalidTurnOrAccept);
     }
-    if now_unix > offer_expires_unix || now_unix > accept_expires_unix {
+    if now_unix >= offer_expires_unix || now_unix >= accept_expires_unix {
         return Err(KernelErrorClass::OutsideAdmissibleEnvelope);
     }
     if already_spent {
@@ -372,8 +405,357 @@ pub fn decide_reputation_mutation(
     }
 }
 
+/// Validates bilateral deal compilation including move kinds (`offer_is_offer && accept_is_accept`),
+/// positive quantity, checked `u64` gross/net totals, strict `now_unix < min(offer_exp, accept_exp)`,
+/// and single-spend admission (`RT2-37`).
+#[allow(clippy::too_many_arguments)]
+pub const fn decide_bilateral_deal_compilation_checked(
+    accepted_proposal_hash: [u8; 32],
+    offer_and_accept_signatures_verified: bool,
+    roles_are_distinct: bool,
+    offer_is_offer: bool,
+    accept_is_accept: bool,
+    offer_round: u32,
+    accept_round: u32,
+    parameters_equal: bool,
+    unit_price_minor: u64,
+    quantity: u64,
+    discount_minor: u64,
+    tax_minor: u64,
+    offer_expires_unix: u64,
+    accept_expires_unix: u64,
+    now_unix: u64,
+    already_spent: bool,
+) -> Result<capabilities::CompiledBilateralDeal, KernelErrorClass> {
+    if !offer_is_offer || !accept_is_accept || quantity == 0 {
+        return Err(KernelErrorClass::InvalidTurnOrAccept);
+    }
+    if let Err(e) = compute_calibrated_cart_totals(unit_price_minor, quantity, discount_minor, tax_minor) {
+        return Err(e);
+    }
+    decide_bilateral_deal_compilation(
+        accepted_proposal_hash,
+        offer_and_accept_signatures_verified,
+        roles_are_distinct,
+        offer_round,
+        accept_round,
+        parameters_equal,
+        offer_expires_unix,
+        accept_expires_unix,
+        now_unix,
+        already_spent,
+    )
+}
+
+/// Validates 3-tier HNP anti-structuring budgets (`(company, agent, currency)` minor units,
+/// `(company, agent)` micro-USD, and `company`-wide micro-USD) before minting
+/// [`capabilities::AdmittedAp2Settlement`] (`RT2-15`).
+#[allow(clippy::too_many_arguments)]
+pub const fn decide_ap2_settlement_three_tier(
+    checkout_hash: [u8; 32],
+    signatures_and_kids_verified: bool,
+    intent_max_amount_minor: u64,
+    hnp_budget: ThreeTierHnpBudgetInput,
+    has_unacknowledged_failure_taint: bool,
+    has_verified_hitl_ticket: bool,
+) -> Result<(capabilities::AdmittedAp2Settlement, ThreeTierHnpBudgetAfter), KernelErrorClass> {
+    if !signatures_and_kids_verified || hnp_budget.tx_amount_minor > intent_max_amount_minor {
+        return Err(KernelErrorClass::InvalidSignatureOrTyp);
+    }
+    if has_unacknowledged_failure_taint && !has_verified_hitl_ticket {
+        return Err(KernelErrorClass::HitlRequiredOrInvalid);
+    }
+    let after = if has_verified_hitl_ticket {
+        let t1 = match checked_add_u64(hnp_budget.tier1_rolling_spent_minor, hnp_budget.tx_amount_minor) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let t2 = match checked_add_u64(
+            hnp_budget.tier2_agent_rolling_micro_usd,
+            hnp_budget.tx_amount_micro_usd,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let t3 = match checked_add_u64(
+            hnp_budget.tier3_company_rolling_micro_usd,
+            hnp_budget.tx_amount_micro_usd,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        ThreeTierHnpBudgetAfter {
+            tier1_after_minor: t1,
+            tier2_agent_after_micro_usd: t2,
+            tier3_company_after_micro_usd: t3,
+        }
+    } else {
+        match check_hnp_three_tier_budget(hnp_budget) {
+            Ok(v) => v,
+            Err(KernelErrorClass::HnpBudgetExceeded) => {
+                return Err(KernelErrorClass::HitlRequiredOrInvalid);
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    Ok((
+        capabilities::AdmittedAp2Settlement {
+            checkout_hash,
+            rolling_hnp_after_minor: after.tier1_after_minor,
+            _seal: (),
+        },
+        after,
+    ))
+}
+
+/// Input parameters for [`decide_owasp_guard_admission`] (`RT2-01`, `RT2-02`, `RT2-36`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwaspGuardDecisionInput<'a> {
+    pub caller_id: &'a CanonicalCallerId,
+    pub forbidden_callers: &'a BTreeSet<CanonicalCallerId>,
+    pub circuit_key: String,
+    pub emergency_halted: bool,
+    pub caller_quarantined: bool,
+    pub table_saturated: bool,
+    pub circuit_open: bool,
+    pub rate_count: u32,
+    pub rate_limit: u32,
+    pub consecutive_failures: u32,
+    pub max_consecutive_failures: u32,
+}
+
+/// Evaluates cross-transport OWASP security guard invariants and mints
+/// [`capabilities::AdmittedOwaspGuard`] (`RT2-01`, `RT2-02`, `RT2-36`).
+pub fn decide_owasp_guard_admission(
+    input: OwaspGuardDecisionInput<'_>,
+) -> Result<capabilities::AdmittedOwaspGuard, KernelErrorClass> {
+    if input.circuit_key.is_empty() {
+        return Err(KernelErrorClass::CanonicalIdInvalid);
+    }
+    let caller_forbidden = input.forbidden_callers.contains(input.caller_id);
+    let rate_remaining = check_owasp_guard_monotone(
+        input.emergency_halted,
+        caller_forbidden,
+        input.caller_quarantined,
+        input.table_saturated,
+        input.circuit_open,
+        input.rate_count,
+        input.rate_limit,
+        input.consecutive_failures,
+        input.max_consecutive_failures,
+    )?;
+
+    Ok(capabilities::AdmittedOwaspGuard {
+        caller_id: input.caller_id.clone(),
+        circuit_key: input.circuit_key,
+        rate_remaining,
+        consecutive_failures: input.consecutive_failures,
+        _seal: (),
+    })
+}
+
+/// Decodes valid RFC 3986 §2.3 unreserved `%XX` sequences, rejects malformed `%`, encoded reserved
+/// delimiters, matrix parameters (`;`), backslashes, controls, and `.`/`..` traversal segments,
+/// classifies locked-down prefixes case-insensitively on segment boundaries, and mints
+/// [`capabilities::CanonicalRoutePath`] (`RT2-04`, `RT2-36`).
+pub fn canonicalize_and_classify_route_path(
+    raw_path: &str,
+    locked_down_prefixes: &[&str],
+) -> Result<capabilities::CanonicalRoutePath, KernelErrorClass> {
+    let bytes = raw_path.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return Err(KernelErrorClass::OriginInvalid);
+    }
+
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7F || b.is_ascii_whitespace() || matches!(b, b'\\' | b';' | b'?' | b'#')
+        {
+            return Err(KernelErrorClass::OriginInvalid);
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(KernelErrorClass::OriginInvalid);
+            }
+            let Some(unreserved) = decode_unreserved_percent_byte(bytes[i + 1], bytes[i + 2]) else {
+                return Err(KernelErrorClass::OriginInvalid);
+            };
+            decoded.push(unreserved);
+            i += 3;
+        } else if b.is_ascii() {
+            decoded.push(b);
+            i += 1;
+        } else {
+            return Err(KernelErrorClass::OriginInvalid);
+        }
+    }
+
+    let Ok(canonical_path) = String::from_utf8(decoded) else {
+        return Err(KernelErrorClass::OriginInvalid);
+    };
+
+    // Reject empty segments (`//`) and dot-segments (`/.`, `/..`) after percent-decoding.
+    let mut first = true;
+    for seg in canonical_path.split('/') {
+        if first {
+            first = false;
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(KernelErrorClass::OriginInvalid);
+        }
+        if seg.is_empty() && canonical_path.len() > 1 {
+            // Allow a single trailing slash only? Reject `//` anywhere.
+            if canonical_path.contains("//") {
+                return Err(KernelErrorClass::OriginInvalid);
+            }
+        }
+    }
+
+    let lower_path = canonical_path.to_ascii_lowercase();
+    let mut is_locked_down = false;
+    for raw_prefix in locked_down_prefixes {
+        let norm_prefix = raw_prefix.trim_end_matches('/').to_ascii_lowercase();
+        if norm_prefix.is_empty() {
+            continue;
+        }
+        if lower_path == norm_prefix
+            || lower_path
+                .strip_prefix(&norm_prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            is_locked_down = true;
+            break;
+        }
+    }
+
+    Ok(capabilities::CanonicalRoutePath {
+        canonical_path,
+        is_locked_down,
+        _seal: (),
+    })
+}
+
+/// Input parameters for [`decide_x402_settlement`] (`RT2-11`, `RT2-34`, `RT2-37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X402SettlementDecisionInput {
+    pub checkout_hash: [u8; 32],
+    pub expected_checkout_hash: [u8; 32],
+    pub payee_destination_hash: [u8; 32],
+    pub allowed_payee_destination_hash: [u8; 32],
+    pub asset_and_network_hash: [u8; 32],
+    pub expected_asset_and_network_hash: [u8; 32],
+    pub amount_minor: u64,
+    pub expected_cart_total_minor: u64,
+    pub now_unix: u64,
+    pub expires_at_unix: u64,
+    pub signature_and_receipt_verified: bool,
+    pub already_replayed_or_settled_on_other_rail: bool,
+}
+
+const fn eq_bytes_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut i = 0;
+    while i < 32 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates `x402` settlement signature/receipt, cross-rail single-spend mutual exclusion, strict
+/// `now_unix < expires_at_unix` non-expiry, exact cart-amount parity, server-pinned payee
+/// destination parity, and CAIP-19/CAIP-2 asset/network parity before minting
+/// [`capabilities::AdmittedX402Settlement`] (`RT2-11`, `RT2-34`, `RT2-37`).
+pub const fn decide_x402_settlement(
+    input: X402SettlementDecisionInput,
+) -> Result<capabilities::AdmittedX402Settlement, KernelErrorClass> {
+    if !input.signature_and_receipt_verified {
+        return Err(KernelErrorClass::InvalidSignatureOrTyp);
+    }
+    if input.already_replayed_or_settled_on_other_rail {
+        return Err(KernelErrorClass::IdempotencyOrReplayConflict);
+    }
+    if let Err(e) = check_time_bounded_expiry(input.now_unix, input.expires_at_unix) {
+        return Err(e);
+    }
+    if input.amount_minor == 0
+        || input.expected_cart_total_minor == 0
+        || input.amount_minor != input.expected_cart_total_minor
+    {
+        return Err(KernelErrorClass::InvalidPaymentInstrument);
+    }
+    if !eq_bytes_32(&input.checkout_hash, &input.expected_checkout_hash) {
+        return Err(KernelErrorClass::InvalidSignatureOrTyp);
+    }
+    if !eq_bytes_32(
+        &input.payee_destination_hash,
+        &input.allowed_payee_destination_hash,
+    ) {
+        return Err(KernelErrorClass::InvalidPaymentInstrument);
+    }
+    if !eq_bytes_32(
+        &input.asset_and_network_hash,
+        &input.expected_asset_and_network_hash,
+    ) {
+        return Err(KernelErrorClass::CurrencyMismatch);
+    }
+
+    Ok(capabilities::AdmittedX402Settlement {
+        checkout_hash: input.checkout_hash,
+        payee_destination_hash: input.payee_destination_hash,
+        amount_minor: input.amount_minor,
+        settled_at_unix: input.now_unix,
+        expires_at_unix: input.expires_at_unix,
+        _seal: (),
+    })
+}
+
+/// Witness-typed variant of [`decide_a2a_completion`] that accepts an unforgeable
+/// [`capabilities::AdmittedX402Settlement`] witness instead of a raw `bool` flag (`RT2-34`).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_a2a_completion_with_witnesses(
+    task_id: String,
+    current_state: KernelA2aTaskLifecycle,
+    prior_security_locked: bool,
+    request_enables_security_extension: bool,
+    require_auth: bool,
+    has_verified_auth: bool,
+    target_tier: KernelSafetyTier,
+    ap2_settlement: Option<&capabilities::AdmittedAp2Settlement>,
+    x402_settlement: Option<&capabilities::AdmittedX402Settlement>,
+) -> Result<capabilities::AdmittedA2aCompletion, KernelErrorClass> {
+    if task_id.is_empty() {
+        return Err(KernelErrorClass::CanonicalIdInvalid);
+    }
+    let has_payment_witness = ap2_settlement.is_some() || x402_settlement.is_some();
+    let _ = step_a2a_lifecycle_and_latch(
+        current_state,
+        prior_security_locked,
+        KernelA2aTaskLifecycle::Completed,
+        request_enables_security_extension,
+        require_auth,
+        has_verified_auth,
+        target_tier,
+        has_payment_witness,
+    )?;
+
+    let checkout_hash = ap2_settlement
+        .map(|w| *w.checkout_hash())
+        .or_else(|| x402_settlement.map(|w| *w.checkout_hash()));
+    Ok(capabilities::AdmittedA2aCompletion {
+        task_id,
+        ap2_checkout_hash: checkout_hash,
+        _seal: (),
+    })
+}
+
 // ============================================================================
-// 7. Eight Bit-Precise Kani CBMC Proof Harnesses (§3.3(b), `RT-48`)
+// 7. Fifteen Bit-Precise Kani CBMC Proof Harnesses (§3.3(b), `RT-48`, `RT2-51`)
 // ============================================================================
 
 #[cfg(kani)]
@@ -478,14 +860,15 @@ mod kani_proofs {
     #[kani::proof]
     fn kani_a2a_terminal_and_ucp_latch_irreversible() {
         let state_idx: u8 = kani::any();
-        kani::assume(state_idx < 7);
+        kani::assume(state_idx < 8);
         let state = match state_idx {
             0 => KernelA2aTaskLifecycle::Submitted,
             1 => KernelA2aTaskLifecycle::Working,
             2 => KernelA2aTaskLifecycle::InputRequired,
-            3 => KernelA2aTaskLifecycle::Completed,
-            4 => KernelA2aTaskLifecycle::Failed,
-            5 => KernelA2aTaskLifecycle::Canceled,
+            3 => KernelA2aTaskLifecycle::AuthRequired,
+            4 => KernelA2aTaskLifecycle::Completed,
+            5 => KernelA2aTaskLifecycle::Failed,
+            6 => KernelA2aTaskLifecycle::Canceled,
             _ => KernelA2aTaskLifecycle::Rejected,
         };
         let prior_locked: bool = kani::any();
@@ -588,6 +971,299 @@ mod kani_proofs {
                 }
                 assert!(is_valid_strict_lowercase_id_bytes(&folded_once));
             }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_decide_ap2_settlement_soundness() {
+        let checkout_hash = [0x11_u8; 32];
+        let sigs_ok: bool = kani::any();
+        let intent_max: u64 = kani::any();
+        let cart_total: u64 = kani::any();
+        let rolling: u64 = kani::any();
+        let max_tx: u64 = kani::any();
+        let max_win: u64 = kani::any();
+        let taint: bool = kani::any();
+        let hitl: bool = kani::any();
+
+        let res = decide_ap2_settlement(
+            checkout_hash,
+            sigs_ok,
+            intent_max,
+            cart_total,
+            rolling,
+            max_tx,
+            max_win,
+            taint,
+            hitl,
+        );
+        if let Ok(w) = res {
+            assert!(sigs_ok);
+            assert!(cart_total <= intent_max);
+            assert!(!taint || hitl);
+            assert_eq!(
+                w.rolling_hnp_after_minor() as u128,
+                (rolling as u128) + (cart_total as u128)
+            );
+            if !hitl {
+                assert!(cart_total > 0 && cart_total <= max_tx);
+                assert!(w.rolling_hnp_after_minor() <= max_win);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_decide_negotiation_move_soundness() {
+        let current_round: u32 = kani::any();
+        let proposal_round: u32 = kani::any();
+        let max_rounds: u32 = kani::any();
+        kani::assume(current_round < 6 && proposal_round <= 8 && max_rounds <= 8);
+
+        let list_unit: u64 = kani::any();
+        let net_unit: u64 = kani::any();
+        let qty: u64 = kani::any();
+        let tax: u64 = kani::any();
+        let discount_bps: u16 = kani::any();
+        let init_cap: u16 = kani::any();
+        let decay_bps: u16 = kani::any();
+        let cost: u64 = kani::any();
+        let min_margin_bps: u16 = kani::any();
+        let buyer_max: u64 = kani::any();
+        let seller_min: u64 = kani::any();
+
+        let policy = KernelDoaPolicy {
+            max_autonomous_discount_bps: 500,
+            max_sales_manager_discount_bps: 1_500,
+            max_director_discount_bps: 2_500,
+            max_cfo_discount_bps: 4_000,
+            max_autonomous_deal_minor: 50_000,
+            max_sales_manager_deal_minor: 200_000,
+            max_director_deal_minor: 800_000,
+            max_cfo_deal_minor: 5_000_000,
+        };
+
+        let res = decide_negotiation_move(
+            current_round,
+            proposal_round,
+            max_rounds,
+            list_unit,
+            net_unit,
+            qty,
+            tax,
+            discount_bps,
+            init_cap,
+            decay_bps,
+            Some((cost, min_margin_bps)),
+            Some(buyer_max),
+            Some(seller_min),
+            &policy,
+        );
+        if let Ok(mv) = res {
+            assert_eq!(mv.round(), current_round + 1);
+            assert!(qty > 0);
+            assert!(proposal_round <= max_rounds);
+            assert!(net_unit >= seller_min);
+            assert!(!matches!(mv.doa_tier(), KernelDoaTier::RejectedExceedsCap));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_decide_bilateral_deal_strict_expiry() {
+        let hash = [0x22_u8; 32];
+        let sigs_ok: bool = kani::any();
+        let distinct_roles: bool = kani::any();
+        let offer_round: u32 = kani::any();
+        let accept_round: u32 = kani::any();
+        let params_eq: bool = kani::any();
+        let offer_exp: u64 = kani::any();
+        let accept_exp: u64 = kani::any();
+        let now_unix: u64 = kani::any();
+        let already_spent: bool = kani::any();
+
+        let res = decide_bilateral_deal_compilation(
+            hash,
+            sigs_ok,
+            distinct_roles,
+            offer_round,
+            accept_round,
+            params_eq,
+            offer_exp,
+            accept_exp,
+            now_unix,
+            already_spent,
+        );
+        if now_unix >= offer_exp || now_unix >= accept_exp {
+            assert!(res.is_err());
+        }
+        if let Ok(deal) = res {
+            assert!(sigs_ok && distinct_roles && params_eq && !already_spent);
+            assert!(offer_round > 0 && accept_round == offer_round + 1);
+            assert!(now_unix < offer_exp && now_unix < accept_exp);
+            assert_eq!(deal.accepted_proposal_hash(), &hash);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_decide_x402_settlement_parity_and_expiry() {
+        let h1 = [kani::any::<u8>(); 32];
+        let h2 = [kani::any::<u8>(); 32];
+        let p1 = [kani::any::<u8>(); 32];
+        let p2 = [kani::any::<u8>(); 32];
+        let a1 = [kani::any::<u8>(); 32];
+        let a2 = [kani::any::<u8>(); 32];
+        let amount: u64 = kani::any();
+        let expected_amount: u64 = kani::any();
+        let now_unix: u64 = kani::any();
+        let expires_at_unix: u64 = kani::any();
+        let sig_ok: bool = kani::any();
+        let replayed: bool = kani::any();
+
+        let res = decide_x402_settlement(X402SettlementDecisionInput {
+            checkout_hash: h1,
+            expected_checkout_hash: h2,
+            payee_destination_hash: p1,
+            allowed_payee_destination_hash: p2,
+            asset_and_network_hash: a1,
+            expected_asset_and_network_hash: a2,
+            amount_minor: amount,
+            expected_cart_total_minor: expected_amount,
+            now_unix,
+            expires_at_unix,
+            signature_and_receipt_verified: sig_ok,
+            already_replayed_or_settled_on_other_rail: replayed,
+        });
+        if now_unix >= expires_at_unix || amount == 0 || amount != expected_amount || replayed {
+            assert!(res.is_err());
+        }
+        if let Ok(w) = res {
+            assert!(sig_ok && !replayed);
+            assert!(now_unix < expires_at_unix);
+            assert_eq!(w.amount_minor(), expected_amount);
+            assert_eq!(w.checkout_hash(), &h2);
+            assert_eq!(w.payee_destination_hash(), &p2);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_hnp_three_tier_structuring_non_bypass() {
+        let input = ThreeTierHnpBudgetInput {
+            tx_amount_minor: kani::any(),
+            tier1_rolling_spent_minor: kani::any(),
+            tier1_max_per_tx_minor: kani::any(),
+            tier1_max_rolling_window_minor: kani::any(),
+            tx_amount_micro_usd: kani::any(),
+            tier2_agent_rolling_micro_usd: kani::any(),
+            tier2_agent_max_per_tx_micro_usd: kani::any(),
+            tier2_agent_max_rolling_micro_usd: kani::any(),
+            tier3_company_rolling_micro_usd: kani::any(),
+            tier3_company_max_per_tx_micro_usd: kani::any(),
+            tier3_company_max_rolling_micro_usd: kani::any(),
+        };
+
+        let res = check_hnp_three_tier_budget(input);
+        if let Ok(after) = res {
+            assert!(input.tx_amount_minor > 0 && input.tx_amount_micro_usd > 0);
+            assert_eq!(
+                after.tier1_after_minor as u128,
+                (input.tier1_rolling_spent_minor as u128) + (input.tx_amount_minor as u128)
+            );
+            assert_eq!(
+                after.tier2_agent_after_micro_usd as u128,
+                (input.tier2_agent_rolling_micro_usd as u128)
+                    + (input.tx_amount_micro_usd as u128)
+            );
+            assert_eq!(
+                after.tier3_company_after_micro_usd as u128,
+                (input.tier3_company_rolling_micro_usd as u128)
+                    + (input.tx_amount_micro_usd as u128)
+            );
+            assert!(after.tier1_after_minor <= input.tier1_max_rolling_window_minor);
+            assert!(after.tier2_agent_after_micro_usd <= input.tier2_agent_max_rolling_micro_usd);
+            assert!(
+                after.tier3_company_after_micro_usd <= input.tier3_company_max_rolling_micro_usd
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn kani_net_terms_credit_exposure_conservation() {
+        let input = NetTermsCreditExposureInput {
+            has_negotiated_terms: kani::any(),
+            payment_net_days: kani::any(),
+            max_allowed_net_days: kani::any(),
+            order_amount_micro_usd: kani::any(),
+            pair_open_credit_micro_usd: kani::any(),
+            global_open_credit_micro_usd: kani::any(),
+            policy_max_open_credit_micro_usd: kani::any(),
+            trailing_90d_paid_upfront_micro_usd: kani::any(),
+            credit_multiplier_bps: kani::any(),
+        };
+
+        let res = check_net_terms_credit_exposure(input);
+        if !input.has_negotiated_terms
+            || input.payment_net_days == 0
+            || input.payment_net_days > input.max_allowed_net_days
+            || input.order_amount_micro_usd == 0
+        {
+            assert!(res.is_err());
+        }
+        if let Ok(after) = res {
+            assert_eq!(
+                after.pair_after_micro_usd as u128,
+                (input.pair_open_credit_micro_usd as u128) + (input.order_amount_micro_usd as u128)
+            );
+            assert_eq!(
+                after.global_after_micro_usd as u128,
+                (input.global_open_credit_micro_usd as u128)
+                    + (input.order_amount_micro_usd as u128)
+            );
+            assert!(after.effective_credit_cap_micro_usd <= input.policy_max_open_credit_micro_usd);
+            assert!(after.pair_after_micro_usd <= after.effective_credit_cap_micro_usd);
+            assert!(after.global_after_micro_usd <= after.effective_credit_cap_micro_usd);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_owasp_guard_and_route_percent_decode_soundness() {
+        let halted: bool = kani::any();
+        let forbidden: bool = kani::any();
+        let quarantined: bool = kani::any();
+        let saturated: bool = kani::any();
+        let circuit_open: bool = kani::any();
+        let rate_count: u32 = kani::any();
+        let rate_limit: u32 = kani::any();
+        let failures: u32 = kani::any();
+        let max_failures: u32 = kani::any();
+
+        let guard = check_owasp_guard_monotone(
+            halted,
+            forbidden,
+            quarantined,
+            saturated,
+            circuit_open,
+            rate_count,
+            rate_limit,
+            failures,
+            max_failures,
+        );
+        if halted || forbidden || quarantined || saturated || circuit_open || rate_limit == 0 {
+            assert!(guard.is_err());
+        }
+        if let Ok(rem) = guard {
+            assert!(rate_count < rate_limit);
+            assert_eq!(rem, rate_limit - rate_count - 1);
+            if max_failures > 0 {
+                assert!(failures < max_failures);
+            }
+        }
+
+        // Exhaustively verify RFC 3986 unreserved percent-decoding over all 256^2 byte pairs.
+        let hi: u8 = kani::any();
+        let lo: u8 = kani::any();
+        if let Some(decoded) = decode_unreserved_percent_byte(hi, lo) {
+            assert!(decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~'));
+            assert!(!matches!(decoded, b'/' | b'\\' | b';' | b'?' | b'#' | b'%'));
         }
     }
 }
