@@ -1314,7 +1314,9 @@ pub fn discover_loopback_page_targets(
         buf
     };
 
-    let targets: Vec<CdpTargetInfo> = serde_json::from_slice(&body)
+    let raw_list_val = crate::jcs::parse_strict_ijson_slice(&body, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid /json/list payload: {e}")))?;
+    let targets: Vec<CdpTargetInfo> = serde_json::from_value(raw_list_val)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid /json/list payload: {e}")))?;
 
     Ok(targets
@@ -2055,8 +2057,9 @@ impl LoopbackCdpClient {
                 }
 
                 let payload_len = payload.len();
-                let msg: Value = serde_json::from_slice(&payload)
-                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                let msg: Value =
+                    crate::jcs::parse_strict_ijson_slice(&payload, crate::jcs::MAX_JCS_DEPTH)
+                        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
                 if msg.get("id").and_then(Value::as_u64) != Some(id) {
                     if msg.get("id").is_none() && msg.get("method").is_some() {
@@ -2163,7 +2166,8 @@ impl LoopbackCdpClient {
                     "CDP Runtime.evaluate did not return a JSON string value".to_string(),
                 )
             })?;
-        serde_json::from_str(raw_str).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))
+        crate::jcs::parse_strict_ijson(raw_str, crate::jcs::MAX_JCS_DEPTH)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))
     }
 
     /// Executes `Runtime.evaluate` with `awaitPromise: true, returnByValue: true` (automatically
@@ -2219,7 +2223,8 @@ impl LoopbackCdpClient {
             match self.read_next_ws_message_until(frame_deadline) {
                 Ok((0x1, payload)) => {
                     let payload_len = payload.len();
-                    match serde_json::from_slice::<Value>(&payload) {
+                    match crate::jcs::parse_strict_ijson_slice(&payload, crate::jcs::MAX_JCS_DEPTH)
+                    {
                         Ok(msg) => {
                             if msg.get("id").is_none()
                                 && msg.get("method").is_some()
@@ -2584,8 +2589,9 @@ impl LoopbackCdpClient {
             match frame_res {
                 Ok((0x1, payload)) => {
                     let payload_len = payload.len();
-                    let msg: Value = serde_json::from_slice(&payload)
-                        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                    let msg: Value =
+                        crate::jcs::parse_strict_ijson_slice(&payload, crate::jcs::MAX_JCS_DEPTH)
+                            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
                     if msg.get("id").is_none() && msg.get("method").is_some() {
                         self.push_pending_event_with_size(payload_len, msg)?;
                     }
@@ -2623,10 +2629,19 @@ impl LoopbackCdpClient {
                 let raw_out = params.get("output");
                 let (navigation_triggered, result) = match raw_out {
                     None | Some(Value::Null) => (true, Value::Null),
-                    Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
-                        Ok(parsed) => (parsed.is_null(), parsed),
-                        Err(_) => (false, Value::String(s.clone())),
-                    },
+                    Some(Value::String(s)) => {
+                        let trimmed_s = s.trim();
+                        if trimmed_s.starts_with(['{', '['])
+                            || serde_json::from_str::<Value>(s).is_ok()
+                        {
+                            let parsed =
+                                crate::jcs::parse_strict_ijson(s, crate::jcs::MAX_JCS_DEPTH)
+                                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                            (parsed.is_null(), parsed)
+                        } else {
+                            (false, Value::String(s.clone()))
+                        }
+                    }
                     Some(other) => (false, other.clone()),
                 };
                 Ok(CdpToolExecutionResult {

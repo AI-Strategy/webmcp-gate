@@ -95,11 +95,11 @@ use crate::unicode_guard::{
     canonicalize_for_security_scan, is_any_control_char, is_disallowed_control_char,
     is_invisible_or_bidi_char,
 };
-use crate::verified_kernel::capabilities::CompiledBilateralDeal;
+use crate::verified_kernel::capabilities::{CompiledBilateralDeal, ValidatedNegotiationMove};
 use crate::verified_kernel::{
     KernelDoaPolicy, KernelDoaTier, classify_gross_doa_tier, compute_calibrated_cart_totals,
     compute_gross_deal_minor, concession_cap_for_round_1indexed, decide_bilateral_deal_compilation,
-    min_allowed_net_unit_price_gaap, realized_gaap_margin_bps,
+    decide_negotiation_move, min_allowed_net_unit_price_gaap, realized_gaap_margin_bps,
 };
 use crate::yaml_safe::GovernanceYamlRules;
 
@@ -4641,8 +4641,21 @@ impl NegotiationArbiter {
 
         // 5. Business governance & sales procedures evaluation (recomputed digest, tax corridor,
         //    GAAP margin floor, volume tier, conjunctive Give-Get, Seller warranty cap, and
-        //    gross-list DoA, `RT-23`, `RT-24`, `RT-28`, `RT-41`, `RT-42`).
+        //    gross-list DoA, `RT-23`, `RT-24`, `RT-28`, `RT-41`, `RT-42`), paired with the
+        //    unforgeable `verified_kernel::decide_negotiation_move` witness (`SOTA-01`).
         let gov = self.evaluate_arbiter_governance(&advisor_move.proposed_parameters)?;
+        let move_witness =
+            self.mint_negotiation_move_witness(session, advisor_move, next_round, max_rounds)?;
+
+        let expected_kernel_doa = match gov.required_tier {
+            DoaApprovalTier::Autonomous => KernelDoaTier::Autonomous,
+            DoaApprovalTier::SalesManager => KernelDoaTier::SalesManager,
+            DoaApprovalTier::Director => KernelDoaTier::Director,
+            DoaApprovalTier::CfoOrVpFinance => KernelDoaTier::CfoOrVpFinance,
+        };
+        if move_witness.doa_tier() != expected_kernel_doa || move_witness.round() != next_round {
+            return Err(opaque_envelope_violation());
+        }
 
         if gov.required_tier.requires_hitl() {
             let params_hash = jcs_sha256_hex(&advisor_move.proposed_parameters)?;
@@ -4689,11 +4702,11 @@ impl NegotiationArbiter {
             });
         }
 
-        // 6. Hash-chained Ed25519 detached JWS signing.
+        // 6. Hash-chained Ed25519 detached JWS signing gated on `ValidatedNegotiationMove` (`SOTA-01`).
         let proposal = self.sign_validated_move_proposal(
             session,
             advisor_move,
-            next_round,
+            move_witness,
             clean_rationale,
             gov.policy_jcs_blake3,
             signer,
@@ -4703,17 +4716,55 @@ impl NegotiationArbiter {
         Ok(NegotiationDecision::SignedProposal(proposal))
     }
 
+    fn mint_negotiation_move_witness(
+        &self,
+        session: &NegotiationSession,
+        advisor_move: &GeminiAdvisorMove,
+        next_round: u32,
+        max_rounds: u32,
+    ) -> Result<ValidatedNegotiationMove, WebMcpGateError> {
+        let (buyer_max_total_minor, seller_min_unit_price_minor) =
+            match self.batna.verified_reservation_limit()? {
+                ReservationLimit::BuyerMaxTotalMinor(v) => (Some(v.get()), None),
+                ReservationLimit::SellerMinUnitPriceMinor(v) => (None, Some(v.get())),
+            };
+        let kernel_doa_policy = self.governance_policy.kernel_doa_policy();
+        decide_negotiation_move(
+            session.current_round,
+            next_round,
+            max_rounds,
+            advisor_move.proposed_parameters.list_unit_price_minor,
+            advisor_move.proposed_parameters.net_unit_price_minor,
+            advisor_move.proposed_parameters.quantity,
+            advisor_move.proposed_parameters.tax_minor,
+            advisor_move.proposed_parameters.discount_bps,
+            self.governance_policy.cfo_approval_discount_bps,
+            0,
+            Some((
+                self.governance_policy
+                    .gross_margin_floor
+                    .unit_cost_basis_minor,
+                self.governance_policy.gross_margin_floor.min_margin_bps,
+            )),
+            buyer_max_total_minor,
+            seller_min_unit_price_minor,
+            &kernel_doa_policy,
+        )
+        .map_err(|_| opaque_envelope_violation())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sign_validated_move_proposal(
         &self,
         session: &NegotiationSession,
         advisor_move: &GeminiAdvisorMove,
-        next_round: u32,
+        move_witness: ValidatedNegotiationMove,
         clean_rationale: String,
         governance_policy_hash: String,
         signer: &Ed25519Identity,
         now_unix: u64,
     ) -> Result<NegotiationProposal, WebMcpGateError> {
+        let next_round = move_witness.round();
         if session.proposal_ttl_secs == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "NegotiationSession proposal_ttl_secs must be >= 1".to_string(),
@@ -4874,10 +4925,16 @@ impl NegotiationArbiter {
             &advisor_move.rationale,
             active_clf,
         )?;
-        let proposal = self.sign_validated_move_proposal(
+        let move_witness = self.mint_negotiation_move_witness(
             session,
             advisor_move,
             next_round,
+            self.effective_max_rounds(),
+        )?;
+        let proposal = self.sign_validated_move_proposal(
+            session,
+            advisor_move,
+            move_witness,
             clean_rationale,
             gov.policy_jcs_blake3,
             agent_signer,

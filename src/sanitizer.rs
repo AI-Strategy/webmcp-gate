@@ -248,6 +248,11 @@ impl SpotlightingNonce {
         Self::generate()
     }
 
+    /// Mints a fresh 128-bit cryptographic [`SpotlightingNonce`] from the OS CSPRNG (`SOTA-02`).
+    pub fn from_csprng() -> Result<Self, WebMcpGateError> {
+        Self::generate()
+    }
+
     /// Constructs a [`SpotlightingNonce`] from 16 raw entropy bytes.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
@@ -4850,6 +4855,49 @@ pub fn sanitize_webmcp_output(
         policy.max_output_chars,
         policy.oversize_output_reject,
         None,
+    )
+}
+
+/// Nonce-aware, policy-governed WebMCP output sanitizer (`SOTA-01`, `SOTA-02`, `RT-09`, `RT-32`).
+///
+/// When `nonce` is `Some(n)` and `spotlighting` is nonce-compatible (`XmlDelimiter`,
+/// `NonceXmlDelimiter`, `Base64`, `Datamarked`, or `AdaptiveBase64Nonce`), wraps untrusted outputs
+/// in `<untrusted_webmcp_data_{nonce_32hex} ...>` and mints the verified kernel
+/// [`capabilities::SanitizedOutputEnvelope`] witness.
+pub fn sanitize_and_scrub_tool_output_with_nonce(
+    origin: &str,
+    tool_name: &str,
+    raw_output: &str,
+    untrusted_content_hint: bool,
+    spotlighting: SpotlightingMode,
+    policy: &WebMcpGatePolicy,
+    nonce: Option<&SpotlightingNonce>,
+) -> Result<SanitizedToolOutput, WebMcpGateError> {
+    if let Some(n) = nonce
+        && !matches!(spotlighting, SpotlightingMode::LegacyStaticXml)
+    {
+        return sanitize_output_with_nonce_envelope(
+            origin,
+            tool_name,
+            raw_output,
+            None,
+            untrusted_content_hint,
+            policy,
+            n,
+            spotlighting,
+        )
+        .map(|(sanitized, _envelope)| sanitized);
+    }
+    sanitize_output_pipeline_with_nonce(
+        origin,
+        tool_name,
+        raw_output,
+        None,
+        untrusted_content_hint,
+        spotlighting,
+        policy.max_output_chars,
+        policy.oversize_output_reject,
+        nonce,
     )
 }
 

@@ -4225,14 +4225,80 @@ fn serialize_task_view_jsonrpc(id: Value, found: &A2aTask, params: &Value) -> Va
     jsonrpc_ok(id, &view)
 }
 
+/// Parses and validates a raw JSON string strictly via RFC 7493 [`crate::jcs::parse_strict_ijson`]
+/// (`depth <= 32`, zero duplicate keys, zero NUL keys, `±(2^53 - 1)` safe integers, `SOTA-05`)
+/// before dispatching to [`handle_a2a_jsonrpc_with_context`].
+pub fn handle_a2a_jsonrpc_str_with_context(
+    raw_json: &str,
+    store: &mut A2aTaskStore,
+    ctx: &mut A2aExecutionContext<'_>,
+) -> Value {
+    let req = match crate::jcs::parse_strict_ijson(raw_json, crate::jcs::MAX_JCS_DEPTH) {
+        Ok(v) => v,
+        Err(e) => {
+            return jsonrpc_err(
+                Value::Null,
+                -32700,
+                &format!("RFC 7493 strict I-JSON parse error: {e}"),
+            );
+        }
+    };
+    if !req.is_object() {
+        return jsonrpc_err(
+            Value::Null,
+            JSONRPC_INVALID_REQUEST,
+            "JSON-RPC 2.0 request must be a JSON object",
+        );
+    }
+    handle_a2a_jsonrpc_with_context(&req, store, ctx)
+}
+
+/// Parses and validates a raw JSON string strictly via RFC 7493 [`crate::jcs::parse_strict_ijson`]
+/// (`depth <= 32`, zero duplicate keys, zero NUL keys, `±(2^53 - 1)` safe integers, `SOTA-05`)
+/// before dispatching to [`handle_a2a_jsonrpc`].
+pub fn handle_a2a_jsonrpc_str(raw_json: &str, store: &mut A2aTaskStore) -> Value {
+    let req = match crate::jcs::parse_strict_ijson(raw_json, crate::jcs::MAX_JCS_DEPTH) {
+        Ok(v) => v,
+        Err(e) => {
+            return jsonrpc_err(
+                Value::Null,
+                -32700,
+                &format!("RFC 7493 strict I-JSON parse error: {e}"),
+            );
+        }
+    };
+    if !req.is_object() {
+        return jsonrpc_err(
+            Value::Null,
+            JSONRPC_INVALID_REQUEST,
+            "JSON-RPC 2.0 request must be a JSON object",
+        );
+    }
+    handle_a2a_jsonrpc(&req, store)
+}
+
 /// Processes a Google A2A v1.0 JSON-RPC 2.0 request against `store` with full cryptographic
-/// [`A2aExecutionContext`] verification (`RT-01`, `RT-02`, `RT-16`, `RT-17`, `RT-35`..`RT-38`).
+/// [`A2aExecutionContext`] verification (`RT-01`, `RT-02`, `RT-16`, `RT-17`, `RT-35`..`RT-38`, `SOTA-05`).
 pub fn handle_a2a_jsonrpc_with_context(
     req: &Value,
     store: &mut A2aTaskStore,
     ctx: &mut A2aExecutionContext<'_>,
 ) -> Value {
+    if !req.is_object() {
+        return jsonrpc_err(
+            Value::Null,
+            JSONRPC_INVALID_REQUEST,
+            "JSON-RPC 2.0 request must be a JSON object",
+        );
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
+    if let Err(e) = crate::jcs::validate_strict_ijson_value(req, crate::jcs::MAX_JCS_DEPTH) {
+        return jsonrpc_err(
+            id,
+            JSONRPC_INVALID_REQUEST,
+            &format!("RFC 7493 I-JSON ingress violation: {e}"),
+        );
+    }
     if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return jsonrpc_err(
             id,
@@ -4646,7 +4712,21 @@ pub fn handle_a2a_jsonrpc_with_context(
 /// unverified mandates, tickets, or tokens. Use [`handle_a2a_jsonrpc_with_context`] for verified
 /// AP2/HITL/DPoP/x402 settlement.
 pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
+    if !req.is_object() {
+        return jsonrpc_err(
+            Value::Null,
+            JSONRPC_INVALID_REQUEST,
+            "JSON-RPC 2.0 request must be a JSON object",
+        );
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
+    if let Err(e) = crate::jcs::validate_strict_ijson_value(req, crate::jcs::MAX_JCS_DEPTH) {
+        return jsonrpc_err(
+            id,
+            JSONRPC_INVALID_REQUEST,
+            &format!("RFC 7493 I-JSON ingress violation: {e}"),
+        );
+    }
     if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return jsonrpc_err(
             id,

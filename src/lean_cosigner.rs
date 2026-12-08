@@ -97,6 +97,82 @@ pub fn cosign_threshold_minor_from_env() -> Result<u64, WebMcpGateError> {
     })
 }
 
+/// Reads an optional 64-hex SHA-256 oracle binary pin from `WEBMCP_GATE_LEAN_ORACLE_SHA256`
+/// (or `WEBMCP_LEAN_ORACLE_SHA256`), failing closed on non-UTF-8 or malformed hex (`SOTA-01`).
+pub fn oracle_sha256_pin_from_env() -> Result<Option<CanonicalHex64>, WebMcpGateError> {
+    let os_val = std::env::var_os("WEBMCP_GATE_LEAN_ORACLE_SHA256")
+        .or_else(|| std::env::var_os("WEBMCP_LEAN_ORACLE_SHA256"));
+    let Some(val) = os_val else {
+        return Ok(None);
+    };
+    let raw = val.into_string().map_err(|_| {
+        WebMcpGateError::LeanCosignerError(
+            "WEBMCP_GATE_LEAN_ORACLE_SHA256 contains invalid UTF-8".to_string(),
+        )
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    CanonicalHex64::parse(trimmed).map(Some).map_err(|e| {
+        WebMcpGateError::LeanCosignerError(format!(
+            "invalid WEBMCP_GATE_LEAN_ORACLE_SHA256 '{trimmed}': {e}"
+        ))
+    })
+}
+
+/// Resolves the explicit Lean 4 `webmcp-spec-oracle` binary path from `WEBMCP_GATE_LEAN_ORACLE_BIN`
+/// (or `WEBMCP_LEAN_ORACLE_BIN`), or probes portable sibling/workspace build locations without
+/// `PATH` lookup (`SOTA-01`, `RT-15`).
+pub fn oracle_binary_path_from_env() -> Result<(Option<PathBuf>, bool), WebMcpGateError> {
+    let explicit_os = std::env::var_os("WEBMCP_GATE_LEAN_ORACLE_BIN")
+        .or_else(|| std::env::var_os("WEBMCP_LEAN_ORACLE_BIN"));
+    if let Some(val) = explicit_os {
+        let raw = val.into_string().map_err(|_| {
+            WebMcpGateError::LeanCosignerError(
+                "WEBMCP_GATE_LEAN_ORACLE_BIN contains invalid UTF-8".to_string(),
+            )
+        })?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok((Some(PathBuf::from(trimmed)), true));
+        }
+    }
+
+    let bin_name = if cfg!(windows) {
+        "webmcp-spec-oracle.exe"
+    } else {
+        "webmcp-spec-oracle"
+    };
+    if let Ok(curr_exe) = std::env::current_exe()
+        && let Some(exe_dir) = curr_exe.parent()
+    {
+        let sibling = exe_dir.join(bin_name);
+        if sibling.is_file() {
+            return Ok((Some(sibling), false));
+        }
+    }
+    let rel_lake = Path::new("proofs")
+        .join(".lake")
+        .join("build")
+        .join("bin")
+        .join(bin_name);
+    if rel_lake.is_file() {
+        return Ok((Some(rel_lake), false));
+    }
+    Ok((None, false))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvCosignerCacheKey {
+    mode: LeanCosignerMode,
+    threshold_minor: u64,
+    binary_path: Option<PathBuf>,
+    sha256_pin: Option<CanonicalHex64>,
+}
+
+static WARM_ENV_COSIGNER: Mutex<Option<(EnvCosignerCacheKey, LeanSpecSidecar)>> = Mutex::new(None);
+
 /// Zero-filled 64-hex placeholder digest matching `WebMcpKernel.OracleMain.zeroDigestHex` on
 /// Wave 0 `health` and `types_probe` requests.
 pub const ZERO_DECISION_DIGEST_HEX: &str =
@@ -784,6 +860,112 @@ impl LeanSpecSidecar {
                 stdout: BufReader::new(stdout),
             })),
         })
+    }
+
+    /// Constructs a [`LeanSpecSidecar`] according to `WEBMCP_GATE_LEAN_COSIGNER_MODE` (`off`,
+    /// `shadow_log`, or `enforce_high_value`), `WEBMCP_GATE_COSIGN_THRESHOLD_MINOR`,
+    /// `WEBMCP_GATE_LEAN_ORACLE_BIN`, and `WEBMCP_GATE_LEAN_ORACLE_SHA256` (`SOTA-01`):
+    /// - In default [`LeanCosignerMode::Off`], returns [`Self::disabled`] with zero filesystem or
+    ///   subprocess overhead.
+    /// - In [`LeanCosignerMode::EnforceHighValue`], verifies the pinned `webmcp-spec-oracle`
+    ///   binary (failing closed on missing binary, symlink, bare `PATH` name, or SHA-256 mismatch)
+    ///   and spawns `--batch-jsonl`.
+    /// - In [`LeanCosignerMode::ShadowLog`], spawns verified `--batch-jsonl` when available (still
+    ///   failing closed if an explicit binary or SHA-256 pin was configured and failed verification)
+    ///   or falls back to unattached shadow mode when unconfigured.
+    pub fn from_env() -> Result<Self, WebMcpGateError> {
+        let mode = LeanCosignerMode::from_env()?;
+        if mode == LeanCosignerMode::Off {
+            return Ok(Self::disabled());
+        }
+        let threshold_minor = cosign_threshold_minor_from_env()?;
+        let expected_sha256 = oracle_sha256_pin_from_env()?;
+        let (resolved_bin, explicit_bin) = oracle_binary_path_from_env()?;
+
+        match (mode, resolved_bin) {
+            (LeanCosignerMode::EnforceHighValue, Some(bin_path)) => {
+                Self::spawn_verified(bin_path, expected_sha256.as_ref(), mode, threshold_minor)
+            }
+            (LeanCosignerMode::EnforceHighValue, None) => Err(WebMcpGateError::LeanCosignerError(
+                "WEBMCP_GATE_LEAN_COSIGNER_MODE=enforce_high_value requires webmcp-spec-oracle binary (set WEBMCP_GATE_LEAN_ORACLE_BIN)"
+                    .to_string(),
+            )),
+            (LeanCosignerMode::ShadowLog, Some(bin_path)) => {
+                match Self::spawn_verified(
+                    bin_path,
+                    expected_sha256.as_ref(),
+                    mode,
+                    threshold_minor,
+                ) {
+                    Ok(sidecar) => Ok(sidecar),
+                    Err(e) if explicit_bin || expected_sha256.is_some() => Err(e),
+                    Err(_) => Ok(Self::unattached(mode, threshold_minor)),
+                }
+            }
+            (LeanCosignerMode::ShadowLog, None) => {
+                if expected_sha256.is_some() {
+                    return Err(WebMcpGateError::LeanCosignerError(
+                        "WEBMCP_GATE_LEAN_ORACLE_SHA256 is set without an available webmcp-spec-oracle binary"
+                            .to_string(),
+                    ));
+                }
+                Ok(Self::unattached(mode, threshold_minor))
+            }
+            (LeanCosignerMode::Off, _) => Ok(Self::disabled()),
+        }
+    }
+
+    /// Validates environment configuration (`WEBMCP_GATE_LEAN_COSIGNER_MODE`, threshold, binary,
+    /// and SHA-256 pin) and warms the process-wide `--batch-jsonl` co-signer pipe when enabled (`SOTA-01`).
+    pub fn ensure_warm_from_env() -> Result<LeanCosignerMode, WebMcpGateError> {
+        let mode = LeanCosignerMode::from_env()?;
+        if mode == LeanCosignerMode::Off {
+            return Ok(LeanCosignerMode::Off);
+        }
+        let threshold_minor = cosign_threshold_minor_from_env()?;
+        let sha256_pin = oracle_sha256_pin_from_env()?;
+        let (binary_path, _) = oracle_binary_path_from_env()?;
+        let key = EnvCosignerCacheKey {
+            mode,
+            threshold_minor,
+            binary_path,
+            sha256_pin,
+        };
+        let mut guard = WARM_ENV_COSIGNER.lock().map_err(|_| {
+            WebMcpGateError::LeanCosignerError("WARM_ENV_COSIGNER mutex poisoned".to_string())
+        })?;
+        let needs_respawn = match guard.as_ref() {
+            Some((cached_key, _)) => cached_key != &key,
+            None => true,
+        };
+        if needs_respawn {
+            let sidecar = Self::from_env()?;
+            *guard = Some((key, sidecar));
+        }
+        Ok(mode)
+    }
+
+    /// Co-evaluates `req` against the pure Rust verified kernel and, when
+    /// `WEBMCP_GATE_LEAN_COSIGNER_MODE` is active in the environment, the warm verified
+    /// `webmcp-spec-oracle --batch-jsonl` sidecar (`SOTA-01`).
+    pub fn co_evaluate_from_env(
+        req: &KernelOracleRequest,
+        deal_amount_minor: u64,
+    ) -> Result<KernelOracleResponse, WebMcpGateError> {
+        let mode = LeanCosignerMode::from_env()?;
+        if mode == LeanCosignerMode::Off {
+            return Ok(evaluate_rust_kernel_oracle_request(req));
+        }
+        let _ = Self::ensure_warm_from_env()?;
+        let guard = WARM_ENV_COSIGNER.lock().map_err(|_| {
+            WebMcpGateError::LeanCosignerError("WARM_ENV_COSIGNER mutex poisoned".to_string())
+        })?;
+        let Some((_, ref sidecar)) = *guard else {
+            return Err(WebMcpGateError::LeanCosignerError(
+                "warm LeanSpecSidecar failed to initialize".to_string(),
+            ));
+        };
+        sidecar.co_evaluate(req, deal_amount_minor)
     }
 
     #[must_use]

@@ -577,7 +577,11 @@ pub fn verify_detached_jws<T: Serialize + ?Sized>(
     }
 
     let header_bytes = base64url_decode(b64_header)?;
-    let header: JwsHeader = serde_json::from_slice(&header_bytes).map_err(|e| {
+    let header_val = crate::jcs::parse_strict_ijson_slice(&header_bytes, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| {
+            WebMcpGateError::AttestationError(format!("invalid detached JWS header JSON: {e}"))
+        })?;
+    let header: JwsHeader = serde_json::from_value(header_val).map_err(|e| {
         WebMcpGateError::AttestationError(format!("invalid detached JWS header JSON: {e}"))
     })?;
     if header.alg != "EdDSA" {
@@ -1969,7 +1973,11 @@ pub fn verify_dpop_proof(
 
     let hdr_bytes = base64url_decode(b64_hdr)
         .map_err(|e| WebMcpGateError::DpopVerificationFailed(format!("header base64url: {e}")))?;
-    let header: DpopJwsHeader = serde_json::from_slice(&hdr_bytes).map_err(|e| {
+    let hdr_val = crate::jcs::parse_strict_ijson_slice(&hdr_bytes, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| {
+            WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP header JSON: {e}"))
+        })?;
+    let header: DpopJwsHeader = serde_json::from_value(hdr_val).map_err(|e| {
         WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP header JSON: {e}"))
     })?;
     if header.typ != JwsArtifactTyp::DpopProof.as_str() {
@@ -2019,7 +2027,11 @@ pub fn verify_dpop_proof(
 
     let claims_bytes = base64url_decode(b64_claims)
         .map_err(|e| WebMcpGateError::DpopVerificationFailed(format!("claims base64url: {e}")))?;
-    let claims: DpopProofClaims = serde_json::from_slice(&claims_bytes).map_err(|e| {
+    let claims_val = crate::jcs::parse_strict_ijson_slice(&claims_bytes, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| {
+            WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP claims JSON: {e}"))
+        })?;
+    let claims: DpopProofClaims = serde_json::from_value(claims_val).map_err(|e| {
         WebMcpGateError::DpopVerificationFailed(format!("invalid DPoP claims JSON: {e}"))
     })?;
 

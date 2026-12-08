@@ -1162,7 +1162,7 @@ pub struct ChromeEvalCase {
 /// Parses an official Chrome `evals.json` document (either a top-level JSON array of cases or
 /// `{ "cases": [...] }` / `{ "evals": [...] }`).
 pub fn parse_chrome_evals_json(raw_json: &str) -> Result<Vec<ChromeEvalCase>, WebMcpGateError> {
-    let val: Value = serde_json::from_str(raw_json)
+    let val: Value = crate::jcs::parse_strict_ijson(raw_json, crate::jcs::MAX_JCS_DEPTH)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid evals.json: {e}")))?;
     if val.is_array() {
         return serde_json::from_value(val)

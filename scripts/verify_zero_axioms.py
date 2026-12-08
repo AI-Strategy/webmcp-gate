@@ -261,30 +261,33 @@ def build_toolchain_env() -> tuple[dict[str, str], str, str]:
     env = os.environ.copy()
     exe_suffix = ".exe" if os.name == "nt" else ""
 
-    # Respect D:\.elan on Windows workstations without ever polluting C:\Users\<user>\.elan.
-    win_d_elan = Path("D:/.elan")
-    if os.name == "nt" and not env.get("ELAN_HOME") and win_d_elan.exists():
-        env["ELAN_HOME"] = r"D:\.elan"
-        tmp_dir = Path(r"D:\.elan_tmp")
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        env["TEMP"] = str(tmp_dir)
-        env["TMP"] = str(tmp_dir)
-
     candidate_bins: list[Path] = []
-    if env.get("ELAN_HOME"):
-        candidate_bins.append(Path(env["ELAN_HOME"]) / "bin")
-    if os.name == "nt" and win_d_elan.exists():
-        candidate_bins.append(win_d_elan / "bin")
-    home_elan = Path.home() / ".elan" / "bin"
-    if home_elan.exists():
-        candidate_bins.append(home_elan)
+    elan_home = env.get("ELAN_HOME")
+    if elan_home:
+        candidate_bins.append(Path(elan_home) / "bin")
+    else:
+        home_elan = Path.home() / ".elan" / "bin"
+        if home_elan.exists():
+            candidate_bins.append(home_elan)
 
     path_entries = [str(p) for p in candidate_bins if p.exists()]
     if path_entries:
         env["PATH"] = os.pathsep.join(path_entries + [env.get("PATH", "")])
 
-    lean_bin = shutil.which("lean", path=env.get("PATH"))
-    lake_bin = shutil.which("lake", path=env.get("PATH"))
+    lean_bin: str | None = None
+    lake_bin: str | None = None
+    if elan_home:
+        cand_lean = Path(elan_home) / "bin" / f"lean{exe_suffix}"
+        cand_lake = Path(elan_home) / "bin" / f"lake{exe_suffix}"
+        if cand_lean.exists():
+            lean_bin = str(cand_lean)
+        if cand_lake.exists():
+            lake_bin = str(cand_lake)
+
+    if not lean_bin:
+        lean_bin = shutil.which("lean", path=env.get("PATH"))
+    if not lake_bin:
+        lake_bin = shutil.which("lake", path=env.get("PATH"))
     if not lean_bin:
         for b in candidate_bins:
             cand = b / f"lean{exe_suffix}"
