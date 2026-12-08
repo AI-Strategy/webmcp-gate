@@ -1008,7 +1008,11 @@ fn read_single_server_ws_frame<R: Read>(
                 WebMcpGateError::CdpTransport("frame length overflows usize".to_string())
             })?
         }
-        _ => unreachable!(),
+        128..=255 => {
+            return Err(WebMcpGateError::CdpTransport(
+                "RFC 6455 §5.2 violation: invalid 7-bit WebSocket payload length".to_string(),
+            ));
+        }
     };
 
     if payload_len > max_payload_bytes {
@@ -2299,7 +2303,11 @@ impl LoopbackCdpClient {
                     WebMcpGateError::CdpTransport("frame length overflows usize".to_string())
                 })?
             }
-            _ => unreachable!(),
+            128..=255 => {
+                return Err(WebMcpGateError::CdpTransport(
+                    "RFC 6455 §5.2 violation: invalid 7-bit WebSocket payload length".to_string(),
+                ));
+            }
         };
 
         if payload_len > max_payload_bytes {
@@ -2575,10 +2583,9 @@ impl LoopbackCdpClient {
                 let mut probe = [0_u8; 1];
                 match self.stream.read(&mut probe) {
                     Ok(0) => break,
-                    Ok(1) => {
+                    Ok(_) => {
                         self.preread_buf.push_back(probe[0]);
                     }
-                    Ok(_) => unreachable!(),
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err)
                         if matches!(

@@ -1022,7 +1022,9 @@ impl Serialize for IntentMandate {
             detached_jws: &'a str,
         }
 
-        let sd_commit = self.sd_max_amount_commitment_sha256().ok().flatten();
+        let sd_commit = self
+            .sd_max_amount_commitment_sha256()
+            .map_err(serde::ser::Error::custom)?;
         WireIntentMandate {
             vct: &self.vct,
             mandate_id: &self.mandate_id,
@@ -2383,7 +2385,7 @@ impl Serialize for HitlApprovalTicket {
             detached_jws: &'a str,
         }
 
-        let binding = self.scope_binding().ok().flatten();
+        let binding = self.scope_binding().map_err(serde::ser::Error::custom)?;
         WireHitlApprovalTicket {
             ticket_id: &self.ticket_id,
             checkout_hash_sha256: &self.checkout_hash_sha256,
@@ -3386,13 +3388,11 @@ impl SalesGatePolicy {
 const MAX_HNP_WINDOW_EVENTS_PER_BUCKET: usize = 4_096;
 
 fn default_unscoped_tenant_id() -> CompanyId {
-    CompanyId::parse("default_unscoped_tenant")
-        .unwrap_or_else(|_| unreachable!("static canonical CompanyId"))
+    CompanyId::unscoped_default()
 }
 
 fn default_unscoped_merchant_id() -> PrincipalId {
-    PrincipalId::parse("default_unscoped_merchant")
-        .unwrap_or_else(|_| unreachable!("static canonical PrincipalId"))
+    PrincipalId::unscoped_default()
 }
 
 /// Bounded, tenant-scoped replay and mutated-retry prevention ledger tracking

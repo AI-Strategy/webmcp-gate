@@ -196,6 +196,12 @@ impl PrincipalId {
         Ok(Self(raw.to_string()))
     }
 
+    /// Returns the static canonical default unscoped merchant identifier without panicking.
+    #[must_use]
+    pub(crate) fn unscoped_default() -> Self {
+        Self("default_unscoped_merchant".to_string())
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -255,6 +261,12 @@ impl CompanyId {
     pub fn parse(raw: &str) -> Result<Self, WebMcpGateError> {
         validate_strict_lowercase_id("CompanyId", raw)?;
         Ok(Self(raw.to_string()))
+    }
+
+    /// Returns the static canonical default unscoped tenant identifier without panicking.
+    #[must_use]
+    pub(crate) fn unscoped_default() -> Self {
+        Self("default_unscoped_tenant".to_string())
     }
 
     #[must_use]
@@ -651,7 +663,7 @@ impl CanonicalOrigin {
         raw: &str,
         policy: &WebMcpGatePolicy,
     ) -> Result<Self, WebMcpGateError> {
-        let cdp_port = policy.validate_cdp_endpoint().ok().map(|ep| ep.port);
+        let cdp_port = Some(policy.validate_cdp_endpoint()?.port);
         let parsed = Self::parse_strict(raw, policy.allow_loopback_http_testing, cdp_port)?;
 
         let authority = parsed.authority();

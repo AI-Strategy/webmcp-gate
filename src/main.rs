@@ -24,6 +24,7 @@
 //!
 //! Subcommands:
 //! - `mcp` — Run stdio JSON-RPC 2.0 MCP server (progressive disclosure, SEP-2640 skills, A2A RPC, negotiation arbiter, reputation gate)
+//! - `serve [--bind 127.0.0.1:9440] [--max-requests N]` — Run loopback-only HTTP/A2A/SSE/MCP server mode
 //! - `doctor` — Verify loopback CDP policy, forbidden ports, allowlist, and guardrails
 //! - `lint [--tools <file>]` — Static WebMCP sales & security surface audit
 //! - `eval [--evals <file>]` — Deterministic A2A sales trajectory & defense eval suite
@@ -39,8 +40,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use webmcp_gate::a2a::{
-    A2A_PROTOCOL_VERSION_V1, A2aExecutionContext, A2aTaskStore, WELL_KNOWN_AGENT_CARD_PATH,
-    build_seller_sales_agent_card, handle_a2a_jsonrpc_with_context,
+    A2A_PROTOCOL_VERSION_V1, A2aExecutionContext, A2aTask, A2aTaskStore, AgentCard,
+    WELL_KNOWN_AGENT_CARD_PATH, build_seller_sales_agent_card, handle_a2a_jsonrpc_with_context,
 };
 use webmcp_gate::attestation::{
     CheckpointedMerkleWormLog, Ed25519Identity, IdentityCustodyProvider, JwsArtifactTyp,
@@ -50,6 +51,10 @@ use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
     canonical_a2a_seller_tool_surface, lint_webmcp_tool_surface, parse_chrome_evals_json,
     run_builtin_a2a_sales_eval_suite,
+};
+use webmcp_gate::http_server::{
+    DEFAULT_HTTP_BIND_ADDR, DpopHeaderBundle, HttpServerConfig, LoopbackHttpBackend,
+    LoopbackHttpServer, authorize_and_snapshot_a2a_task_sse, dispatch_a2a_http_rpc,
 };
 use webmcp_gate::jcs::{MAX_JCS_DEPTH, parse_strict_ijson, validate_strict_ijson_value};
 use webmcp_gate::lean_cosigner::LeanSpecSidecar;
@@ -678,7 +683,7 @@ fn load_policy_from_env() -> Result<WebMcpGatePolicy, WebMcpGateError> {
 
 fn print_usage() {
     println!(
-        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (Chrome 160 WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  doctor                                      Verify loopback CDP policy, forbidden ports, and allowlist configuration\n  lint [--tools <file>]                       Audit a WebMCP tool surface (defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  --help                                      Print this help message"
+        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (Chrome 160 WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor                                      Verify loopback CDP policy, forbidden ports, and allowlist configuration\n  lint [--tools <file>]                       Audit a WebMCP tool surface (defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  --help                                      Print this help message"
     );
 }
 
@@ -3037,7 +3042,10 @@ fn handle_mcp_request(
                         .collect();
                     handle_prompts_get_with_forbidden(name, &args, &canonical_forbidden)
                 }
-                Err(e) => Err((-32602, e.to_string())),
+                Err(e) => Err((
+                    i32::try_from(e.jsonrpc_error_code()).unwrap_or(-32603),
+                    e.to_string(),
+                )),
             }
         }
         "tools/list" => Ok(build_mcp_tools_list_for_version(
@@ -3315,6 +3323,157 @@ fn run_mcp_stdio() -> i32 {
     run_mcp_stdio_with_io(&mut reader, &mut stdout, &policy, &mut session)
 }
 
+struct CliHttpBackend<'a> {
+    policy: &'a WebMcpGatePolicy,
+    session: &'a mut McpSessionState,
+    projected_tools: BTreeMap<String, ProjectedWebMcpTool>,
+}
+
+impl LoopbackHttpBackend for CliHttpBackend<'_> {
+    fn policy(&self) -> &WebMcpGatePolicy {
+        self.policy
+    }
+
+    fn handle_a2a_rpc(
+        &mut self,
+        req: &Value,
+        raw_extension_header: Option<&str>,
+        dpop: Option<&DpopHeaderBundle<'_>>,
+        agent_card: &AgentCard,
+        now_unix: u64,
+    ) -> Result<Value, WebMcpGateError> {
+        let mut ctx = A2aExecutionContext {
+            agent_card,
+            raw_extension_header,
+            caller: None,
+            webmcp_policy: self.policy,
+            sales_policy: &self.session.sales_policy,
+            idempotency_ledger: &mut self.session.idempotency_ledger,
+            x402_replay_ledger: &mut self.session.x402_replay_ledger,
+            reputation_ledger: &self.session.reputation_ledger,
+            reputation_policy: &self.session.reputation_policy,
+            worm_log: &mut self.session.worm_log,
+            gate_signer: &self.session.gate_signer,
+            projected_tools: &self.projected_tools,
+            now_unix,
+        };
+        dispatch_a2a_http_rpc(req, &mut self.session.a2a_store, &mut ctx, dpop)
+    }
+
+    fn authorize_and_snapshot_task(
+        &mut self,
+        task_id: &str,
+        raw_extension_header: Option<&str>,
+        dpop: Option<&DpopHeaderBundle<'_>>,
+        agent_card: &AgentCard,
+        now_unix: u64,
+    ) -> Result<A2aTask, WebMcpGateError> {
+        let mut ctx = A2aExecutionContext {
+            agent_card,
+            raw_extension_header,
+            caller: None,
+            webmcp_policy: self.policy,
+            sales_policy: &self.session.sales_policy,
+            idempotency_ledger: &mut self.session.idempotency_ledger,
+            x402_replay_ledger: &mut self.session.x402_replay_ledger,
+            reputation_ledger: &self.session.reputation_ledger,
+            reputation_policy: &self.session.reputation_policy,
+            worm_log: &mut self.session.worm_log,
+            gate_signer: &self.session.gate_signer,
+            projected_tools: &self.projected_tools,
+            now_unix,
+        };
+        authorize_and_snapshot_a2a_task_sse(task_id, &mut self.session.a2a_store, &mut ctx, dpop)
+    }
+
+    fn handle_mcp_rpc(&mut self, req: &Value) -> Option<Value> {
+        handle_mcp_request(req, self.policy, self.session)
+    }
+}
+
+fn run_serve_cli(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return 0;
+    }
+
+    let mut bind_addr = DEFAULT_HTTP_BIND_ADDR.to_string();
+    let mut max_requests: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--bind requires an explicit loopback address (e.g. 127.0.0.1:9440)");
+                    return 2;
+                };
+                bind_addr = val.clone();
+                i += 2;
+            }
+            "--max-requests" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--max-requests requires a positive integer");
+                    return 2;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => max_requests = Some(n),
+                    _ => {
+                        eprintln!("invalid --max-requests value '{val}' (must be > 0)");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option for 'serve': '{other}'");
+                return 2;
+            }
+        }
+    }
+
+    let policy = match load_policy_from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("webmcp-gate policy initialization failed: {e}");
+            return 1;
+        }
+    };
+    let mut session = match McpSessionState::try_new() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("webmcp-gate custody/session initialization failed: {e}");
+            return 1;
+        }
+    };
+
+    let config = HttpServerConfig {
+        bind_addr,
+        max_requests,
+        ..HttpServerConfig::default()
+    };
+    let server = match LoopbackHttpServer::bind(config, &policy) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("webmcp-gate serve bind failed: {e}");
+            return 1;
+        }
+    };
+    eprintln!("webmcp-gate listening on {}", server.endpoint_base_url());
+
+    let mut backend = CliHttpBackend {
+        policy: &policy,
+        session: &mut session,
+        projected_tools: BTreeMap::new(),
+    };
+    match server.serve(&mut backend) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("webmcp-gate serve terminated with error: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("--help");
@@ -3328,6 +3487,7 @@ fn main() {
                 run_mcp_stdio()
             }
         }
+        "serve" => run_serve_cli(rest),
         "doctor" => {
             if rest.first().map(String::as_str) == Some("--help") {
                 print_usage();
