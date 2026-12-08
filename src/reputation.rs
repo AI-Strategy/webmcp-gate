@@ -2,9 +2,20 @@
 //! Reputation Ledger, Dual-Signed Epoch Transfers, Gate-Signed Security Slashing, Anti-Sybil
 //! Pairwise Dampening, Time-Windowed Micro-USD `2 <= k <= 6` Flow-Conserving Wash-Trading Cycle
 //! Detection, Anduin / TraceRank Dinic Max-Flow Min-Cut Sybil Trust Bounding, and Dynamic Commerce
-//! Policy Gates (`RT-05`, `RT-06`, `RT-29`, `RT-30`, `RT-40`, `SOTA-01`, `SOTA-12`).
+//! Policy Gates (`RT-05`, `RT-06`, `RT-29`, `RT-30`, `RT-35`, `RT-40`, `SOTA-01`, `SOTA-12`).
 //!
 //! # Architectural Rationale & Decision Record (`v0.3.0` -> `v0.4.0`)
+//! - **Deterministic Bounded State & $O(V + E)$ Directed 2-Core Wash Pruning (`RT-35`):**
+//!   [`ReputationLedger`] enforces hard fail-closed memory ceilings ([`MAX_REGISTERED_PRINCIPALS`] =
+//!   `16_384`, [`MAX_ATTESTATIONS_TOTAL`] = `65_536`, [`MAX_ATTESTATIONS_PER_SUBJECT`] = `2_048`,
+//!   [`MAX_SECURITY_SLASHES`] = `16_384`, returning [`WebMcpGateError::CapacityExceeded`]) across
+//!   both live mutation APIs and upfront `serde::Deserialize` snapshot ingestion (prior to running
+//!   any Ed25519 signature verification loops). Wash-trading cycle detection first peels all
+//!   vertices with `in_degree == 0 || out_degree == 0` into the exact directed 2-core in $O(V + E)$
+//!   time, checks closing cycle edges directly via binary search, and enforces deterministic
+//!   per-vertex branching (`MAX_WASH_DFS_BRANCH_FACTOR`) and per-call total DFS step ceilings
+//!   (`MAX_WASH_TOTAL_DFS_STEPS`) so dense adversarial cliques cannot trigger quadratic or
+//!   exponential CPU stalls.
 //! - **Rule #1 — Gate-Signed Production Receipt & Registered KYA Attestor (`RT-05`, `RT-30`):**
 //!   Unanchored or caller-forged social reviews are trivially Sybil-farmed by LLM swarms.
 //!   [`ReputationLedger::record_receipt_backed_attestation`] fails closed with
@@ -122,6 +133,34 @@ pub const MAX_COMPANY_PAIR_FLOW_MICRO_USD: u128 = 25_000_000;
 /// Maximum freshness TTL (`86_400s` = `24h`) permitted on a dual-signed [`OwnerEpochTransferProof`].
 pub const MAX_EPOCH_TRANSFER_PROOF_TTL_SECS: u64 = 86_400;
 
+/// Hard maximum number of registered KYA principal bindings in a [`ReputationLedger`] (`RT-35`).
+pub const MAX_REGISTERED_PRINCIPALS: usize = 16_384;
+
+/// Hard maximum total verified attestations and settlement edges in a [`ReputationLedger`] (`RT-35`).
+pub const MAX_ATTESTATIONS_TOTAL: usize = 65_536;
+
+/// Hard maximum verified attestations recorded against any single subject principal (`RT-35`).
+pub const MAX_ATTESTATIONS_PER_SUBJECT: usize = 2_048;
+
+/// Hard maximum gate-signed security quarantine slashes stored in a [`ReputationLedger`] (`RT-35`).
+pub const MAX_SECURITY_SLASHES: usize = 16_384;
+
+/// Hard maximum trusted gate verifying keys pinned on a [`ReputationLedger`] (`RT-35`).
+pub const MAX_TRUSTED_GATE_KEYS: usize = 256;
+
+/// Hard maximum entries per index inside [`RevokedAgentRegistry`] (`RT-35`).
+pub const MAX_REVOKED_ENTRIES: usize = 16_384;
+
+/// Hard maximum historical rotated Ed25519 verifying keys retained per principal (`RT-35`).
+pub const MAX_HISTORICAL_KEYS_PER_PRINCIPAL: usize = 64;
+
+/// Hard maximum performance tags attached to a single [`ReputationAttestation`] (`RT-35`).
+pub const MAX_ATTESTATION_TAGS: usize = 16;
+
+/// Hard maximum byte length for optional KYA metadata strings (`a2a_card_url`, `mcp_endpoint`,
+/// `x402_address`, `revocation_reason`) on [`AgentPrincipalBinding`] (`RT-35`).
+pub const MAX_BINDING_METADATA_BYTES: usize = 512;
+
 /// Integer scaling denominator converting accumulated `(rating_delta * weight_pct * 2)` to score points.
 /// At `rating_bps = 10_000` and `weight_pct = 100`, `(5_000 * 100 * 2) / 100_000 = 10` points.
 const SCORE_UNIT_SCALE: i64 = 100_000;
@@ -137,7 +176,16 @@ const WASH_FLOW_CONSERVATION_MIN_BPS: u128 = 7_500;
 const WASH_FLOW_CONSERVATION_DENOM_BPS: u128 = 10_000;
 
 /// Hard step ceiling bounding depth-limited `k <= 6` wash DFS work per window (`RT-35`).
-const MAX_WASH_DFS_STEPS: usize = 8_192;
+const MAX_WASH_DFS_STEPS_PER_WINDOW: usize = 2_048;
+
+/// Hard total DFS step ceiling across all rolling windows in a single wash-detection query (`RT-35`).
+const MAX_WASH_TOTAL_DFS_STEPS: usize = 8_192;
+
+/// Maximum reachable flow-compatible child branches explored per DFS node (`RT-35`).
+const MAX_WASH_DFS_BRANCH_FACTOR: usize = 32;
+
+/// Maximum distinct canonical wash cycles collected per agent evaluation (`RT-35`).
+const MAX_REPORTED_WASH_CYCLES: usize = 32;
 
 /// Maximum distinct incident rolling-window endpoints evaluated per agent (`RT-35`).
 const MAX_WASH_WINDOW_ANCHORS: usize = 24;
@@ -458,8 +506,30 @@ impl AgentPrincipalBinding {
     pub fn validate(&self) -> Result<[u8; 32], WebMcpGateError> {
         let _ = PrincipalId::parse(&self.agent_id)?;
         let _ = CompanyId::parse(&self.principal_company_id)?;
+        for (field, maybe_val) in [
+            ("a2a_card_url", self.a2a_card_url.as_deref()),
+            ("mcp_endpoint", self.mcp_endpoint.as_deref()),
+            ("x402_address", self.x402_address.as_deref()),
+            ("revocation_reason", self.revocation_reason.as_deref()),
+        ] {
+            if let Some(val) = maybe_val {
+                if val.len() > MAX_BINDING_METADATA_BYTES {
+                    return Err(WebMcpGateError::CapacityExceeded {
+                        container: format!("AgentPrincipalBinding::{field}"),
+                        limit: MAX_BINDING_METADATA_BYTES,
+                    });
+                }
+                if has_invisible_bidi_or_control(val) || val.chars().any(is_any_control_char) {
+                    return Err(WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "AgentPrincipalBinding {field} must not contain invisible or control characters"
+                        ),
+                    });
+                }
+            }
+        }
         if let Some(reason) = self.revocation_reason.as_deref()
-            && (reason.trim().is_empty() || has_invisible_bidi_or_control(reason))
+            && reason.trim().is_empty()
         {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: "AgentPrincipalBinding revocation_reason must be non-empty without invisible/control chars".to_string(),
@@ -560,8 +630,17 @@ pub struct RevokedAgentRegistry {
 }
 
 fn validate_revocation_reason(context: &str, raw_reason: &str) -> Result<String, WebMcpGateError> {
+    if raw_reason.len() > MAX_BINDING_METADATA_BYTES {
+        return Err(WebMcpGateError::CapacityExceeded {
+            container: format!("{context}::reason"),
+            limit: MAX_BINDING_METADATA_BYTES,
+        });
+    }
     let trimmed = raw_reason.trim();
-    if trimmed.is_empty() || has_invisible_bidi_or_control(raw_reason) {
+    if trimmed.is_empty()
+        || has_invisible_bidi_or_control(raw_reason)
+        || raw_reason.chars().any(is_any_control_char)
+    {
         return Err(WebMcpGateError::ReputationIntegrityViolation {
             reason: format!(
                 "{context} requires non-empty audit reason without invisible/control characters"
@@ -589,6 +668,14 @@ impl RevokedAgentRegistry {
         let canonical_id = PrincipalId::parse(&id_raw)?;
         let why = reason.into();
         let trimmed_reason = validate_revocation_reason("revoke_agent", &why)?;
+        if !self.revoked_agents.contains_key(canonical_id.as_str())
+            && self.revoked_agents.len() >= MAX_REVOKED_ENTRIES
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "RevokedAgentRegistry::revoked_agents".to_string(),
+                limit: MAX_REVOKED_ENTRIES,
+            });
+        }
         self.revoked_agents
             .insert(canonical_id.into_inner(), trimmed_reason);
         Ok(())
@@ -613,8 +700,16 @@ impl RevokedAgentRegistry {
         }
         let why = reason.into();
         let trimmed_reason = validate_revocation_reason("revoke_verifying_key", &why)?;
-        self.revoked_verifying_keys
-            .insert(hex::encode(verifying_key), trimmed_reason);
+        let hex_key = hex::encode(verifying_key);
+        if !self.revoked_verifying_keys.contains_key(&hex_key)
+            && self.revoked_verifying_keys.len() >= MAX_REVOKED_ENTRIES
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "RevokedAgentRegistry::revoked_verifying_keys".to_string(),
+                limit: MAX_REVOKED_ENTRIES,
+            });
+        }
+        self.revoked_verifying_keys.insert(hex_key, trimmed_reason);
         Ok(())
     }
 
@@ -640,6 +735,14 @@ impl RevokedAgentRegistry {
         let canonical_co = CompanyId::parse(&raw_co)?;
         let why = reason.into();
         let trimmed_reason = validate_revocation_reason("revoke_company", &why)?;
+        if !self.revoked_companies.contains_key(canonical_co.as_str())
+            && self.revoked_companies.len() >= MAX_REVOKED_ENTRIES
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "RevokedAgentRegistry::revoked_companies".to_string(),
+                limit: MAX_REVOKED_ENTRIES,
+            });
+        }
         self.revoked_companies
             .insert(canonical_co.into_inner(), trimmed_reason);
         Ok(())
@@ -952,6 +1055,12 @@ impl ReputationAttestation {
     }
 
     fn validate_canonical_fields(&self) -> Result<(), WebMcpGateError> {
+        if self.tags.len() > MAX_ATTESTATION_TAGS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationAttestation::tags".to_string(),
+                limit: MAX_ATTESTATION_TAGS,
+            });
+        }
         if self.rating_bps > MAX_RATING_BPS {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
@@ -1803,6 +1912,111 @@ impl DinicMaxFlow {
 /// ERC-8004 anti-transfer epochs, Ed25519-verified attestations, gate-signed security quarantine
 /// slashes, rolling-window `2 <= k <= 6` flow-conserving wash-trading cycle detection, and
 /// `SOTA-12` Dinic Max-Flow Min-Cut Sybil trust bounding (`RT-05`, `RT-06`, `RT-29`, `SOTA-01`, `SOTA-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LedgerCapacityLimits {
+    max_principals: usize,
+    max_attestations_total: usize,
+    max_attestations_per_subject: usize,
+    max_security_slashes: usize,
+}
+
+impl Default for LedgerCapacityLimits {
+    fn default() -> Self {
+        Self {
+            max_principals: MAX_REGISTERED_PRINCIPALS,
+            max_attestations_total: MAX_ATTESTATIONS_TOTAL,
+            max_attestations_per_subject: MAX_ATTESTATIONS_PER_SUBJECT,
+            max_security_slashes: MAX_SECURITY_SLASHES,
+        }
+    }
+}
+
+/// Iteratively peels all vertices with `in_degree == 0 || out_degree == 0` in $O(V + E)$ time,
+/// returning the exact directed 2-core `(core_outgoing, core_reverse_adj)` (`RT-35`).
+///
+/// No vertex outside the directed 2-core can participate in any simple directed cycle of any length.
+#[allow(clippy::type_complexity)]
+fn prune_directed_2_core<'a>(
+    outgoing: &BTreeMap<&'a str, Vec<(&'a str, u128)>>,
+) -> (
+    BTreeMap<&'a str, Vec<(&'a str, u128)>>,
+    BTreeMap<&'a str, Vec<&'a str>>,
+) {
+    let mut in_deg: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut out_deg: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut raw_rev: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+
+    for (&u, nbrs) in outgoing {
+        in_deg.entry(u).or_insert(0);
+        out_deg.entry(u).or_insert(0);
+        for &(v, flow) in nbrs {
+            if u == v || flow == 0 {
+                continue;
+            }
+            *out_deg.entry(u).or_insert(0) += 1;
+            *in_deg.entry(v).or_insert(0) += 1;
+            out_deg.entry(v).or_insert(0);
+            raw_rev.entry(v).or_default().push(u);
+        }
+    }
+
+    let mut removed: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: VecDeque<&'a str> = VecDeque::new();
+    for (&node, &i_d) in &in_deg {
+        let o_d = out_deg.get(node).copied().unwrap_or(0);
+        if i_d == 0 || o_d == 0 {
+            removed.insert(node);
+            queue.push_back(node);
+        }
+    }
+
+    while let Some(dead) = queue.pop_front() {
+        if let Some(nbrs) = outgoing.get(dead) {
+            for &(v, flow) in nbrs {
+                if dead == v || flow == 0 || removed.contains(v) {
+                    continue;
+                }
+                if let Some(slot) = in_deg.get_mut(v) {
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 {
+                        removed.insert(v);
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        if let Some(preds) = raw_rev.get(dead) {
+            for &u in preds {
+                if dead == u || removed.contains(u) {
+                    continue;
+                }
+                if let Some(slot) = out_deg.get_mut(u) {
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 {
+                        removed.insert(u);
+                        queue.push_back(u);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut core_out: BTreeMap<&'a str, Vec<(&'a str, u128)>> = BTreeMap::new();
+    let mut core_rev: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    for (&u, nbrs) in outgoing {
+        if removed.contains(u) {
+            continue;
+        }
+        for &(v, flow) in nbrs {
+            if u != v && flow > 0 && !removed.contains(v) {
+                core_out.entry(u).or_default().push((v, flow));
+                core_rev.entry(v).or_default().push(u);
+            }
+        }
+    }
+    (core_out, core_rev)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReputationLedger {
@@ -1815,11 +2029,15 @@ pub struct ReputationLedger {
     historical_verifying_keys: BTreeMap<String, BTreeSet<String>>,
     revoked_registry: RevokedAgentRegistry,
     attestations: Vec<ReputationAttestation>,
+    #[serde(skip)]
+    attestations_per_subject: BTreeMap<String, usize>,
     seen_attestation_ids: BTreeSet<String>,
     seen_tx_subject_attestor: BTreeSet<(String, String, String)>,
     settlement_edges: BTreeMap<String, SettlementEdge>,
     security_slashes: Vec<SecurityIncidentSlash>,
     seen_slash_keys: BTreeSet<(String, ReputationTag, String)>,
+    #[serde(skip)]
+    capacity_limits: LedgerCapacityLimits,
 }
 
 impl ReputationLedger {
@@ -1828,6 +2046,27 @@ impl ReputationLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures stricter in-memory capacity limits clamped at or below the hard architectural
+    /// ceilings ([`MAX_REGISTERED_PRINCIPALS`], [`MAX_ATTESTATIONS_TOTAL`],
+    /// [`MAX_ATTESTATIONS_PER_SUBJECT`], [`MAX_SECURITY_SLASHES`], `RT-35`).
+    #[must_use]
+    pub fn with_capacity_limits(
+        mut self,
+        max_principals: usize,
+        max_attestations_total: usize,
+        max_attestations_per_subject: usize,
+        max_security_slashes: usize,
+    ) -> Self {
+        self.capacity_limits = LedgerCapacityLimits {
+            max_principals: max_principals.min(MAX_REGISTERED_PRINCIPALS),
+            max_attestations_total: max_attestations_total.min(MAX_ATTESTATIONS_TOTAL),
+            max_attestations_per_subject: max_attestations_per_subject
+                .min(MAX_ATTESTATIONS_PER_SUBJECT),
+            max_security_slashes: max_security_slashes.min(MAX_SECURITY_SLASHES),
+        };
+        self
     }
 
     /// Pins a trusted gate `SignedAuditReceipt` / `SignedSecuritySlash` Ed25519 verifying key by
@@ -1840,13 +2079,20 @@ impl ReputationLedger {
     ) -> Result<(), WebMcpGateError> {
         let kid_str = kid.into();
         validate_trusted_gate_key(&kid_str, &vk)?;
-        if let Some(existing) = self.trusted_gate_verifying_keys.get(&kid_str)
-            && existing != &vk
-        {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "trusted gate kid '{kid_str}' is already registered with a different Ed25519 verifying key"
-                ),
+        if let Some(existing) = self.trusted_gate_verifying_keys.get(&kid_str) {
+            if existing != &vk {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "trusted gate kid '{kid_str}' is already registered with a different Ed25519 verifying key"
+                    ),
+                });
+            }
+            return Ok(());
+        }
+        if self.trusted_gate_verifying_keys.len() >= MAX_TRUSTED_GATE_KEYS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::trusted_gate_verifying_keys".to_string(),
+                limit: MAX_TRUSTED_GATE_KEYS,
             });
         }
         self.trusted_gate_verifying_keys.insert(kid_str, vk);
@@ -1930,6 +2176,12 @@ impl ReputationLedger {
                     "verifying_key_hex for '{}' is already bound to registered principal '{existing_owner}' (1:1 key uniqueness required)",
                     binding.agent_id
                 ),
+            });
+        }
+        if self.bindings.len() >= self.capacity_limits.max_principals {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::bindings".to_string(),
+                limit: self.capacity_limits.max_principals,
             });
         }
 
@@ -2154,6 +2406,15 @@ impl ReputationLedger {
             });
         }
 
+        if let Some(hist_set) = self.historical_verifying_keys.get(pid.as_str())
+            && hist_set.len() >= MAX_HISTORICAL_KEYS_PER_PRINCIPAL
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::historical_verifying_keys".to_string(),
+                limit: MAX_HISTORICAL_KEYS_PER_PRINCIPAL,
+            });
+        }
+
         let binding = self.bindings.get_mut(pid.as_str()).ok_or_else(|| {
             WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!("cannot transfer unregistered agent '{pid}'"),
@@ -2326,6 +2587,11 @@ impl ReputationLedger {
                 settled_at_unix,
             });
 
+        let subj_slot = self
+            .attestations_per_subject
+            .entry(attestation.subject_agent_id.clone())
+            .or_insert(0);
+        *subj_slot = subj_slot.saturating_add(1);
         self.attestations.push(attestation);
     }
 
@@ -2385,6 +2651,12 @@ impl ReputationLedger {
         attestor_vk: &[u8; 32],
     ) -> Result<(), WebMcpGateError> {
         // 1. Canonical quotient identifier, currency, origin, and digest validation (RT-06).
+        if attestation.tags.len() > MAX_ATTESTATION_TAGS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationAttestation::tags".to_string(),
+                limit: MAX_ATTESTATION_TAGS,
+            });
+        }
         if attestation.rating_bps > MAX_RATING_BPS {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
@@ -2639,6 +2911,36 @@ impl ReputationLedger {
             });
         }
 
+        // 7b. Hard memory & per-subject cardinality caps (`RT-35`).
+        if self.attestations.len() >= self.capacity_limits.max_attestations_total
+            || self.seen_attestation_ids.len() >= self.capacity_limits.max_attestations_total
+            || self.seen_tx_subject_attestor.len() >= self.capacity_limits.max_attestations_total
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::attestations".to_string(),
+                limit: self.capacity_limits.max_attestations_total,
+            });
+        }
+        if !self.settlement_edges.contains_key(&receipt.transaction_id)
+            && self.settlement_edges.len() >= self.capacity_limits.max_attestations_total
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::settlement_edges".to_string(),
+                limit: self.capacity_limits.max_attestations_total,
+            });
+        }
+        let subject_att_count = self
+            .attestations_per_subject
+            .get(subject_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        if subject_att_count >= self.capacity_limits.max_attestations_per_subject {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::attestations_per_subject".to_string(),
+                limit: self.capacity_limits.max_attestations_per_subject,
+            });
+        }
+
         // 8. Verify attestation Ed25519 signature against pinned KYA key with Erc8004ReputationAttestation typ.
         attestation.verify_signature(&pinned_attestor_vk)?;
 
@@ -2718,6 +3020,14 @@ impl ReputationLedger {
                     "duplicate security slash for '{}' ({:?}, evidence='{}')",
                     subject_id, slash.tag, slash.evidence_hash
                 ),
+            });
+        }
+        if self.security_slashes.len() >= self.capacity_limits.max_security_slashes
+            || self.seen_slash_keys.len() >= self.capacity_limits.max_security_slashes
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "ReputationLedger::security_slashes".to_string(),
+                limit: self.capacity_limits.max_security_slashes,
             });
         }
 
@@ -2854,18 +3164,28 @@ impl ReputationLedger {
     }
 
     /// Runs bounded depth-limited simple-cycle DFS (`2 <= k <= 6`) from `subject_node` over a
-    /// `30d`-window-aggregated directed graph (`outgoing`), enforcing `25%` flow conservation
-    /// (`min_edge_flow * 10_000 >= max_edge_flow * 7_500`) with reverse-BFS reachability pruning
-    /// (`RT-29`, `RT-35`).
+    /// `30d`-window-aggregated directed graph (`outgoing`), enforcing $O(V + E)$ iterative
+    /// directed 2-core peeling, `25%` flow conservation (`min_edge_flow * 10_000 >= max_edge_flow * 7_500`),
+    /// reverse-BFS reachability pruning, direct binary-search cycle closure, per-vertex branching
+    /// caps, and a shared total DFS step budget (`RT-29`, `RT-35`).
     fn search_window_flow_conserving_cycles<'a>(
         subject_node: &'a str,
         outgoing: &BTreeMap<&'a str, Vec<(&'a str, u128)>>,
-        reverse_adj: &BTreeMap<&'a str, Vec<&'a str>>,
         pair_txs: &BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
         cycles: &mut BTreeSet<Vec<String>>,
         circular_tx_ids: &mut BTreeSet<String>,
+        total_dfs_steps: &mut usize,
     ) {
-        if !outgoing.contains_key(subject_node) || !reverse_adj.contains_key(subject_node) {
+        if *total_dfs_steps >= MAX_WASH_TOTAL_DFS_STEPS
+            || cycles.len() >= MAX_REPORTED_WASH_CYCLES
+            || !outgoing.contains_key(subject_node)
+        {
+            return;
+        }
+
+        // 0. O(V + E) iterative directed 2-core pruning eliminates all trees/DAG leaves & roots.
+        let (core_out, core_rev) = prune_directed_2_core(outgoing);
+        if !core_out.contains_key(subject_node) || !core_rev.contains_key(subject_node) {
             return;
         }
 
@@ -2873,7 +3193,7 @@ impl ReputationLedger {
         let max_rev_depth = MAX_WASH_CYCLE_LEN.saturating_sub(1);
         let mut dist_to_subject: BTreeMap<&'a str, usize> = BTreeMap::new();
         let mut queue: VecDeque<(&'a str, usize)> = VecDeque::new();
-        if let Some(preds) = reverse_adj.get(subject_node) {
+        if let Some(preds) = core_rev.get(subject_node) {
             for &pred in preds {
                 if pred != subject_node && !dist_to_subject.contains_key(pred) {
                     dist_to_subject.insert(pred, 1);
@@ -2885,7 +3205,7 @@ impl ReputationLedger {
             if dist >= max_rev_depth {
                 continue;
             }
-            if let Some(preds) = reverse_adj.get(curr) {
+            if let Some(preds) = core_rev.get(curr) {
                 let next_dist = dist.saturating_add(1);
                 for &pred in preds {
                     if pred != subject_node && !dist_to_subject.contains_key(pred) {
@@ -2899,7 +3219,7 @@ impl ReputationLedger {
             return;
         }
 
-        // 2. Flow-band-pruned depth-limited forward DFS (`2 <= k <= 6`).
+        // 2. Flow-band-pruned, branch-capped depth-limited forward DFS (`2 <= k <= 6`).
         struct DfsCtx<'b, 'a> {
             subject_node: &'a str,
             outgoing: &'b BTreeMap<&'a str, Vec<(&'a str, u128)>>,
@@ -2907,7 +3227,22 @@ impl ReputationLedger {
             pair_txs: &'b BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
             cycles: &'b mut BTreeSet<Vec<String>>,
             circular_tx_ids: &'b mut BTreeSet<String>,
-            steps: usize,
+            window_steps: usize,
+            total_steps: &'b mut usize,
+        }
+
+        fn record_cycle<'a>(ctx: &mut DfsCtx<'_, 'a>, path: &[&'a str]) {
+            ctx.cycles.insert(canonicalize_cycle(path));
+            let len = path.len();
+            for idx in 0..len {
+                if let (Some(&u), Some(&v)) = (path.get(idx), path.get((idx + 1) % len))
+                    && let Some(tx_list) = ctx.pair_txs.get(&(u, v))
+                {
+                    for &tx_id in tx_list {
+                        ctx.circular_tx_ids.insert(tx_id.to_string());
+                    }
+                }
+            }
         }
 
         fn dfs_visit<'a>(
@@ -2918,19 +3253,61 @@ impl ReputationLedger {
             min_flow: u128,
             max_flow: u128,
         ) {
-            if ctx.steps >= MAX_WASH_DFS_STEPS {
+            if ctx.window_steps >= MAX_WASH_DFS_STEPS_PER_WINDOW
+                || *ctx.total_steps >= MAX_WASH_TOTAL_DFS_STEPS
+                || ctx.cycles.len() >= MAX_REPORTED_WASH_CYCLES
+            {
                 return;
             }
             let depth = path.len(); // 1..=MAX_WASH_CYCLE_LEN
             let Some(neighbors) = ctx.outgoing.get(curr) else {
                 return;
             };
-            for &(next, edge_flow) in neighbors {
-                if ctx.steps >= MAX_WASH_DFS_STEPS {
-                    return;
+
+            // Direct O(log deg+(curr)) closing-edge lookup so high out-degree decoys never hide a closing arc.
+            if depth >= 2
+                && let Ok(pos) = neighbors.binary_search_by_key(&ctx.subject_node, |&(n, _)| n)
+                && let Some(&(_, close_flow)) = neighbors.get(pos)
+            {
+                ctx.window_steps = ctx.window_steps.saturating_add(1);
+                *ctx.total_steps = ctx.total_steps.saturating_add(1);
+                if close_flow > 0 {
+                    let close_min = min_flow.min(close_flow);
+                    let close_max = max_flow.max(close_flow);
+                    if flows_within_conservation_tolerance(close_min, close_max) {
+                        record_cycle(ctx, path);
+                    }
                 }
-                ctx.steps = ctx.steps.saturating_add(1);
-                if next == curr || edge_flow == 0 {
+            }
+
+            if depth >= MAX_WASH_CYCLE_LEN || ctx.cycles.len() >= MAX_REPORTED_WASH_CYCLES {
+                return;
+            }
+
+            let remaining_hops = MAX_WASH_CYCLE_LEN.saturating_sub(depth);
+            let mut viable_children: Vec<(&'a str, u128, u128, u128)> = Vec::new();
+
+            for &(next, edge_flow) in neighbors {
+                if ctx.window_steps >= MAX_WASH_DFS_STEPS_PER_WINDOW
+                    || *ctx.total_steps >= MAX_WASH_TOTAL_DFS_STEPS
+                {
+                    break;
+                }
+                ctx.window_steps = ctx.window_steps.saturating_add(1);
+                *ctx.total_steps = ctx.total_steps.saturating_add(1);
+
+                if next == curr
+                    || next == ctx.subject_node
+                    || edge_flow == 0
+                    || visited.contains(next)
+                {
+                    continue;
+                }
+                let reachable = ctx
+                    .dist_to_subject
+                    .get(next)
+                    .is_some_and(|&d| d <= remaining_hops);
+                if !reachable {
                     continue;
                 }
                 let new_min = if depth == 1 {
@@ -2946,36 +3323,22 @@ impl ReputationLedger {
                 if !flows_within_conservation_tolerance(new_min, new_max) {
                     continue;
                 }
+                viable_children.push((next, edge_flow, new_min, new_max));
+            }
 
-                if next == ctx.subject_node {
-                    if depth >= 2 {
-                        ctx.cycles.insert(canonicalize_cycle(path));
-                        let len = path.len();
-                        for idx in 0..len {
-                            if let (Some(&u), Some(&v)) = (path.get(idx), path.get((idx + 1) % len))
-                                && let Some(tx_list) = ctx.pair_txs.get(&(u, v))
-                            {
-                                for &tx_id in tx_list {
-                                    ctx.circular_tx_ids.insert(tx_id.to_string());
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
+            // Sort deterministically by descending flow magnitude then canonical ID so $10.01 decoys
+            // cannot crowd out high-value wash edges when `viable_children.len() > MAX_WASH_DFS_BRANCH_FACTOR`.
+            viable_children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-                if depth >= MAX_WASH_CYCLE_LEN || visited.contains(next) {
-                    continue;
+            for (next, _edge_flow, new_min, new_max) in
+                viable_children.into_iter().take(MAX_WASH_DFS_BRANCH_FACTOR)
+            {
+                if ctx.window_steps >= MAX_WASH_DFS_STEPS_PER_WINDOW
+                    || *ctx.total_steps >= MAX_WASH_TOTAL_DFS_STEPS
+                    || ctx.cycles.len() >= MAX_REPORTED_WASH_CYCLES
+                {
+                    break;
                 }
-                let remaining_hops = MAX_WASH_CYCLE_LEN.saturating_sub(depth);
-                let reachable = ctx
-                    .dist_to_subject
-                    .get(next)
-                    .is_some_and(|&d| d <= remaining_hops);
-                if !reachable {
-                    continue;
-                }
-
                 visited.insert(next);
                 path.push(next);
                 dfs_visit(ctx, next, path, visited, new_min, new_max);
@@ -2990,12 +3353,13 @@ impl ReputationLedger {
         visited.insert(subject_node);
         let mut ctx = DfsCtx {
             subject_node,
-            outgoing,
+            outgoing: &core_out,
             dist_to_subject: &dist_to_subject,
             pair_txs,
             cycles,
             circular_tx_ids,
-            steps: 0,
+            window_steps: 0,
+            total_steps: total_dfs_steps,
         };
         dfs_visit(&mut ctx, subject_node, &mut path, &mut visited, 0, 0);
     }
@@ -3039,6 +3403,7 @@ impl ReputationLedger {
 
         let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut circular_tx_ids: BTreeSet<String> = BTreeSet::new();
+        let mut total_dfs_steps: usize = 0;
 
         let mut by_bucket: BTreeMap<WashCurrencyBucket, Vec<(&SettlementEdge, u128)>> =
             BTreeMap::new();
@@ -3125,19 +3490,17 @@ impl ReputationLedger {
                 }
 
                 let mut outgoing: BTreeMap<&str, Vec<(&str, u128)>> = BTreeMap::new();
-                let mut reverse_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
                 for (&(u, v), &flow) in &agg_flow {
                     outgoing.entry(u).or_default().push((v, flow));
-                    reverse_adj.entry(v).or_default().push(u);
                 }
 
                 Self::search_window_flow_conserving_cycles(
                     subject_str,
                     &outgoing,
-                    &reverse_adj,
                     &pair_txs,
                     &mut cycles,
                     &mut circular_tx_ids,
+                    &mut total_dfs_steps,
                 );
 
                 // Defense-in-depth: also detect multi-principal same-company wash rings
@@ -3172,18 +3535,16 @@ impl ReputationLedger {
                             .push(edge.transaction_id.as_str());
                     }
                     let mut co_out: BTreeMap<&str, Vec<(&str, u128)>> = BTreeMap::new();
-                    let mut co_rev: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
                     for (&(u_co, v_co), &flow) in &co_agg_flow {
                         co_out.entry(u_co).or_default().push((v_co, flow));
-                        co_rev.entry(v_co).or_default().push(u_co);
                     }
                     Self::search_window_flow_conserving_cycles(
                         subj_co,
                         &co_out,
-                        &co_rev,
                         &co_pair_txs,
                         &mut cycles,
                         &mut circular_tx_ids,
+                        &mut total_dfs_steps,
                     );
                 }
             }
@@ -3219,9 +3580,45 @@ impl ReputationLedger {
         let sink_company = subject_binding.principal_company_id.as_str();
 
         // 1. Identify all wash-flagged principals and circular transaction IDs across the ledger.
+        //    Pre-prune via O(V + E) directed 2-core over agent & company settlement graphs (`RT-35`)
+        //    so idle registered principals or pure DAG buyers/sellers never invoke wash DFS!
+        let mut global_agent_adj: BTreeMap<&str, Vec<(&str, u128)>> = BTreeMap::new();
+        let mut global_company_adj: BTreeMap<&str, Vec<(&str, u128)>> = BTreeMap::new();
+        for edge in self.settlement_edges.values() {
+            if edge.amount_minor == 0 || edge.buyer_agent_id == edge.seller_agent_id {
+                continue;
+            }
+            global_agent_adj
+                .entry(edge.buyer_agent_id.as_str())
+                .or_default()
+                .push((edge.seller_agent_id.as_str(), 1));
+            let u_co = self
+                .bindings
+                .get(edge.buyer_agent_id.as_str())
+                .map_or(edge.buyer_agent_id.as_str(), |b| {
+                    b.principal_company_id.as_str()
+                });
+            let v_co = self
+                .bindings
+                .get(edge.seller_agent_id.as_str())
+                .map_or(edge.seller_agent_id.as_str(), |b| {
+                    b.principal_company_id.as_str()
+                });
+            if u_co != v_co {
+                global_company_adj.entry(u_co).or_default().push((v_co, 1));
+            }
+        }
+        let (agent_2core, _) = prune_directed_2_core(&global_agent_adj);
+        let (company_2core, _) = prune_directed_2_core(&global_company_adj);
+
         let mut wash_flagged_principals: BTreeSet<&str> = BTreeSet::new();
         let mut all_circular_tx_ids: BTreeSet<String> = BTreeSet::new();
         for (aid, binding) in &self.bindings {
+            let in_2core = agent_2core.contains_key(aid.as_str())
+                || company_2core.contains_key(binding.principal_company_id.as_str());
+            if !in_2core {
+                continue;
+            }
             if let Ok(pid) = PrincipalId::parse(aid) {
                 let (cyc, txs) =
                     self.detect_wash_trading_for_agent(&pid, binding.principal_owner_epoch);
@@ -3677,6 +4074,78 @@ impl<'de> Deserialize<'de> for ReputationLedger {
         }
 
         let raw = RawReputationLedger::deserialize(deserializer)?;
+
+        // Upfront O(1) snapshot capacity enforcement BEFORE any signature verification loops (`RT-35`).
+        if raw.trusted_gate_verifying_keys.len() > MAX_TRUSTED_GATE_KEYS {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::trusted_gate_verifying_keys".to_string(),
+                    limit: MAX_TRUSTED_GATE_KEYS,
+                },
+            ));
+        }
+        if raw.bindings.len() > MAX_REGISTERED_PRINCIPALS {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::bindings".to_string(),
+                    limit: MAX_REGISTERED_PRINCIPALS,
+                },
+            ));
+        }
+        if raw.historical_verifying_keys.len() > MAX_REGISTERED_PRINCIPALS {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::historical_verifying_keys".to_string(),
+                    limit: MAX_REGISTERED_PRINCIPALS,
+                },
+            ));
+        }
+        if raw.attestations.len() > MAX_ATTESTATIONS_TOTAL
+            || raw.seen_attestation_ids.len() > MAX_ATTESTATIONS_TOTAL
+            || raw.seen_tx_subject_attestor.len() > MAX_ATTESTATIONS_TOTAL
+        {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::attestations".to_string(),
+                    limit: MAX_ATTESTATIONS_TOTAL,
+                },
+            ));
+        }
+        if raw.settlement_edges.len() > MAX_ATTESTATIONS_TOTAL {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::settlement_edges".to_string(),
+                    limit: MAX_ATTESTATIONS_TOTAL,
+                },
+            ));
+        }
+        if raw.security_slashes.len() > MAX_SECURITY_SLASHES
+            || raw.seen_slash_keys.len() > MAX_SECURITY_SLASHES
+        {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::security_slashes".to_string(),
+                    limit: MAX_SECURITY_SLASHES,
+                },
+            ));
+        }
+
+        let mut per_subject_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for att in &raw.attestations {
+            let count = per_subject_counts
+                .entry(att.subject_agent_id.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+            if *count > MAX_ATTESTATIONS_PER_SUBJECT {
+                return Err(serde::de::Error::custom(
+                    WebMcpGateError::CapacityExceeded {
+                        container: "ReputationLedger::attestations_per_subject".to_string(),
+                        limit: MAX_ATTESTATIONS_PER_SUBJECT,
+                    },
+                ));
+            }
+        }
+
         let mut ledger = Self::new();
 
         for (kid, vk) in raw.trusted_gate_verifying_keys {
@@ -3688,6 +4157,14 @@ impl<'de> Deserialize<'de> for ReputationLedger {
         ledger.revoked_registry = raw.revoked_registry;
 
         for (hist_pid, hist_vks) in raw.historical_verifying_keys {
+            if hist_vks.len() > MAX_HISTORICAL_KEYS_PER_PRINCIPAL {
+                return Err(serde::de::Error::custom(
+                    WebMcpGateError::CapacityExceeded {
+                        container: "ReputationLedger::historical_verifying_keys".to_string(),
+                        limit: MAX_HISTORICAL_KEYS_PER_PRINCIPAL,
+                    },
+                ));
+            }
             let pid = PrincipalId::parse(&hist_pid).map_err(serde::de::Error::custom)?;
             let mut normalized_set = BTreeSet::new();
             for vk_hex in hist_vks {
@@ -3753,7 +4230,34 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                 .map_err(serde::de::Error::custom)?;
         }
 
+        let mut verified_seen_att_ids = raw.seen_attestation_ids;
+        let mut verified_seen_tx_triples = raw.seen_tx_subject_attestor;
+        let mut seen_in_vec_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_in_vec_triples: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+
         for att in &raw.attestations {
+            if !seen_in_vec_ids.insert(att.attestation_id.as_str()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate attestation_id '{}' in ReputationLedger snapshot",
+                    att.attestation_id
+                )));
+            }
+            if !seen_in_vec_triples.insert((
+                att.transaction_id.as_str(),
+                att.subject_agent_id.as_str(),
+                att.attestor_agent_id.as_str(),
+            )) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate (transaction_id, subject, attestor) tuple in ReputationLedger snapshot for '{}'",
+                    att.transaction_id
+                )));
+            }
+            verified_seen_att_ids.insert(att.attestation_id.clone());
+            verified_seen_tx_triples.insert((
+                att.transaction_id.clone(),
+                att.subject_agent_id.clone(),
+                att.attestor_agent_id.clone(),
+            ));
             let subj =
                 PrincipalId::parse(&att.subject_agent_id).map_err(serde::de::Error::custom)?;
             let attestor =
@@ -3797,10 +4301,28 @@ impl<'de> Deserialize<'de> for ReputationLedger {
             validate_strict_ascii_token("EvidenceHash", ev).map_err(serde::de::Error::custom)?;
         }
 
+        let mut verified_seen_slashes = raw.seen_slash_keys;
+        let mut seen_in_vec_slashes: BTreeSet<(&str, ReputationTag, &str)> = BTreeSet::new();
+
         for slash in &raw.security_slashes {
             slash
                 .validate_canonical_fields()
                 .map_err(serde::de::Error::custom)?;
+            if !seen_in_vec_slashes.insert((
+                slash.subject_agent_id.as_str(),
+                slash.tag,
+                slash.evidence_hash.as_str(),
+            )) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate security slash in ReputationLedger snapshot for '{}'",
+                    slash.subject_agent_id
+                )));
+            }
+            verified_seen_slashes.insert((
+                slash.subject_agent_id.clone(),
+                slash.tag,
+                slash.evidence_hash.clone(),
+            ));
             let (Some(slash_id), Some(kid), Some(jws)) = (
                 slash.slash_id.as_ref(),
                 slash.gate_signer_kid.as_ref(),
@@ -3830,12 +4352,32 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                 .map_err(serde::de::Error::custom)?;
         }
 
+        if verified_seen_att_ids.len() > MAX_ATTESTATIONS_TOTAL
+            || verified_seen_tx_triples.len() > MAX_ATTESTATIONS_TOTAL
+        {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::attestations".to_string(),
+                    limit: MAX_ATTESTATIONS_TOTAL,
+                },
+            ));
+        }
+        if verified_seen_slashes.len() > MAX_SECURITY_SLASHES {
+            return Err(serde::de::Error::custom(
+                WebMcpGateError::CapacityExceeded {
+                    container: "ReputationLedger::security_slashes".to_string(),
+                    limit: MAX_SECURITY_SLASHES,
+                },
+            ));
+        }
+
         ledger.attestations = raw.attestations;
-        ledger.seen_attestation_ids = raw.seen_attestation_ids;
-        ledger.seen_tx_subject_attestor = raw.seen_tx_subject_attestor;
+        ledger.attestations_per_subject = per_subject_counts;
+        ledger.seen_attestation_ids = verified_seen_att_ids;
+        ledger.seen_tx_subject_attestor = verified_seen_tx_triples;
         ledger.settlement_edges = raw.settlement_edges;
         ledger.security_slashes = raw.security_slashes;
-        ledger.seen_slash_keys = raw.seen_slash_keys;
+        ledger.seen_slash_keys = verified_seen_slashes;
         Ok(ledger)
     }
 }
@@ -8717,6 +9259,624 @@ mod tests {
                 &ledger
             )?,
             0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rt35_reputation_ledger_enforces_capacity_caps_snapshot_bounds_and_dense_wash_dfs_budget()
+    -> Result<(), WebMcpGateError> {
+        assert_eq!(MAX_REGISTERED_PRINCIPALS, 16_384);
+        assert_eq!(MAX_ATTESTATIONS_TOTAL, 65_536);
+        assert_eq!(MAX_ATTESTATIONS_PER_SUBJECT, 2_048);
+        assert_eq!(MAX_SECURITY_SLASHES, 16_384);
+
+        let gate = derive_identity("rt35-gate");
+        let mut capped = ReputationLedger::new()
+            .with_capacity_limits(3, 3, 2, 1)
+            .with_trusted_gate_key(gate.kid(), gate.verifying_key_bytes())?;
+
+        // Trusted gate key cap (`MAX_TRUSTED_GATE_KEYS = 256`).
+        let mut key_cap_ledger = ReputationLedger::new();
+        for idx in 0..MAX_TRUSTED_GATE_KEYS {
+            let gk = derive_identity(&format!("rt35-gk-{idx}"));
+            key_cap_ledger
+                .register_trusted_gate_key(format!("gk-{idx}"), gk.verifying_key_bytes())?;
+        }
+        let gk_over = derive_identity("rt35-gk-over");
+        assert!(matches!(
+            key_cap_ledger.register_trusted_gate_key("gk-over", gk_over.verifying_key_bytes()),
+            Err(WebMcpGateError::CapacityExceeded {
+                ref container,
+                limit: MAX_TRUSTED_GATE_KEYS
+            }) if container == "ReputationLedger::trusted_gate_verifying_keys"
+        ));
+
+        let k_a = derive_identity("rt35-a");
+        let k_b = derive_identity("rt35-b");
+        let k_c = derive_identity("rt35-c");
+        let k_d = derive_identity("rt35-d");
+
+        // Oversize metadata URL (> 512 bytes) fails closed with CapacityExceeded.
+        let mut oversize_binding = make_binding(
+            "rt35-oversize",
+            "rt35_co_over",
+            KyaVerificationTier::Unverified,
+            &k_d,
+        );
+        oversize_binding.a2a_card_url = Some(format!("https://example.com/{}", "a".repeat(520)));
+        assert!(matches!(
+            capped.register_agent(oversize_binding),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_BINDING_METADATA_BYTES,
+                ..
+            })
+        ));
+
+        capped.register_agent(make_binding(
+            "rt35-a",
+            "rt35_co_a",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k_a,
+        ))?;
+        capped.register_agent(make_binding(
+            "rt35-b",
+            "rt35_co_b",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k_b,
+        ))?;
+        capped.register_agent(make_binding(
+            "rt35-c",
+            "rt35_co_c",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k_c,
+        ))?;
+        assert!(matches!(
+            capped.register_agent(make_binding(
+                "rt35-d",
+                "rt35_co_d",
+                KyaVerificationTier::Unverified,
+                &k_d,
+            )),
+            Err(WebMcpGateError::CapacityExceeded {
+                ref container,
+                limit: 3
+            }) if container == "ReputationLedger::bindings"
+        ));
+
+        // Per-subject attestation cap (`max_attestations_per_subject = 2`) and total cap (`3`).
+        let r1 = make_settlement_receipt("rt35-tx-1", "rt35-b", "rt35-a", 5_000, "USD", &gate)?;
+        let a1 = make_signed_attestation(
+            "rt35-att-1",
+            "rt35-a",
+            ReputationRole::Seller,
+            1,
+            "rt35-b",
+            &r1,
+            9_000,
+            vec![ReputationTag::PaymentSettledOnTime],
+            1_700_000_100,
+            &k_b,
+        )?;
+
+        // Oversize tag vector (`> MAX_ATTESTATION_TAGS`) fails closed with CapacityExceeded.
+        let mut many_tags_att = a1.clone();
+        many_tags_att.attestation_id = "rt35-att-tags".to_string();
+        many_tags_att.tags = vec![ReputationTag::PaymentSettledOnTime; MAX_ATTESTATION_TAGS + 1];
+        assert!(matches!(
+            many_tags_att.validate_canonical_fields(),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_ATTESTATION_TAGS,
+                ..
+            })
+        ));
+
+        capped.record_receipt_backed_attestation(a1, &r1, &k_b.verifying_key_bytes())?;
+
+        let r2 = make_settlement_receipt("rt35-tx-2", "rt35-c", "rt35-a", 6_000, "USD", &gate)?;
+        let a2 = make_signed_attestation(
+            "rt35-att-2",
+            "rt35-a",
+            ReputationRole::Seller,
+            1,
+            "rt35-c",
+            &r2,
+            9_000,
+            vec![ReputationTag::FulfillmentOnTime],
+            1_700_000_200,
+            &k_c,
+        )?;
+        capped.record_receipt_backed_attestation(a2, &r2, &k_c.verifying_key_bytes())?;
+
+        let r3 = make_settlement_receipt("rt35-tx-3", "rt35-b", "rt35-a", 7_000, "USD", &gate)?;
+        let a3_over_subj = make_signed_attestation(
+            "rt35-att-3",
+            "rt35-a",
+            ReputationRole::Seller,
+            1,
+            "rt35-b",
+            &r3,
+            9_000,
+            vec![ReputationTag::PriceIntegrity],
+            1_700_000_300,
+            &k_b,
+        )?;
+        assert!(matches!(
+            capped.record_receipt_backed_attestation(a3_over_subj, &r3, &k_b.verifying_key_bytes()),
+            Err(WebMcpGateError::CapacityExceeded {
+                ref container,
+                limit: 2
+            }) if container == "ReputationLedger::attestations_per_subject"
+        ));
+
+        // 3rd total attestation on a different subject (`rt35-b`) succeeds, then 4th total fails!
+        let r4 = make_settlement_receipt("rt35-tx-4", "rt35-a", "rt35-b", 5_500, "USD", &gate)?;
+        let a4_ok = make_signed_attestation(
+            "rt35-att-4",
+            "rt35-b",
+            ReputationRole::Seller,
+            1,
+            "rt35-a",
+            &r4,
+            9_200,
+            vec![ReputationTag::PaymentSettledOnTime],
+            1_700_000_400,
+            &k_a,
+        )?;
+        capped.record_receipt_backed_attestation(a4_ok, &r4, &k_a.verifying_key_bytes())?;
+
+        let r5 = make_settlement_receipt("rt35-tx-5", "rt35-c", "rt35-b", 6_500, "USD", &gate)?;
+        let a5_over_total = make_signed_attestation(
+            "rt35-att-5",
+            "rt35-b",
+            ReputationRole::Seller,
+            1,
+            "rt35-c",
+            &r5,
+            9_200,
+            vec![ReputationTag::PaymentSettledOnTime],
+            1_700_000_500,
+            &k_c,
+        )?;
+        assert!(matches!(
+            capped.record_receipt_backed_attestation(a5_over_total, &r5, &k_c.verifying_key_bytes()),
+            Err(WebMcpGateError::CapacityExceeded {
+                ref container,
+                limit: 3
+            }) if container == "ReputationLedger::attestations"
+        ));
+
+        // Security slash cap (`max_security_slashes = 1`).
+        let _ = capped.record_gate_signed_security_slash(
+            "rt35-slash-1",
+            "rt35-c",
+            ReputationTag::SecurityViolationInjection,
+            "ev-hash-1",
+            1_700_000_600,
+            &gate,
+        )?;
+        assert!(matches!(
+            capped.record_gate_signed_security_slash(
+                "rt35-slash-2",
+                "rt35-b",
+                ReputationTag::SecurityViolationRugPull,
+                "ev-hash-2",
+                1_700_000_700,
+                &gate,
+            ),
+            Err(WebMcpGateError::CapacityExceeded {
+                ref container,
+                limit: 1
+            }) if container == "ReputationLedger::security_slashes"
+        ));
+
+        // Valid snapshot round-trips cleanly and reconstructs per-subject attestation indices.
+        let mut clean_snap_ledger = make_ledger_with_gate(&gate)?;
+        clean_snap_ledger.register_agent(make_binding(
+            "rt35-a",
+            "rt35_co_a",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k_a,
+        ))?;
+        clean_snap_ledger.register_agent(make_binding(
+            "rt35-b",
+            "rt35_co_b",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &k_b,
+        ))?;
+        let r_snap =
+            make_settlement_receipt("rt35-snap-1", "rt35-b", "rt35-a", 5_000, "USD", &gate)?;
+        let a_snap = make_signed_attestation(
+            "rt35-snap-att-1",
+            "rt35-a",
+            ReputationRole::Seller,
+            1,
+            "rt35-b",
+            &r_snap,
+            9_100,
+            vec![ReputationTag::PaymentSettledOnTime],
+            1_700_000_100,
+            &k_b,
+        )?;
+        clean_snap_ledger.record_receipt_backed_attestation(
+            a_snap.clone(),
+            &r_snap,
+            &k_b.verifying_key_bytes(),
+        )?;
+        let snap_json = serde_json::to_string(&clean_snap_ledger)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let restored: ReputationLedger = serde_json::from_str(&snap_json)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(restored, clean_snap_ledger);
+
+        // Snapshot deserialization MUST fail closed with CapacityExceeded when exceeding hard caps:
+        let empty_snap = serde_json::to_value(ReputationLedger::new())
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+
+        // (a) `seenAttestationIds` > MAX_ATTESTATIONS_TOTAL (65,536)
+        let mut over_att_val = empty_snap.clone();
+        over_att_val["seenAttestationIds"] = serde_json::Value::Array(
+            (0..=MAX_ATTESTATIONS_TOTAL)
+                .map(|idx| serde_json::Value::String(format!("id-{idx}")))
+                .collect(),
+        );
+        let err_att_total = serde_json::from_value::<ReputationLedger>(over_att_val)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err_att_total.contains("capacity exceeded") || err_att_total.contains("65536"),
+            "expected CapacityExceeded for >65536 attestation IDs, got: {err_att_total}"
+        );
+
+        // (b) `attestations` per subject > MAX_ATTESTATIONS_PER_SUBJECT (2,048)
+        let single_att_val = serde_json::to_value(&a_snap)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let mut over_per_subj_val = empty_snap.clone();
+        over_per_subj_val["attestations"] = serde_json::Value::Array(
+            (0..=MAX_ATTESTATIONS_PER_SUBJECT)
+                .map(|_| single_att_val.clone())
+                .collect(),
+        );
+        let err_per_subj = serde_json::from_value::<ReputationLedger>(over_per_subj_val)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err_per_subj.contains("attestations_per_subject") || err_per_subj.contains("2048"),
+            "expected CapacityExceeded for >2048 per-subject attestations, got: {err_per_subj}"
+        );
+
+        // (c) `seenSlashKeys` > MAX_SECURITY_SLASHES (16,384)
+        let mut over_slashes_val = empty_snap.clone();
+        over_slashes_val["seenSlashKeys"] = serde_json::Value::Array(
+            (0..=MAX_SECURITY_SLASHES)
+                .map(|idx| {
+                    json!([
+                        "subj-a",
+                        "security_violation_injection",
+                        format!("ev-{idx}")
+                    ])
+                })
+                .collect(),
+        );
+        let err_slashes = serde_json::from_value::<ReputationLedger>(over_slashes_val)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err_slashes.contains("security_slashes") || err_slashes.contains("16384"),
+            "expected CapacityExceeded for >16384 slashes, got: {err_slashes}"
+        );
+
+        // (d) `bindings` > MAX_REGISTERED_PRINCIPALS (16,384)
+        let sample_binding_val = serde_json::to_value(make_binding(
+            "rt35-a",
+            "rt35_co_a",
+            KyaVerificationTier::Unverified,
+            &k_a,
+        ))
+        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let mut over_bindings_map = serde_json::Map::new();
+        for idx in 0..=MAX_REGISTERED_PRINCIPALS {
+            over_bindings_map.insert(format!("p-{idx}"), sample_binding_val.clone());
+        }
+        let mut over_bindings_val = empty_snap;
+        over_bindings_val["bindings"] = serde_json::Value::Object(over_bindings_map);
+        let err_bindings = serde_json::from_value::<ReputationLedger>(over_bindings_val)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err_bindings.contains("bindings") || err_bindings.contains("16384"),
+            "expected CapacityExceeded for >16384 principals, got: {err_bindings}"
+        );
+
+        // Dense adversarial wash-trading settlement clique (`14` clique nodes + `16` DAG decoy leaves):
+        // Deterministic 2-core peeling + branch/step bounds finish rapidly without combinatorial blowup!
+        let mut dense_ledger = make_ledger_with_gate(&gate)?;
+        let clique_n = 14_usize;
+        let mut clique_keys = Vec::with_capacity(clique_n);
+        for i in 0..clique_n {
+            let key = derive_identity(&format!("rt35-clique-{i:02}"));
+            dense_ledger.register_agent(make_binding(
+                &format!("clique-{i:02}"),
+                &format!("clique_co_{i:02}"),
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &key,
+            ))?;
+            clique_keys.push(key);
+        }
+        for d in 0..16_usize {
+            let d_key = derive_identity(&format!("rt35-decoy-{d:02}"));
+            dense_ledger.register_agent(make_binding(
+                &format!("decoy-{d:02}"),
+                &format!("decoy_co_{d:02}"),
+                KyaVerificationTier::Unverified,
+                &d_key,
+            ))?;
+            // Pure DAG sink edge (`clique-00 -> decoy-d`) peeled in O(V + E) by 2-core pruning.
+            dense_ledger.settlement_edges.insert(
+                format!("tx-decoy-{d:02}"),
+                SettlementEdge {
+                    transaction_id: format!("tx-decoy-{d:02}"),
+                    buyer_agent_id: "clique-00".to_string(),
+                    seller_agent_id: format!("decoy-{d:02}"),
+                    buyer_owner_epoch: Some(1),
+                    seller_owner_epoch: Some(1),
+                    amount_minor: 10_000,
+                    currency: "USD".to_string(),
+                    settled_at_unix: 1_700_050_000,
+                },
+            );
+        }
+        for u in 0..clique_n {
+            for v in 0..clique_n {
+                if u == v {
+                    continue;
+                }
+                let tx_id = format!("tx-clq-{u:02}-{v:02}");
+                dense_ledger.settlement_edges.insert(
+                    tx_id.clone(),
+                    SettlementEdge {
+                        transaction_id: tx_id,
+                        buyer_agent_id: format!("clique-{u:02}"),
+                        seller_agent_id: format!("clique-{v:02}"),
+                        buyer_owner_epoch: Some(1),
+                        seller_owner_epoch: Some(1),
+                        amount_minor: 10_000,
+                        currency: "USD".to_string(),
+                        settled_at_unix: 1_700_050_000,
+                    },
+                );
+            }
+        }
+        let breakdown = dense_ledger.evaluate_agent_reputation("clique-00")?;
+        assert!(breakdown.wash_trading_flagged);
+        assert!(!breakdown.wash_trading_cycles.is_empty());
+        assert!(breakdown.wash_trading_cycles.len() <= MAX_REPORTED_WASH_CYCLES);
+        assert_eq!(
+            dense_ledger
+                .compute_max_flow_trust_cap(&PrincipalId::parse("clique-00")?, 1_700_050_100),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rt40_complete_branch_coverage_discount_minimum_reputation_and_decoupled_floors()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt40-full-gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
+
+        let wash_a_key = derive_identity("rt40-wash-a");
+        let wash_b_key = derive_identity("rt40-wash-b");
+        let slashed_key = derive_identity("rt40-slashed");
+        let unverified_key = derive_identity("rt40-unverified");
+        let clean_kyb_key = derive_identity("rt40-clean-kyb");
+        let mid_did_key = derive_identity("rt40-mid-did");
+
+        for (id, co, tier, key) in [
+            (
+                "rt40-wash-a",
+                "rt40_wash_co_a",
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &wash_a_key,
+            ),
+            (
+                "rt40-wash-b",
+                "rt40_wash_co_b",
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &wash_b_key,
+            ),
+            (
+                "rt40-slashed",
+                "rt40_slashed_co",
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &slashed_key,
+            ),
+            (
+                "rt40-unverified",
+                "rt40_unv_co",
+                KyaVerificationTier::Unverified,
+                &unverified_key,
+            ),
+            (
+                "rt40-clean-kyb",
+                "rt40_clean_co",
+                KyaVerificationTier::VerifiedEnterpriseKyb,
+                &clean_kyb_key,
+            ),
+            (
+                "rt40-mid-did",
+                "rt40_mid_did_co",
+                KyaVerificationTier::DomainVerifiedDidWeb,
+                &mid_did_key,
+            ),
+        ] {
+            ledger.register_agent(make_binding(id, co, tier, key))?;
+        }
+
+        // Reciprocal 2-node wash trade between VerifiedEnterpriseKyb `rt40-wash-a` and `rt40-wash-b`:
+        // Post-penalty score remains 40 (>= default buyer floor 30), yet wash flag MUST force
+        // 0 autonomous discount AND `require_minimum_reputation` rejection!
+        let r_ab = make_settlement_receipt(
+            "rt40-wash-ab",
+            "rt40-wash-a",
+            "rt40-wash-b",
+            50_000,
+            "USD",
+            &gate,
+        )?;
+        let a_ab = make_signed_attestation(
+            "rt40-att-ab",
+            "rt40-wash-b",
+            ReputationRole::Seller,
+            1,
+            "rt40-wash-a",
+            &r_ab,
+            9_500,
+            vec![ReputationTag::PaymentSettledOnTime],
+            1_700_010_000,
+            &wash_a_key,
+        )?;
+        ledger.record_receipt_backed_attestation(a_ab, &r_ab, &wash_a_key.verifying_key_bytes())?;
+
+        let r_ba = make_settlement_receipt(
+            "rt40-wash-ba",
+            "rt40-wash-b",
+            "rt40-wash-a",
+            50_000,
+            "USD",
+            &gate,
+        )?;
+        let a_ba = make_signed_attestation(
+            "rt40-att-ba",
+            "rt40-wash-a",
+            ReputationRole::Seller,
+            1,
+            "rt40-wash-b",
+            &r_ba,
+            9_500,
+            vec![ReputationTag::PaymentSettledOnTime],
+            1_700_010_100,
+            &wash_b_key,
+        )?;
+        ledger.record_receipt_backed_attestation(a_ba, &r_ba, &wash_b_key.verifying_key_bytes())?;
+
+        let policy = ReputationTrustPolicy::default();
+        let wash_breakdown = ledger.evaluate_agent_reputation("rt40-wash-a")?;
+        assert!(wash_breakdown.wash_trading_flagged);
+        assert!(wash_breakdown.score >= policy.min_buyer_score_for_allowed);
+        assert_eq!(
+            policy.try_effective_max_autonomous_discount_bps("rt40-wash-a", 1_200, &ledger)?,
+            0
+        );
+        assert_eq!(
+            policy.effective_max_autonomous_discount_bps("rt40-wash-a", 1_200, &ledger),
+            0
+        );
+        assert!(matches!(
+            policy.require_minimum_reputation("rt40-wash-a", 30, &ledger),
+            Err(WebMcpGateError::ReputationInsufficient { .. })
+        ));
+
+        // Quarantined buyer (`SignedSecuritySlash`) gets 0 autonomous discount and fails `require_minimum_reputation`.
+        let _ = ledger.record_gate_signed_security_slash(
+            "rt40-slash-1",
+            "rt40-slashed",
+            ReputationTag::SecurityViolationRugPull,
+            "rt40-evidence-1",
+            1_700_010_200,
+            &gate,
+        )?;
+        assert_eq!(
+            policy.try_effective_max_autonomous_discount_bps("rt40-slashed", 1_200, &ledger)?,
+            0
+        );
+        assert_eq!(
+            policy.effective_max_autonomous_discount_bps("rt40-slashed", 1_200, &ledger),
+            0
+        );
+        assert!(matches!(
+            policy.require_minimum_reputation("rt40-slashed", 10, &ledger),
+            Err(WebMcpGateError::ReputationInsufficient { score: 0, .. })
+        ));
+
+        // Clean Unverified buyer (score 35 >= 30) is clamped to `max_autonomous_discount_for_unverified_buyer_bps` (300),
+        // while clean VerifiedEnterpriseKyb buyer (score 60) receives full `1_200` bps.
+        assert_eq!(
+            policy.try_effective_max_autonomous_discount_bps("rt40-unverified", 1_200, &ledger)?,
+            300
+        );
+        assert_eq!(
+            policy.try_effective_max_autonomous_discount_bps("rt40-clean-kyb", 1_200, &ledger)?,
+            1_200
+        );
+        assert_eq!(
+            policy
+                .require_minimum_reputation("rt40-clean-kyb", 60, &ledger)?
+                .score,
+            60
+        );
+
+        // Non-canonical / whitespace / uppercase agent IDs fail closed across all entrypoints.
+        for bad_id in ["", "   ", "rt40-clean-kyb ", "RT40_UPPER"] {
+            assert!(matches!(
+                policy.try_effective_max_autonomous_discount_bps(bad_id, 1_200, &ledger),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert_eq!(
+                policy.effective_max_autonomous_discount_bps(bad_id, 1_200, &ledger),
+                0
+            );
+            assert!(matches!(
+                policy.require_minimum_reputation(bad_id, 30, &ledger),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+        }
+
+        // Opposite direction of decoupled floors: higher seller HITL floor (60) vs lower buyer floor (30).
+        let strict_seller_policy = ReputationTrustPolicy {
+            min_seller_score_for_hitl_allowed: 60,
+            min_buyer_score_for_allowed: 30,
+            ..ReputationTrustPolicy::default()
+        };
+        assert!(matches!(
+            strict_seller_policy.evaluate_trust_gate(
+                "rt40-mid-did",
+                ReputationRole::Seller,
+                false,
+                SalesPaymentRail::CardNetworkAp2,
+                &ledger
+            )?,
+            TrustGateDecision::HardBlocked {
+                role: ReputationRole::Seller,
+                score: 50,
+                ..
+            }
+        ));
+        assert!(matches!(
+            strict_seller_policy.evaluate_trust_gate(
+                "rt40-mid-did",
+                ReputationRole::Buyer,
+                false,
+                SalesPaymentRail::CardNetworkAp2,
+                &ledger
+            )?,
+            TrustGateDecision::StepUpRequired {
+                role: ReputationRole::Buyer,
+                score: 50,
+                ..
+            }
+        ));
+        assert_eq!(
+            strict_seller_policy.try_effective_max_autonomous_discount_bps(
+                "rt40-mid-did",
+                1_000,
+                &ledger
+            )?,
+            1_000
         );
         Ok(())
     }
