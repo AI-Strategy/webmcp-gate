@@ -21,20 +21,33 @@
 //!   exceeded) and no valid [`HitlApprovalTicket`] is attached, [`verify_ap2_checkout_gate`]
 //!   returns `Ok(SalesGateOutcome::PauseForHitl { task_state: TaskState::InputRequired, .. })`
 //!   *without* marking [`IdempotencyLedger`] spent, allowing clean resume once approved.
+//! - **Principal-Bound Key Rings & Cross-Layer Signer Parity (`v0.4.0` — `RT-02`, `RT-04`, `RT-24`, `RT-30`):**
+//!   Flat key maps allow a valid tenant-A key to sign mandates claiming tenant-B's `buyer_company_id`
+//!   or `merchant_id`. [`SalesGatePolicy`] binds every trusted Ed25519 key to its exact principal
+//!   scope via [`BuyerKeyRecord`], [`MerchantKeyRecord`], and [`HitlSurfaceKeyRecord`], failing
+//!   closed if legacy unbound keys exist, enforcing `intent.signer_kid == cart.buyer_kid == payment.signer_kid`
+//!   plus `caller_id == intent.buyer_agent_id`, explicit RFC 8725 `typ` headers, negotiated net-terms
+//!   rail parity (`payment_net_days == 0 => !InvoiceNetTerms`), and single-spend deal hashes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::a2a::{A2aArtifact, TaskState, build_hitl_challenge_artifact};
 use crate::attestation::{
-    Ed25519Identity, SignedAuditReceipt, base64url_decode, base64url_encode, verify_detached_jws,
+    Ed25519Identity, JwsArtifactTyp, SignedAuditReceipt, base64url_decode, base64url_encode,
+    verify_detached_jws_with_typ,
 };
 use crate::error::WebMcpGateError;
 use crate::jcs::{canonicalize_jcs, jcs_sha256_hex};
 use crate::policy::WebMcpGatePolicy;
+use crate::types::{
+    BoundedLruMap, CanonicalHex64, CanonicalOrigin, CompanyId, CurrencySpec, PrincipalId,
+};
+use crate::verified_kernel::{capabilities::AdmittedAp2Settlement, decide_ap2_settlement};
 
 /// Canonical AP2 Verifiable Credential Type (`vct`) for Layer 1 [`IntentMandate`].
 pub const VCT_INTENT_MANDATE_V1: &str = "mandate.intent.1";
@@ -127,18 +140,12 @@ fn default_vct_payment() -> String {
     VCT_PAYMENT_MANDATE_V1.to_string()
 }
 
-fn validate_currency_code(currency: &str) -> Result<(), WebMcpGateError> {
-    let trimmed = currency.trim();
-    if !(3..=6).contains(&trimmed.len())
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-    {
-        return Err(WebMcpGateError::SalesMandateError(format!(
-            "invalid uppercase currency/asset code '{currency}' (expected 3-6 ASCII uppercase chars e.g. 'USD', 'USDC')"
-        )));
-    }
-    Ok(())
+fn validate_currency_code(currency: &str) -> Result<CurrencySpec, WebMcpGateError> {
+    CurrencySpec::from_registry(currency).map_err(|e| {
+        WebMcpGateError::SalesMandateError(format!(
+            "invalid or unsupported settlement currency '{currency}': {e}"
+        ))
+    })
 }
 
 /// Enforces PCI-DSS Zero-Raw-PAN and Zero-Raw-Secret invariants on [`PaymentMandate::payment_instrument_ref`].
@@ -356,17 +363,22 @@ impl IntentMandate {
         jcs_sha256_hex(&self.unsigned_claims())
     }
 
-    /// Sets `signer_kid`, signs the RFC 8785 JCS unsigned claims with `signer`, and returns
-    /// `intent_hash_sha256`.
+    /// Sets `signer_kid`, signs the RFC 8785 JCS unsigned claims with `signer` using
+    /// [`JwsArtifactTyp::Ap2IntentMandate`], and returns `intent_hash_sha256`.
     pub fn sign_with(&mut self, signer: &Ed25519Identity) -> Result<String, WebMcpGateError> {
+        let _ = PrincipalId::parse(&self.buyer_agent_id)?;
+        let _ = CompanyId::parse(&self.buyer_company_id)?;
+        validate_currency_code(&self.currency)?;
         self.signer_kid = signer.kid().to_string();
-        let jws = signer.sign_detached_jws(&self.unsigned_claims())?;
+        let jws = signer
+            .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::Ap2IntentMandate)?;
         self.detached_jws = jws;
         self.compute_intent_hash_sha256()
     }
 
-    /// Verifies `vct`, structural bounds, expiry against `now_unix`, and Ed25519 detached JWS
-    /// signature against `expected_vk_bytes`, returning `intent_hash_sha256`.
+    /// Verifies `vct`, canonical principal/company identifiers, structural bounds, expiry against
+    /// `now_unix`, and Ed25519 detached JWS signature (`typ = "ap2-intent-mandate+jws"`) against
+    /// `expected_vk_bytes`, returning `intent_hash_sha256`.
     pub fn verify_and_hash(
         &self,
         expected_vk_bytes: &[u8; 32],
@@ -389,6 +401,8 @@ impl IntentMandate {
                     .to_string(),
             ));
         }
+        let _ = PrincipalId::parse(&self.buyer_agent_id)?;
+        let _ = CompanyId::parse(&self.buyer_company_id)?;
         if self.allowed_merchants.is_empty() {
             return Err(WebMcpGateError::SalesMandateError(
                 "IntentMandate allowed_merchants must not be empty".to_string(),
@@ -399,7 +413,7 @@ impl IntentMandate {
                 "IntentMandate max_amount_minor must be > 0".to_string(),
             ));
         }
-        validate_currency_code(&self.currency)?;
+        let _ = validate_currency_code(&self.currency)?;
         if self.expires_at_unix <= self.issued_at_unix {
             return Err(WebMcpGateError::SalesMandateError(
                 "IntentMandate expires_at_unix must be strictly greater than issued_at_unix"
@@ -413,10 +427,11 @@ impl IntentMandate {
             )));
         }
 
-        let header = verify_detached_jws(
+        let header = verify_detached_jws_with_typ(
             &self.detached_jws,
             &self.unsigned_claims(),
             expected_vk_bytes,
+            JwsArtifactTyp::Ap2IntentMandate,
         )
         .map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
@@ -448,6 +463,31 @@ pub struct SalesLineItem {
     pub subtotal_minor: u64,
 }
 
+/// Negotiated commercial Give-Get concessions cryptographically bound inside [`CartMandate`]
+/// (`RT-04`, `RT-24`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NegotiatedCommercialTerms {
+    #[serde(
+        default,
+        alias = "negotiation_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub negotiation_id: Option<String>,
+    #[serde(
+        default,
+        alias = "governance_policy_hash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub governance_policy_hash: Option<String>,
+    #[serde(alias = "payment_net_days")]
+    pub payment_net_days: u16,
+    #[serde(alias = "delivery_sla_days")]
+    pub delivery_sla_days: u16,
+    #[serde(alias = "warranty_months")]
+    pub warranty_months: u16,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UnsignedCartClaims<'a> {
@@ -457,6 +497,8 @@ struct UnsignedCartClaims<'a> {
     intent_hash_sha256: &'a str,
     merchant_id: &'a str,
     merchant_origin: &'a str,
+    merchant_kid: &'a str,
+    buyer_kid: &'a str,
     state_version: u64,
     line_items: &'a [SalesLineItem],
     discount_minor: u64,
@@ -464,6 +506,10 @@ struct UnsignedCartClaims<'a> {
     total_amount_minor: u64,
     currency: &'a str,
     expires_at_unix: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_proposal_hash_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    negotiated_terms: Option<&'a NegotiatedCommercialTerms>,
 }
 
 /// Layer 2 AP2 `CartMandate` (`vct: "mandate.checkout.1"`), dual-signed by Merchant and Buyer.
@@ -495,6 +541,18 @@ pub struct CartMandate {
     pub currency: String,
     #[serde(alias = "expires_at_unix")]
     pub expires_at_unix: u64,
+    #[serde(
+        default,
+        alias = "accepted_proposal_hash_sha256",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accepted_proposal_hash_sha256: Option<String>,
+    #[serde(
+        default,
+        alias = "negotiated_terms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub negotiated_terms: Option<NegotiatedCommercialTerms>,
     #[serde(default, alias = "merchant_kid")]
     pub merchant_kid: String,
     #[serde(default, alias = "merchant_authorization_jws")]
@@ -514,6 +572,8 @@ impl CartMandate {
             intent_hash_sha256: &self.intent_hash_sha256,
             merchant_id: &self.merchant_id,
             merchant_origin: &self.merchant_origin,
+            merchant_kid: &self.merchant_kid,
+            buyer_kid: &self.buyer_kid,
             state_version: self.state_version,
             line_items: &self.line_items,
             discount_minor: self.discount_minor,
@@ -521,6 +581,8 @@ impl CartMandate {
             total_amount_minor: self.total_amount_minor,
             currency: &self.currency,
             expires_at_unix: self.expires_at_unix,
+            accepted_proposal_hash_sha256: self.accepted_proposal_hash_sha256.as_deref(),
+            negotiated_terms: self.negotiated_terms.as_ref(),
         }
     }
 
@@ -613,43 +675,73 @@ impl CartMandate {
         Ok(base64url_encode(&hash_bytes))
     }
 
-    /// Signs the cart claims with the Merchant/Seller Ed25519 identity (`merchant_authorization_jws`).
+    /// Signs the cart claims with the Merchant/Seller Ed25519 identity (`merchant_authorization_jws`)
+    /// using [`JwsArtifactTyp::Ap2CartMerchantAuth`].
+    ///
+    /// Requires `self.buyer_kid` to be pre-populated so both `merchant_kid` and `buyer_kid` are
+    /// cryptographically bound inside [`UnsignedCartClaims`] (`RT-02`, `RT-04`).
     pub fn sign_merchant(
         &mut self,
         merchant_signer: &Ed25519Identity,
-    ) -> Result<(), WebMcpGateError> {
+    ) -> Result<String, WebMcpGateError> {
         self.verify_checked_arithmetic()?;
+        let _ = PrincipalId::parse(&self.merchant_id)?;
+        let _ = CanonicalOrigin::parse(&self.merchant_origin)?;
+        let _ = validate_currency_code(&self.currency)?;
+        if self.buyer_kid.trim().is_empty() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "CartMandate::sign_merchant requires non-empty buyer_kid so UnsignedCartClaims binds both counterparty keys"
+                    .to_string(),
+            ));
+        }
         self.merchant_kid = merchant_signer.kid().to_string();
-        self.merchant_authorization_jws =
-            merchant_signer.sign_detached_jws(&self.unsigned_claims())?;
-        Ok(())
+        self.merchant_authorization_jws = merchant_signer.sign_detached_jws_typed(
+            &self.unsigned_claims(),
+            JwsArtifactTyp::Ap2CartMerchantAuth,
+        )?;
+        self.compute_checkout_hash_sha256()
     }
 
-    /// Counter-signs the cart claims with the Buyer Ed25519 identity (`buyer_confirmation_jws`).
+    /// Counter-signs the cart claims with the Buyer Ed25519 identity (`buyer_confirmation_jws`)
+    /// using [`JwsArtifactTyp::Ap2CartBuyerConfirm`].
     pub fn sign_buyer(&mut self, buyer_signer: &Ed25519Identity) -> Result<(), WebMcpGateError> {
         self.verify_checked_arithmetic()?;
+        let _ = validate_currency_code(&self.currency)?;
+        if !self.buyer_kid.trim().is_empty() && self.buyer_kid != buyer_signer.kid() {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "CartMandate buyer_kid '{}' does not match buyer_signer kid '{}'",
+                self.buyer_kid,
+                buyer_signer.kid()
+            )));
+        }
         self.buyer_kid = buyer_signer.kid().to_string();
-        self.buyer_confirmation_jws = buyer_signer.sign_detached_jws(&self.unsigned_claims())?;
+        self.buyer_confirmation_jws = buyer_signer.sign_detached_jws_typed(
+            &self.unsigned_claims(),
+            JwsArtifactTyp::Ap2CartBuyerConfirm,
+        )?;
         Ok(())
     }
 
-    /// Signs both `merchant_authorization_jws` and `buyer_confirmation_jws`, returning `checkout_hash_sha256`.
+    /// Signs both `merchant_authorization_jws` and `buyer_confirmation_jws`, binding both
+    /// `merchant_kid` and `buyer_kid` into [`UnsignedCartClaims`] and returning `checkout_hash_sha256`.
     pub fn sign_dual(
         &mut self,
         merchant_signer: &Ed25519Identity,
         buyer_signer: &Ed25519Identity,
     ) -> Result<String, WebMcpGateError> {
+        self.merchant_kid = merchant_signer.kid().to_string();
+        self.buyer_kid = buyer_signer.kid().to_string();
         self.sign_merchant(merchant_signer)?;
         self.sign_buyer(buyer_signer)?;
         self.compute_checkout_hash_sha256()
     }
 
-    /// Verifies `vct`, checked integer arithmetic, expiry, and both Merchant and Buyer Ed25519
-    /// detached JWS signatures, returning `checkout_hash_sha256`.
-    pub fn verify_dual_signatures_and_hash(
+    /// Verifies only the Merchant's detached JWS signature (`typ = "ap2-cart-merchant+jws"`),
+    /// checked arithmetic, and structural fields on a merchant-signed cart draft prior to Buyer
+    /// countersigning (`RT-04`).
+    pub fn verify_merchant_draft_signature(
         &self,
         merchant_vk: &[u8; 32],
-        buyer_vk: &[u8; 32],
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
         if self.vct != VCT_CART_MANDATE_V1 {
@@ -660,54 +752,79 @@ impl CartMandate {
         }
         if self.cart_id.trim().is_empty()
             || self.quote_id.trim().is_empty()
-            || self.intent_hash_sha256.len() != 64
             || self.merchant_id.trim().is_empty()
             || self.merchant_origin.trim().is_empty()
             || self.merchant_kid.trim().is_empty()
             || self.buyer_kid.trim().is_empty()
         {
             return Err(WebMcpGateError::SalesMandateError(
-                "CartMandate missing required identifiers, 64-hex intent_hash_sha256, or signer kids"
-                    .to_string(),
+                "CartMandate draft missing required identifiers or signer kids".to_string(),
             ));
         }
+        let _ = CanonicalHex64::parse(&self.intent_hash_sha256)?;
+        if let Some(ref prop_hash) = self.accepted_proposal_hash_sha256 {
+            let _ = CanonicalHex64::parse(prop_hash)?;
+        }
+        let _ = PrincipalId::parse(&self.merchant_id)?;
+        let _ = CanonicalOrigin::parse(&self.merchant_origin)?;
         if self.state_version == 0 {
             return Err(WebMcpGateError::SalesMandateError(
                 "CartMandate state_version must be >= 1".to_string(),
             ));
         }
-        validate_currency_code(&self.currency)?;
+        let _ = validate_currency_code(&self.currency)?;
         if now_unix >= self.expires_at_unix {
             return Err(WebMcpGateError::SalesMandateError(format!(
-                "CartMandate '{}' expired at {} (now = {now_unix})",
+                "CartMandate draft '{}' expired at {} (now = {now_unix})",
                 self.cart_id, self.expires_at_unix
             )));
         }
-
         self.verify_checked_arithmetic()?;
 
         let claims = self.unsigned_claims();
-        let merchant_hdr =
-            verify_detached_jws(&self.merchant_authorization_jws, &claims, merchant_vk).map_err(
-                |e| {
-                    WebMcpGateError::SalesMandateError(format!(
-                        "CartMandate merchant_authorization_jws failed verification: {e}"
-                    ))
-                },
-            )?;
+        let merchant_hdr = verify_detached_jws_with_typ(
+            &self.merchant_authorization_jws,
+            &claims,
+            merchant_vk,
+            JwsArtifactTyp::Ap2CartMerchantAuth,
+        )
+        .map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "CartMandate merchant_authorization_jws failed verification: {e}"
+            ))
+        })?;
         if merchant_hdr.kid != self.merchant_kid {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "CartMandate merchant JWS header kid '{}' != merchant_kid '{}'",
                 merchant_hdr.kid, self.merchant_kid
             )));
         }
+        self.compute_checkout_hash_sha256()
+    }
 
-        let buyer_hdr = verify_detached_jws(&self.buyer_confirmation_jws, &claims, buyer_vk)
-            .map_err(|e| {
-                WebMcpGateError::SalesMandateError(format!(
-                    "CartMandate buyer_confirmation_jws failed verification: {e}"
-                ))
-            })?;
+    /// Verifies `vct`, checked integer arithmetic, expiry, and both Merchant
+    /// (`ap2-cart-merchant+jws`) and Buyer (`ap2-cart-buyer+jws`) Ed25519 detached JWS signatures,
+    /// returning `checkout_hash_sha256`.
+    pub fn verify_dual_signatures_and_hash(
+        &self,
+        merchant_vk: &[u8; 32],
+        buyer_vk: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<String, WebMcpGateError> {
+        self.verify_merchant_draft_signature(merchant_vk, now_unix)?;
+
+        let claims = self.unsigned_claims();
+        let buyer_hdr = verify_detached_jws_with_typ(
+            &self.buyer_confirmation_jws,
+            &claims,
+            buyer_vk,
+            JwsArtifactTyp::Ap2CartBuyerConfirm,
+        )
+        .map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "CartMandate buyer_confirmation_jws failed verification: {e}"
+            ))
+        })?;
         if buyer_hdr.kid != self.buyer_kid {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "CartMandate buyer JWS header kid '{}' != buyer_kid '{}'",
@@ -826,17 +943,21 @@ impl PaymentMandate {
     }
 
     /// Enforces PCI-DSS Zero-Raw-PAN tokenized instrument checks, sets `signer_kid`, signs detached JWS with
-    /// `signer`, and returns `payment_hash_sha256`.
+    /// `signer` using [`JwsArtifactTyp::Ap2PaymentMandate`], and returns `payment_hash_sha256`.
     pub fn sign_with(&mut self, signer: &Ed25519Identity) -> Result<String, WebMcpGateError> {
         validate_tokenized_instrument_ref(&self.payment_instrument_ref)?;
+        let _ = PrincipalId::parse(&self.payee_merchant_id)?;
+        let _ = validate_currency_code(&self.currency)?;
         self.signer_kid = signer.kid().to_string();
-        self.detached_jws = signer.sign_detached_jws(&self.unsigned_claims())?;
+        self.detached_jws = signer
+            .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::Ap2PaymentMandate)?;
         self.compute_payment_hash_sha256()
     }
 
     /// Verifies `PaymentMandate` against a finalized [`CartMandate`], checking PCI-DSS Zero-Raw-PAN tokenized
     /// instrument bounds, expiry, exact hash-chain links (`intent_hash_sha256`,
-    /// `checkout_hash_sha256`, `transaction_id`), payee/amount/currency equality, and Ed25519 JWS.
+    /// `checkout_hash_sha256`, `transaction_id`), payee/amount/currency equality, and Ed25519 JWS
+    /// (`typ = "ap2-payment-mandate+jws"`).
     pub fn verify_against_cart(
         &self,
         cart: &CartMandate,
@@ -858,8 +979,9 @@ impl PaymentMandate {
             ));
         }
 
+        let _ = PrincipalId::parse(&self.payee_merchant_id)?;
         validate_tokenized_instrument_ref(&self.payment_instrument_ref)?;
-        validate_currency_code(&self.currency)?;
+        let _ = validate_currency_code(&self.currency)?;
 
         if self.expires_at_unix <= self.issued_at_unix || now_unix >= self.expires_at_unix {
             return Err(WebMcpGateError::SalesMandateError(format!(
@@ -906,10 +1028,11 @@ impl PaymentMandate {
             )));
         }
 
-        let hdr = verify_detached_jws(
+        let hdr = verify_detached_jws_with_typ(
             &self.detached_jws,
             &self.unsigned_claims(),
             expected_buyer_vk,
+            JwsArtifactTyp::Ap2PaymentMandate,
         )
         .map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
@@ -988,18 +1111,20 @@ impl HitlApprovalTicket {
         jcs_sha256_hex(&self.unsigned_claims())
     }
 
-    /// Signs the ticket with `hitl_surface_signer` and returns `ticket_hash_sha256`.
+    /// Signs the ticket with `hitl_surface_signer` using [`JwsArtifactTyp::Ap2HitlTicket`]
+    /// and returns `ticket_hash_sha256`.
     pub fn sign_with(
         &mut self,
         hitl_surface_signer: &Ed25519Identity,
     ) -> Result<String, WebMcpGateError> {
         self.signer_kid = hitl_surface_signer.kid().to_string();
-        self.detached_jws = hitl_surface_signer.sign_detached_jws(&self.unsigned_claims())?;
+        self.detached_jws = hitl_surface_signer
+            .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::Ap2HitlTicket)?;
         self.compute_ticket_hash_sha256()
     }
 
     /// Verifies expiry, exact binding to `(checkout_hash_sha256, state_version, merchant_origin, tool_name)`,
-    /// and Trusted Surface Ed25519 JWS signature, returning `ticket_hash_sha256`.
+    /// and Trusted Surface Ed25519 JWS signature (`typ = "ap2-hitl-ticket+jws"`), returning `ticket_hash_sha256`.
     pub fn verify_binding(
         &self,
         expected_surface_vk: &[u8; 32],
@@ -1037,7 +1162,9 @@ impl HitlApprovalTicket {
                 reason: "HitlApprovalTicket bound to stale cart state_version".to_string(),
             });
         }
-        if self.merchant_origin.trim() != expected_merchant_origin.trim() {
+        let parsed_ticket_origin = CanonicalOrigin::parse(&self.merchant_origin)?;
+        let parsed_expected_origin = CanonicalOrigin::parse(expected_merchant_origin)?;
+        if parsed_ticket_origin != parsed_expected_origin {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "HitlApprovalTicket merchant_origin '{}' != expected '{}'",
                 self.merchant_origin, expected_merchant_origin
@@ -1050,10 +1177,11 @@ impl HitlApprovalTicket {
             )));
         }
 
-        let hdr = verify_detached_jws(
+        let hdr = verify_detached_jws_with_typ(
             &self.detached_jws,
             &self.unsigned_claims(),
             expected_surface_vk,
+            JwsArtifactTyp::Ap2HitlTicket,
         )
         .map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
@@ -1071,8 +1199,48 @@ impl HitlApprovalTicket {
     }
 }
 
+/// Principal-bound Buyer Ed25519 key record tying a JOSE `kid` to an exact enterprise
+/// [`CompanyId`] and allowlist of [`PrincipalId`] agent identities (`RT-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuyerKeyRecord {
+    pub kid: String,
+    #[serde(alias = "verifying_key")]
+    pub verifying_key: [u8; 32],
+    #[serde(alias = "buyer_company_id")]
+    pub buyer_company_id: CompanyId,
+    #[serde(alias = "allowed_agent_ids")]
+    pub allowed_agent_ids: BTreeSet<PrincipalId>,
+}
+
+/// Principal-bound Merchant Ed25519 key record tying a JOSE `kid` to an exact merchant
+/// [`PrincipalId`] and allowlist of [`CanonicalOrigin`] storefront origins (`RT-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MerchantKeyRecord {
+    pub kid: String,
+    #[serde(alias = "verifying_key")]
+    pub verifying_key: [u8; 32],
+    #[serde(alias = "merchant_id")]
+    pub merchant_id: PrincipalId,
+    #[serde(alias = "allowed_origins")]
+    pub allowed_origins: BTreeSet<CanonicalOrigin>,
+}
+
+/// Principal-bound Trusted HITL Surface Ed25519 key record tying a JOSE `kid` to authorized
+/// enterprise [`CompanyId`] tenants (`RT-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HitlSurfaceKeyRecord {
+    pub kid: String,
+    #[serde(alias = "verifying_key")]
+    pub verifying_key: [u8; 32],
+    #[serde(alias = "allowed_company_ids")]
+    pub allowed_company_ids: BTreeSet<CompanyId>,
+}
+
 /// Fail-closed policy governing UCP/AP2 sales mandate verification, HNP autonomous ceilings, and
-/// trusted Ed25519 key rings.
+/// principal-bound Ed25519 key rings (`RT-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SalesGatePolicy {
@@ -1080,8 +1248,19 @@ pub struct SalesGatePolicy {
     pub require_security_locked_ucp: bool,
     pub allow_autonomous_hnp: bool,
     pub hnp_spend_ceiling_minor: u64,
+    #[serde(default, alias = "buyer_key_records")]
+    pub buyer_key_records: BTreeMap<String, BuyerKeyRecord>,
+    #[serde(default, alias = "merchant_key_records")]
+    pub merchant_key_records: BTreeMap<String, MerchantKeyRecord>,
+    #[serde(default, alias = "hitl_surface_key_records")]
+    pub hitl_surface_key_records: BTreeMap<String, HitlSurfaceKeyRecord>,
+    /// Legacy flat maps retained solely for deserialization detection; any entry present here
+    /// without a matching principal-bound record causes [`verify_ap2_checkout_gate`] to **fail closed**.
+    #[serde(default)]
     pub trusted_buyer_keys: BTreeMap<String, [u8; 32]>,
+    #[serde(default)]
     pub trusted_merchant_keys: BTreeMap<String, [u8; 32]>,
+    #[serde(default)]
     pub trusted_hitl_surface_keys: BTreeMap<String, [u8; 32]>,
 }
 
@@ -1092,6 +1271,9 @@ impl Default for SalesGatePolicy {
             require_security_locked_ucp: true,
             allow_autonomous_hnp: false,
             hnp_spend_ceiling_minor: 0,
+            buyer_key_records: BTreeMap::new(),
+            merchant_key_records: BTreeMap::new(),
+            hitl_surface_key_records: BTreeMap::new(),
             trusted_buyer_keys: BTreeMap::new(),
             trusted_merchant_keys: BTreeMap::new(),
             trusted_hitl_surface_keys: BTreeMap::new(),
@@ -1100,31 +1282,273 @@ impl Default for SalesGatePolicy {
 }
 
 impl SalesGatePolicy {
-    /// Registers a trusted Buyer [`Ed25519Identity`] public verifying key by `kid`.
+    /// Registers a principal-bound [`BuyerKeyRecord`] (`RT-02`).
+    pub fn register_buyer_key_record(&mut self, record: BuyerKeyRecord) {
+        self.trusted_buyer_keys
+            .insert(record.kid.clone(), record.verifying_key);
+        self.buyer_key_records.insert(record.kid.clone(), record);
+    }
+
+    /// Registers a principal-bound [`MerchantKeyRecord`] (`RT-02`).
+    pub fn register_merchant_key_record(&mut self, record: MerchantKeyRecord) {
+        self.trusted_merchant_keys
+            .insert(record.kid.clone(), record.verifying_key);
+        self.merchant_key_records.insert(record.kid.clone(), record);
+    }
+
+    /// Registers a principal-bound [`HitlSurfaceKeyRecord`] (`RT-02`).
+    pub fn register_hitl_surface_key_record(&mut self, record: HitlSurfaceKeyRecord) {
+        self.trusted_hitl_surface_keys
+            .insert(record.kid.clone(), record.verifying_key);
+        self.hitl_surface_key_records
+            .insert(record.kid.clone(), record);
+    }
+
+    /// Convenience helper binding a Buyer [`Ed25519Identity`] to `(buyer_company_id, allowed_agent_ids)`.
+    pub fn bind_buyer_identity(
+        &mut self,
+        identity: &Ed25519Identity,
+        buyer_company_id: CompanyId,
+        allowed_agent_ids: BTreeSet<PrincipalId>,
+    ) {
+        self.register_buyer_key_record(BuyerKeyRecord {
+            kid: identity.kid().to_string(),
+            verifying_key: identity.verifying_key_bytes(),
+            buyer_company_id,
+            allowed_agent_ids,
+        });
+    }
+
+    /// Convenience helper binding a Merchant [`Ed25519Identity`] to `(merchant_id, allowed_origins)`.
+    pub fn bind_merchant_identity(
+        &mut self,
+        identity: &Ed25519Identity,
+        merchant_id: PrincipalId,
+        allowed_origins: BTreeSet<CanonicalOrigin>,
+    ) {
+        self.register_merchant_key_record(MerchantKeyRecord {
+            kid: identity.kid().to_string(),
+            verifying_key: identity.verifying_key_bytes(),
+            merchant_id,
+            allowed_origins,
+        });
+    }
+
+    /// Convenience helper binding a HITL Surface [`Ed25519Identity`] to `allowed_company_ids`.
+    pub fn bind_hitl_surface_identity(
+        &mut self,
+        identity: &Ed25519Identity,
+        allowed_company_ids: BTreeSet<CompanyId>,
+    ) {
+        self.register_hitl_surface_key_record(HitlSurfaceKeyRecord {
+            kid: identity.kid().to_string(),
+            verifying_key: identity.verifying_key_bytes(),
+            allowed_company_ids,
+        });
+    }
+
+    /// Legacy flat-map registration (intentionally leaves `buyer_key_records` unbound so
+    /// [`verify_ap2_checkout_gate`] fails closed until a [`BuyerKeyRecord`] is registered).
     pub fn register_buyer_identity(&mut self, identity: &Ed25519Identity) {
         self.trusted_buyer_keys
             .insert(identity.kid().to_string(), identity.verifying_key_bytes());
     }
 
-    /// Registers a trusted Merchant [`Ed25519Identity`] public verifying key by `kid`.
+    /// Legacy flat-map registration (fails closed in [`verify_ap2_checkout_gate`] unless bound via [`MerchantKeyRecord`]).
     pub fn register_merchant_identity(&mut self, identity: &Ed25519Identity) {
         self.trusted_merchant_keys
             .insert(identity.kid().to_string(), identity.verifying_key_bytes());
     }
 
-    /// Registers a trusted HITL Surface [`Ed25519Identity`] public verifying key by `kid`.
+    /// Legacy flat-map registration (fails closed in [`verify_ap2_checkout_gate`] unless bound via [`HitlSurfaceKeyRecord`]).
     pub fn register_hitl_surface_identity(&mut self, identity: &Ed25519Identity) {
         self.trusted_hitl_surface_keys
             .insert(identity.kid().to_string(), identity.verifying_key_bytes());
     }
+
+    /// Verifies fail-closed that zero unbound legacy flat keys exist in `trusted_*_keys` (`RT-02`).
+    pub fn verify_no_unbound_legacy_keys(&self) -> Result<(), WebMcpGateError> {
+        for (kid, vk) in &self.trusted_buyer_keys {
+            let Some(rec) = self.buyer_key_records.get(kid) else {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "unbound legacy trusted_buyer_keys entry '{kid}' rejected: BuyerKeyRecord principal binding required"
+                )));
+            };
+            if &rec.verifying_key != vk {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "conflicting verifying key between trusted_buyer_keys and BuyerKeyRecord for '{kid}'"
+                )));
+            }
+        }
+        for (kid, vk) in &self.trusted_merchant_keys {
+            let Some(rec) = self.merchant_key_records.get(kid) else {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "unbound legacy trusted_merchant_keys entry '{kid}' rejected: MerchantKeyRecord principal binding required"
+                )));
+            };
+            if &rec.verifying_key != vk {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "conflicting verifying key between trusted_merchant_keys and MerchantKeyRecord for '{kid}'"
+                )));
+            }
+        }
+        for (kid, vk) in &self.trusted_hitl_surface_keys {
+            let Some(rec) = self.hitl_surface_key_records.get(kid) else {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "unbound legacy trusted_hitl_surface_keys entry '{kid}' rejected: HitlSurfaceKeyRecord principal binding required"
+                )));
+            };
+            if &rec.verifying_key != vk {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "conflicting verifying key between trusted_hitl_surface_keys and HitlSurfaceKeyRecord for '{kid}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves a verified [`BuyerKeyRecord`] and asserts `(buyer_company_id, buyer_agent_id)` binding (`RT-02`).
+    pub fn resolve_bound_buyer_key(
+        &self,
+        kid: &str,
+        expected_company: &CompanyId,
+        expected_agent: &PrincipalId,
+    ) -> Result<&BuyerKeyRecord, WebMcpGateError> {
+        self.verify_no_unbound_legacy_keys()?;
+        let rec = self.buyer_key_records.get(kid).ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(format!(
+                "untrusted or unbound Buyer signer_kid '{kid}'"
+            ))
+        })?;
+        if rec.kid != kid || rec.allowed_agent_ids.is_empty() {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "malformed BuyerKeyRecord for kid '{kid}'"
+            )));
+        }
+        let vk = VerifyingKey::from_bytes(&rec.verifying_key).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!("invalid BuyerKeyRecord Ed25519 key: {e}"))
+        })?;
+        if vk.is_weak() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "rejected weak BuyerKeyRecord Ed25519 public key".to_string(),
+            ));
+        }
+        if &rec.buyer_company_id != expected_company {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "BuyerKeyRecord '{kid}' is bound to company '{}', cannot sign for '{}'",
+                rec.buyer_company_id, expected_company
+            )));
+        }
+        if !rec.allowed_agent_ids.contains(expected_agent) {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "BuyerKeyRecord '{kid}' does not authorize buyer_agent_id '{expected_agent}'"
+            )));
+        }
+        Ok(rec)
+    }
+
+    /// Resolves a verified [`MerchantKeyRecord`] and asserts `(merchant_id, merchant_origin)` binding (`RT-02`).
+    pub fn resolve_bound_merchant_key(
+        &self,
+        kid: &str,
+        expected_merchant: &PrincipalId,
+        expected_origin: &CanonicalOrigin,
+    ) -> Result<&MerchantKeyRecord, WebMcpGateError> {
+        self.verify_no_unbound_legacy_keys()?;
+        let rec = self.merchant_key_records.get(kid).ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(format!(
+                "untrusted or unbound CartMandate merchant_kid '{kid}'"
+            ))
+        })?;
+        if rec.kid != kid || rec.allowed_origins.is_empty() {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "malformed MerchantKeyRecord for kid '{kid}'"
+            )));
+        }
+        let vk = VerifyingKey::from_bytes(&rec.verifying_key).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid MerchantKeyRecord Ed25519 key: {e}"
+            ))
+        })?;
+        if vk.is_weak() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "rejected weak MerchantKeyRecord Ed25519 public key".to_string(),
+            ));
+        }
+        if &rec.merchant_id != expected_merchant {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "MerchantKeyRecord '{kid}' is bound to merchant '{}', cannot sign for '{}'",
+                rec.merchant_id, expected_merchant
+            )));
+        }
+        if !rec.allowed_origins.contains(expected_origin) {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "MerchantKeyRecord '{kid}' does not authorize merchant_origin '{expected_origin}'"
+            )));
+        }
+        Ok(rec)
+    }
+
+    /// Resolves a verified [`HitlSurfaceKeyRecord`] and asserts `buyer_company_id` authorization (`RT-02`).
+    pub fn resolve_bound_hitl_surface_key(
+        &self,
+        kid: &str,
+        expected_company: &CompanyId,
+    ) -> Result<&HitlSurfaceKeyRecord, WebMcpGateError> {
+        self.verify_no_unbound_legacy_keys()?;
+        let rec = self.hitl_surface_key_records.get(kid).ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(format!(
+                "untrusted or unbound HitlApprovalTicket surface signer_kid '{kid}'"
+            ))
+        })?;
+        if rec.kid != kid || rec.allowed_company_ids.is_empty() {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "malformed HitlSurfaceKeyRecord for kid '{kid}'"
+            )));
+        }
+        let vk = VerifyingKey::from_bytes(&rec.verifying_key).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid HitlSurfaceKeyRecord Ed25519 key: {e}"
+            ))
+        })?;
+        if vk.is_weak() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "rejected weak HitlSurfaceKeyRecord Ed25519 public key".to_string(),
+            ));
+        }
+        if !rec.allowed_company_ids.contains(expected_company) {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlSurfaceKeyRecord '{kid}' is not authorized for buyer_company_id '{expected_company}'"
+            )));
+        }
+        Ok(rec)
+    }
+
+    /// Resolves a verified [`BuyerKeyRecord`] by `(kid, expected_agent)` (`RT-01`, `RT-02`).
+    pub fn resolve_buyer_key_for_agent(
+        &self,
+        kid: &str,
+        expected_agent: &PrincipalId,
+    ) -> Result<&BuyerKeyRecord, WebMcpGateError> {
+        self.verify_no_unbound_legacy_keys()?;
+        let rec = self.buyer_key_records.get(kid).ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(format!(
+                "untrusted or unbound buyer signer_kid '{kid}'"
+            ))
+        })?;
+        self.resolve_bound_buyer_key(kid, &rec.buyer_company_id, expected_agent)
+    }
 }
 
-/// Replay and mutated-retry prevention ledger tracking `(idempotency_key -> checkout_hash_sha256)`
-/// and spent [`IntentMandate`] nonces.
+/// Replay and mutated-retry prevention ledger tracking `(idempotency_key -> checkout_hash_sha256)`,
+/// spent [`IntentMandate`] nonces, spent [`HitlApprovalTicket`] IDs, and single-spend accepted
+/// negotiation proposal hashes (`RT-04`, `RT-18`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdempotencyLedger {
     by_idempotency_key: BTreeMap<String, String>,
     spent_intent_nonces: BTreeSet<String>,
+    spent_accepted_proposals: BTreeSet<String>,
+    spent_hitl_tickets: BTreeSet<String>,
 }
 
 impl IdempotencyLedger {
@@ -1154,6 +1578,19 @@ impl IdempotencyLedger {
             .map(String::as_str)
     }
 
+    /// Returns `true` if `accepted_proposal_hash_sha256` has already settled (`RT-04`).
+    #[must_use]
+    pub fn is_accepted_proposal_spent(&self, accepted_proposal_hash_sha256: &str) -> bool {
+        self.spent_accepted_proposals
+            .contains(accepted_proposal_hash_sha256)
+    }
+
+    /// Returns `true` if `ticket_id` has already settled (`RT-18`).
+    #[must_use]
+    pub fn is_hitl_ticket_spent(&self, ticket_id: &str) -> bool {
+        self.spent_hitl_tickets.contains(ticket_id)
+    }
+
     /// Verifies that neither `idempotency_key` nor `intent_nonce` has already been committed.
     pub fn verify_fresh(
         &self,
@@ -1161,13 +1598,35 @@ impl IdempotencyLedger {
         checkout_hash_sha256: &str,
         intent_nonce: &str,
     ) -> Result<(), WebMcpGateError> {
+        self.verify_fresh_extended(
+            idempotency_key,
+            checkout_hash_sha256,
+            intent_nonce,
+            None,
+            None,
+        )
+    }
+
+    /// Verifies freshness across `idempotency_key`, `intent_nonce`, optional
+    /// `accepted_proposal_hash_sha256` (`RT-04`), and optional `hitl_ticket_id` (`RT-18`).
+    pub fn verify_fresh_extended(
+        &self,
+        idempotency_key: &str,
+        checkout_hash_sha256: &str,
+        intent_nonce: &str,
+        accepted_proposal_hash_sha256: Option<&str>,
+        hitl_ticket_id: Option<&str>,
+    ) -> Result<(), WebMcpGateError> {
+        if idempotency_key.trim().is_empty() || idempotency_key != idempotency_key.trim() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "idempotency_key must be non-empty without surrounding whitespace".to_string(),
+            ));
+        }
         if let Some(existing_hash) = self.by_idempotency_key.get(idempotency_key) {
             let reason = if existing_hash == checkout_hash_sha256 {
                 "duplicate replay of already-settled idempotency_key".to_string()
             } else {
-                format!(
-                    "mutated checkout payload on retry: previously bound to '{existing_hash}', attempted '{checkout_hash_sha256}'"
-                )
+                "mutated checkout payload on retry for already-settled idempotency_key".to_string()
             };
             return Err(WebMcpGateError::IdempotencyConflict {
                 idempotency_key: idempotency_key.to_string(),
@@ -1180,6 +1639,25 @@ impl IdempotencyLedger {
                 reason: format!("IntentMandate nonce '{intent_nonce}' has already been spent"),
             });
         }
+        if let Some(prop_hash) = accepted_proposal_hash_sha256 {
+            let _ = CanonicalHex64::parse(prop_hash)?;
+            if self.spent_accepted_proposals.contains(prop_hash) {
+                return Err(WebMcpGateError::IdempotencyConflict {
+                    idempotency_key: idempotency_key.to_string(),
+                    reason: format!(
+                        "accepted negotiation proposal '{prop_hash}' has already settled"
+                    ),
+                });
+            }
+        }
+        if let Some(tid) = hitl_ticket_id
+            && self.spent_hitl_tickets.contains(tid)
+        {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: idempotency_key.to_string(),
+                reason: format!("HitlApprovalTicket '{tid}' has already been spent"),
+            });
+        }
         Ok(())
     }
 
@@ -1190,12 +1668,43 @@ impl IdempotencyLedger {
         checkout_hash_sha256: &str,
         intent_nonce: &str,
     ) -> Result<(), WebMcpGateError> {
-        self.verify_fresh(idempotency_key, checkout_hash_sha256, intent_nonce)?;
+        self.record_settlement_extended(
+            idempotency_key,
+            checkout_hash_sha256,
+            intent_nonce,
+            None,
+            None,
+        )
+    }
+
+    /// Atomically records `idempotency_key`, `intent_nonce`, optional
+    /// `accepted_proposal_hash_sha256`, and optional `hitl_ticket_id` as spent.
+    pub fn record_settlement_extended(
+        &mut self,
+        idempotency_key: &str,
+        checkout_hash_sha256: &str,
+        intent_nonce: &str,
+        accepted_proposal_hash_sha256: Option<&str>,
+        hitl_ticket_id: Option<&str>,
+    ) -> Result<(), WebMcpGateError> {
+        self.verify_fresh_extended(
+            idempotency_key,
+            checkout_hash_sha256,
+            intent_nonce,
+            accepted_proposal_hash_sha256,
+            hitl_ticket_id,
+        )?;
         self.by_idempotency_key.insert(
             idempotency_key.to_string(),
             checkout_hash_sha256.to_string(),
         );
         self.spent_intent_nonces.insert(intent_nonce.to_string());
+        if let Some(prop_hash) = accepted_proposal_hash_sha256 {
+            self.spent_accepted_proposals.insert(prop_hash.to_string());
+        }
+        if let Some(tid) = hitl_ticket_id {
+            self.spent_hitl_tickets.insert(tid.to_string());
+        }
         Ok(())
     }
 }
@@ -1222,6 +1731,69 @@ pub struct SalesSettlementReceipt {
     pub idempotency_key: String,
     pub human_present: bool,
     pub audit_receipt: SignedAuditReceipt,
+}
+
+impl SalesSettlementReceipt {
+    /// Deterministic canonical JSON audit payload hashed inside `self.audit_receipt` (`RT-05`).
+    ///
+    /// Shared across `verify_ap2_checkout_gate`, `ReputationLedger`, `main.rs`, and `simulations.rs`
+    /// so gate-signed receipt verification recomputes the exact 14-field RFC 8785 JCS payload.
+    #[must_use]
+    pub fn canonical_audit_payload(&self) -> Value {
+        Self::build_canonical_audit_payload(
+            &self.transaction_id,
+            &self.intent_hash_sha256,
+            &self.checkout_hash_sha256,
+            &self.payment_hash_sha256,
+            self.hitl_ticket_hash_sha256.as_deref(),
+            &self.merchant_id,
+            &self.merchant_origin,
+            &self.buyer_agent_id,
+            &self.buyer_company_id,
+            self.state_version,
+            self.total_amount_minor,
+            &self.currency,
+            self.payment_rail,
+            &self.idempotency_key,
+        )
+    }
+
+    /// Constructs the canonical 14-field JSON audit payload prior to sealing [`SignedAuditReceipt`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_canonical_audit_payload(
+        transaction_id: &str,
+        intent_hash_sha256: &str,
+        checkout_hash_sha256: &str,
+        payment_hash_sha256: &str,
+        hitl_ticket_hash_sha256: Option<&str>,
+        merchant_id: &str,
+        merchant_origin: &str,
+        buyer_agent_id: &str,
+        buyer_company_id: &str,
+        state_version: u64,
+        total_amount_minor: u64,
+        currency: &str,
+        payment_rail: SalesPaymentRail,
+        idempotency_key: &str,
+    ) -> Value {
+        json!({
+            "transactionId": transaction_id,
+            "intentHashSha256": intent_hash_sha256,
+            "checkoutHashSha256": checkout_hash_sha256,
+            "paymentHashSha256": payment_hash_sha256,
+            "hitlTicketHashSha256": hitl_ticket_hash_sha256,
+            "merchantId": merchant_id,
+            "merchantOrigin": merchant_origin,
+            "buyerAgentId": buyer_agent_id,
+            "buyerCompanyId": buyer_company_id,
+            "stateVersion": state_version,
+            "totalAmountMinor": total_amount_minor,
+            "currency": currency,
+            "paymentRail": payment_rail,
+            "idempotencyKey": idempotency_key,
+        })
+    }
 }
 
 /// Decision returned by [`verify_ap2_checkout_gate`].
@@ -1268,7 +1840,29 @@ pub fn verify_ap2_checkout_gate(
     ledger: &mut IdempotencyLedger,
     gate_signer: &Ed25519Identity,
 ) -> Result<SalesGateOutcome, WebMcpGateError> {
-    // 1. Configurable caller exclusion (`forbidden_callers`) & fail-closed feature flags.
+    verify_ap2_checkout_gate_with_witness(
+        input,
+        webmcp_policy,
+        sales_policy,
+        ledger,
+        None,
+        gate_signer,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Verifies a consequential UCP/AP2 sales checkout request and returns both the
+/// [`SalesGateOutcome`] and the verified kernel [`AdmittedAp2Settlement`] capability witness when
+/// authorized (`RT-01`, `RT-02`, `SOTA-01`).
+pub fn verify_ap2_checkout_gate_with_witness(
+    input: &Ap2CheckoutGateInput<'_>,
+    webmcp_policy: &WebMcpGatePolicy,
+    sales_policy: &SalesGatePolicy,
+    ledger: &mut IdempotencyLedger,
+    worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
+    gate_signer: &Ed25519Identity,
+) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
+    // 1. Configurable caller exclusion (`forbidden_callers`), fail-closed flags, and unbound-key check.
     webmcp_policy.validate_caller(input.caller_id)?;
     if !webmcp_policy.enable_ap2_gated_sales || !sales_policy.enable_ap2_gated_sales {
         return Err(WebMcpGateError::SalesMandateError(
@@ -1282,15 +1876,28 @@ pub fn verify_ap2_checkout_gate(
                 .to_string(),
         ));
     }
+    sales_policy.verify_no_unbound_legacy_keys()?;
+
+    // 2. Canonical PrincipalId / CompanyId / CanonicalOrigin validation & East-West anti-spoofing (`RT-02`).
+    let caller_principal = PrincipalId::parse(input.caller_id)?;
+    let caller_company = CompanyId::parse(input.caller_company_id)?;
+    let intent_buyer_agent = PrincipalId::parse(&input.intent.buyer_agent_id)?;
+    let intent_buyer_company = CompanyId::parse(&input.intent.buyer_company_id)?;
+    let cart_merchant_id = PrincipalId::parse(&input.cart.merchant_id)?;
+    let cart_merchant_origin =
+        CanonicalOrigin::parse_with_policy(&input.cart.merchant_origin, webmcp_policy)?;
     webmcp_policy.validate_origin(&input.cart.merchant_origin)?;
 
-    // 2. East-West tenant anti-spoofing & Confused-Deputy transitive metadata guard.
-    if input.caller_company_id.trim().is_empty()
-        || input.caller_company_id != input.intent.buyer_company_id
-    {
+    if caller_company != intent_buyer_company {
         return Err(WebMcpGateError::SalesMandateError(format!(
             "East-West tenant spoofing blocked: caller_company_id '{}' != intent.buyer_company_id '{}'",
-            input.caller_company_id, input.intent.buyer_company_id
+            caller_company, intent_buyer_company
+        )));
+    }
+    if caller_principal != intent_buyer_agent {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "East-West caller spoofing blocked: caller_id '{}' != intent.buyer_agent_id '{}'",
+            caller_principal, intent_buyer_agent
         )));
     }
     if let Some(extra) = input.extra_arguments {
@@ -1307,19 +1914,36 @@ pub fn verify_ap2_checkout_gate(
         });
     }
 
-    // 4. Verify Layer 1 `IntentMandate` signature & constraints.
-    let intent_vk = sales_policy
-        .trusted_buyer_keys
-        .get(&input.intent.signer_kid)
-        .ok_or_else(|| {
-            WebMcpGateError::SalesMandateError(format!(
-                "untrusted IntentMandate buyer signer_kid '{}'",
-                input.intent.signer_kid
-            ))
-        })?;
-    let intent_hash = input.intent.verify_and_hash(intent_vk, input.now_unix)?;
+    // 4. Cross-layer buyer `kid` parity (`intent.signer_kid == cart.buyer_kid == payment.signer_kid`, `RT-02`).
+    if input.intent.signer_kid.trim().is_empty()
+        || input.intent.signer_kid != input.cart.buyer_kid
+        || input.cart.buyer_kid != input.payment.signer_kid
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "cross-layer AP2 buyer signer_kid mismatch: intent='{}', cart.buyer_kid='{}', payment='{}'",
+            input.intent.signer_kid, input.cart.buyer_kid, input.payment.signer_kid
+        )));
+    }
 
-    if input.cart.currency != input.intent.currency {
+    // 5. Resolve principal-bound BuyerKeyRecord & MerchantKeyRecord and verify all 3 AP2 layers (`RT-02`, `RT-30`).
+    let buyer_key_rec = sales_policy.resolve_bound_buyer_key(
+        &input.intent.signer_kid,
+        &intent_buyer_company,
+        &intent_buyer_agent,
+    )?;
+    let merchant_key_rec = sales_policy.resolve_bound_merchant_key(
+        &input.cart.merchant_kid,
+        &cart_merchant_id,
+        &cart_merchant_origin,
+    )?;
+
+    let intent_hash = input
+        .intent
+        .verify_and_hash(&buyer_key_rec.verifying_key, input.now_unix)?;
+
+    let intent_currency = validate_currency_code(&input.intent.currency)?;
+    let cart_currency = validate_currency_code(&input.cart.currency)?;
+    if cart_currency != intent_currency {
         return Err(WebMcpGateError::SalesMandateError(format!(
             "CartMandate currency '{}' != IntentMandate currency '{}'",
             input.cart.currency, input.intent.currency
@@ -1328,15 +1952,15 @@ pub fn verify_ap2_checkout_gate(
     if !input
         .intent
         .allowed_merchants
-        .contains(&input.cart.merchant_id)
+        .contains(cart_merchant_id.as_str())
         && !input
             .intent
             .allowed_merchants
-            .contains(&input.cart.merchant_origin)
+            .contains(cart_merchant_origin.as_str())
     {
         return Err(WebMcpGateError::SalesMandateError(format!(
             "merchant '{}' ('{}') is not in IntentMandate allowed_merchants",
-            input.cart.merchant_id, input.cart.merchant_origin
+            cart_merchant_id, cart_merchant_origin
         )));
     }
     if !input.intent.allowed_categories.is_empty() {
@@ -1352,80 +1976,75 @@ pub fn verify_ap2_checkout_gate(
         }
     }
 
-    // 5. Verify Layer 2 `CartMandate` hash link, checked integer math, and dual Ed25519 signatures.
     if input.cart.intent_hash_sha256 != intent_hash {
         return Err(WebMcpGateError::SalesMandateError(
             "CartMandate intent_hash_sha256 does not match verified IntentMandate SHA-256"
                 .to_string(),
         ));
     }
-    let merchant_vk = sales_policy
-        .trusted_merchant_keys
-        .get(&input.cart.merchant_kid)
-        .ok_or_else(|| {
-            WebMcpGateError::SalesMandateError(format!(
-                "untrusted CartMandate merchant_kid '{}'",
-                input.cart.merchant_kid
-            ))
-        })?;
-    let cart_buyer_vk = sales_policy
-        .trusted_buyer_keys
-        .get(&input.cart.buyer_kid)
-        .ok_or_else(|| {
-            WebMcpGateError::SalesMandateError(format!(
-                "untrusted CartMandate buyer_kid '{}'",
-                input.cart.buyer_kid
-            ))
-        })?;
-    let checkout_hash =
-        input
-            .cart
-            .verify_dual_signatures_and_hash(merchant_vk, cart_buyer_vk, input.now_unix)?;
+    let checkout_hash = input.cart.verify_dual_signatures_and_hash(
+        &merchant_key_rec.verifying_key,
+        &buyer_key_rec.verifying_key,
+        input.now_unix,
+    )?;
+    let checkout_hash_hex = CanonicalHex64::parse(&checkout_hash)?;
 
-    // 6. Verify Layer 3 `PaymentMandate` (PCI-DSS Zero-Raw-PAN check, hash chain, amount/currency, Ed25519 JWS).
     if input.intent.human_present && !input.payment.human_present {
         return Err(WebMcpGateError::SalesMandateError(
             "human_present downgrade blocked: IntentMandate requires human_present=true but PaymentMandate set false".to_string(),
         ));
     }
-    let payment_buyer_vk = sales_policy
-        .trusted_buyer_keys
-        .get(&input.payment.signer_kid)
-        .ok_or_else(|| {
-            WebMcpGateError::SalesMandateError(format!(
-                "untrusted PaymentMandate signer_kid '{}'",
-                input.payment.signer_kid
-            ))
-        })?;
-    let payment_hash =
-        input
-            .payment
-            .verify_against_cart(input.cart, payment_buyer_vk, input.now_unix)?;
+    if let Some(ref terms) = input.cart.negotiated_terms
+        && terms.payment_net_days == 0
+        && input.payment.payment_rail == SalesPaymentRail::InvoiceNetTerms
+    {
+        return Err(WebMcpGateError::SalesMandateError(
+            "NegotiatedCommercialTerms requires immediate payment (payment_net_days = 0); InvoiceNetTerms credit rail rejected".to_string(),
+        ));
+    }
 
-    // 7. Pre-check idempotency key and intent nonce freshness before pausing or settling.
-    ledger.verify_fresh(
+    let payment_hash = input.payment.verify_against_cart(
+        input.cart,
+        &buyer_key_rec.verifying_key,
+        input.now_unix,
+    )?;
+
+    // 6. Enforce hard IntentMandate ceiling BEFORE PauseForHitl (`RT-18`).
+    if input.cart.total_amount_minor > input.intent.max_amount_minor {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "cart total_amount_minor ({}) exceeds signed IntentMandate max_amount_minor ({})",
+            input.cart.total_amount_minor, input.intent.max_amount_minor
+        )));
+    }
+
+    // 7. Pre-check idempotency key, intent nonce, and accepted negotiation proposal freshness (`RT-04`).
+    ledger.verify_fresh_extended(
         &input.payment.idempotency_key,
         &checkout_hash,
         &input.intent.nonce,
+        input.cart.accepted_proposal_hash_sha256.as_deref(),
+        input.hitl_ticket.map(|t| t.ticket_id.as_str()),
     )?;
 
-    // 8. Enforce HP vs HNP HITL rules & budget ceilings.
+    // 8. Enforce HP vs HNP HITL rules, $0 autonomous settlement guard (`RT-19`), & budget ceilings.
     let effective_human_present = input.intent.human_present || input.payment.human_present;
     let exceeds_hnp_policy_ceiling =
         input.cart.total_amount_minor > sales_policy.hnp_spend_ceiling_minor;
-    let exceeds_intent_ceiling = input.cart.total_amount_minor > input.intent.max_amount_minor;
+    let zero_amount_without_human = input.cart.total_amount_minor == 0;
 
     let requires_hitl_ticket = effective_human_present
         || !sales_policy.allow_autonomous_hnp
         || exceeds_hnp_policy_ceiling
-        || (!effective_human_present && exceeds_intent_ceiling);
+        || zero_amount_without_human;
 
-    let verified_hitl_hash = if requires_hitl_ticket {
+    let (verified_hitl_hash, verified_ticket_id) = if requires_hitl_ticket {
         let Some(ticket) = input.hitl_ticket else {
             let reason = if effective_human_present {
                 "human_present=true requires signed HitlApprovalTicket before checkout execution"
             } else if !sales_policy.allow_autonomous_hnp {
                 "autonomous HNP disabled by SalesGatePolicy; signed HitlApprovalTicket required"
+            } else if zero_amount_without_human {
+                "zero-amount settlement requires explicit signed HitlApprovalTicket"
             } else {
                 "autonomous HNP budget ceiling exceeded; escalating fail-safe to HITL InputRequired"
             };
@@ -1433,116 +2052,137 @@ pub fn verify_ap2_checkout_gate(
                 &format!("hitl-challenge-{}", input.cart.cart_id),
                 &checkout_hash,
                 input.cart.state_version,
-                &input.cart.merchant_origin,
+                cart_merchant_origin.as_str(),
                 input.tool_name,
                 reason,
             );
-            return Ok(SalesGateOutcome::PauseForHitl {
-                task_state: TaskState::InputRequired,
-                challenge_artifact,
-            });
+            return Ok((
+                SalesGateOutcome::PauseForHitl {
+                    task_state: TaskState::InputRequired,
+                    challenge_artifact,
+                },
+                None,
+            ));
         };
 
-        if exceeds_intent_ceiling {
-            return Err(WebMcpGateError::SalesMandateError(format!(
-                "cart total_amount_minor ({}) exceeds signed IntentMandate max_amount_minor ({})",
-                input.cart.total_amount_minor, input.intent.max_amount_minor
-            )));
-        }
-
-        let surface_vk = sales_policy
-            .trusted_hitl_surface_keys
-            .get(&ticket.signer_kid)
-            .ok_or_else(|| {
-                WebMcpGateError::SalesMandateError(format!(
-                    "untrusted HitlApprovalTicket surface signer_kid '{}'",
-                    ticket.signer_kid
-                ))
-            })?;
+        let surface_rec = sales_policy
+            .resolve_bound_hitl_surface_key(&ticket.signer_kid, &intent_buyer_company)?;
         let ticket_hash = ticket.verify_binding(
-            surface_vk,
+            &surface_rec.verifying_key,
             &checkout_hash,
             input.cart.state_version,
-            &input.cart.merchant_origin,
+            cart_merchant_origin.as_str(),
             input.tool_name,
             input.now_unix,
         )?;
-        if let Some(pinned_hash) = &input.payment.hitl_ticket_hash
-            && pinned_hash != &ticket_hash
-        {
+        if input.payment.hitl_ticket_hash.as_deref() != Some(ticket_hash.as_str()) {
             return Err(WebMcpGateError::SalesMandateError(
-                "PaymentMandate hitl_ticket_hash does not match verified HitlApprovalTicket SHA-256"
+                "PaymentMandate must cryptographically bind hitl_ticket_hash to verified HitlApprovalTicket SHA-256"
                     .to_string(),
             ));
         }
-        Some(ticket_hash)
+        (Some(ticket_hash), Some(ticket.ticket_id.as_str()))
     } else {
-        if exceeds_intent_ceiling {
-            return Err(WebMcpGateError::SalesMandateError(format!(
-                "cart total_amount_minor ({}) exceeds IntentMandate max_amount_minor ({})",
-                input.cart.total_amount_minor, input.intent.max_amount_minor
-            )));
-        }
-        None
+        (None, None)
     };
 
-    // 9. Commit idempotency key & intent nonce, and seal dual-hashed Ed25519 settlement receipt.
-    ledger.record_settlement(
+    // 9. Mint verified kernel `AdmittedAp2Settlement` capability witness (`SOTA-01`).
+    let settlement_witness = decide_ap2_settlement(
+        checkout_hash_hex.to_bytes(),
+        true,
+        input.intent.max_amount_minor,
+        input.cart.total_amount_minor,
+        0,
+        sales_policy.hnp_spend_ceiling_minor,
+        sales_policy.hnp_spend_ceiling_minor,
+        false,
+        verified_hitl_hash.is_some(),
+    )
+    .map_err(|e| e.into_gate_error(&checkout_hash))?;
+
+    // 10. Seal dual-hashed Ed25519 settlement receipt BEFORE mutating IdempotencyLedger (`RT-37`).
+    let transaction_id = input.cart.transaction_id()?;
+    let audit_payload = SalesSettlementReceipt::build_canonical_audit_payload(
+        &transaction_id,
+        &intent_hash,
+        &checkout_hash,
+        &payment_hash,
+        verified_hitl_hash.as_deref(),
+        &input.cart.merchant_id,
+        &input.cart.merchant_origin,
+        &input.intent.buyer_agent_id,
+        &input.intent.buyer_company_id,
+        input.cart.state_version,
+        input.cart.total_amount_minor,
+        &input.cart.currency,
+        input.payment.payment_rail,
+        &input.payment.idempotency_key,
+    );
+
+    let audit_receipt = match worm_log {
+        Some(log) => {
+            let monotonic_now = log
+                .receipts()
+                .last()
+                .map_or(input.now_unix, |r| input.now_unix.max(r.issued_at_unix));
+            log.append_json_and_sign(
+                "invoke_gated_sales_tool",
+                input.caller_id,
+                &input.cart.merchant_origin,
+                Some(input.tool_name),
+                webmcp_policy.read_only_only_mvp,
+                true,
+                &audit_payload,
+                monotonic_now,
+                gate_signer,
+            )?
+        }
+        None => SignedAuditReceipt::seal_json_and_sign_sequenced(
+            u64::from(input.previous_receipt_hash.is_some()),
+            input.now_unix,
+            "invoke_gated_sales_tool",
+            input.caller_id,
+            &input.cart.merchant_origin,
+            Some(input.tool_name),
+            webmcp_policy.read_only_only_mvp,
+            true,
+            &audit_payload,
+            input.previous_receipt_hash.clone(),
+            gate_signer,
+        )?,
+    };
+
+    ledger.record_settlement_extended(
         &input.payment.idempotency_key,
         &checkout_hash,
         &input.intent.nonce,
+        input.cart.accepted_proposal_hash_sha256.as_deref(),
+        verified_ticket_id,
     )?;
 
-    let transaction_id = input.cart.transaction_id()?;
-    let audit_payload = json!({
-        "transactionId": transaction_id,
-        "intentHashSha256": intent_hash,
-        "checkoutHashSha256": checkout_hash,
-        "paymentHashSha256": payment_hash,
-        "hitlTicketHashSha256": verified_hitl_hash,
-        "merchantId": input.cart.merchant_id,
-        "merchantOrigin": input.cart.merchant_origin,
-        "buyerAgentId": input.intent.buyer_agent_id,
-        "buyerCompanyId": input.intent.buyer_company_id,
-        "stateVersion": input.cart.state_version,
-        "totalAmountMinor": input.cart.total_amount_minor,
-        "currency": input.cart.currency,
-        "paymentRail": input.payment.payment_rail,
-        "idempotencyKey": input.payment.idempotency_key,
-    });
-
-    let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
-        "invoke_gated_sales_tool",
-        input.caller_id,
-        &input.cart.merchant_origin,
-        Some(input.tool_name),
-        webmcp_policy.read_only_only_mvp,
-        true,
-        &audit_payload,
-        input.previous_receipt_hash.clone(),
-        gate_signer,
-    )?;
-
-    Ok(SalesGateOutcome::Authorized {
-        settlement_receipt: SalesSettlementReceipt {
-            transaction_id,
-            intent_hash_sha256: intent_hash,
-            checkout_hash_sha256: checkout_hash,
-            payment_hash_sha256: payment_hash,
-            hitl_ticket_hash_sha256: verified_hitl_hash,
-            merchant_id: input.cart.merchant_id.clone(),
-            merchant_origin: input.cart.merchant_origin.clone(),
-            buyer_agent_id: input.intent.buyer_agent_id.clone(),
-            buyer_company_id: input.intent.buyer_company_id.clone(),
-            state_version: input.cart.state_version,
-            total_amount_minor: input.cart.total_amount_minor,
-            currency: input.cart.currency.clone(),
-            payment_rail: input.payment.payment_rail,
-            idempotency_key: input.payment.idempotency_key.clone(),
-            human_present: effective_human_present,
-            audit_receipt,
+    Ok((
+        SalesGateOutcome::Authorized {
+            settlement_receipt: SalesSettlementReceipt {
+                transaction_id,
+                intent_hash_sha256: intent_hash,
+                checkout_hash_sha256: checkout_hash,
+                payment_hash_sha256: payment_hash,
+                hitl_ticket_hash_sha256: verified_hitl_hash,
+                merchant_id: input.cart.merchant_id.clone(),
+                merchant_origin: input.cart.merchant_origin.clone(),
+                buyer_agent_id: input.intent.buyer_agent_id.clone(),
+                buyer_company_id: input.intent.buyer_company_id.clone(),
+                state_version: input.cart.state_version,
+                total_amount_minor: input.cart.total_amount_minor,
+                currency: input.cart.currency.clone(),
+                payment_rail: input.payment.payment_rail,
+                idempotency_key: input.payment.idempotency_key.clone(),
+                human_present: effective_human_present,
+                audit_receipt,
+            },
         },
-    })
+        Some(settlement_witness),
+    ))
 }
 
 // ============================================================================
@@ -1802,12 +2442,12 @@ impl X402PaymentProof {
             detached_jws: String::new(),
         };
         proof.detached_jws = payer_signer
-            .sign_detached_jws_with_typ(&proof.unsigned_claims(), "x402-payment+jws")?;
+            .sign_detached_jws_typed(&proof.unsigned_claims(), JwsArtifactTyp::X402PaymentProof)?;
         Ok(proof)
     }
 
-    /// Verifies CAIP-2 network ID, challenge binding, expiry, and Ed25519 JWS signature,
-    /// returning the 64-hex SHA-256 digest of the unsigned proof claims.
+    /// Verifies CAIP-2 network ID, challenge binding, expiry, and Ed25519 JWS signature
+    /// (`typ = "x402-payment+jws"`), returning the 64-hex SHA-256 digest of the unsigned proof claims.
     pub fn verify_against_challenge(
         &self,
         challenge: &X402Challenge,
@@ -1822,12 +2462,14 @@ impl X402PaymentProof {
                 "X402PaymentProof missing payer_agent_id or signer_kid".to_string(),
             ));
         }
+        let _ = PrincipalId::parse(&self.payer_agent_id)?;
         if self.expires_at_unix <= self.issued_at_unix || now_unix >= self.expires_at_unix {
             return Err(WebMcpGateError::SalesMandateError(
                 "X402PaymentProof expired or has invalid validity window".to_string(),
             ));
         }
-        if self.challenge_id != challenge.challenge_id
+        if self.version != challenge.version
+            || self.challenge_id != challenge.challenge_id
             || self.payee_address != challenge.payee_address
             || self.amount_minor != challenge.amount_minor
             || self.asset_symbol != challenge.asset_symbol
@@ -1840,10 +2482,11 @@ impl X402PaymentProof {
             ));
         }
 
-        let hdr = verify_detached_jws(
+        let hdr = verify_detached_jws_with_typ(
             &self.detached_jws,
             &self.unsigned_claims(),
             expected_payer_vk,
+            JwsArtifactTyp::X402PaymentProof,
         )
         .map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
@@ -1973,12 +2616,15 @@ impl X402SettlementReceipt {
             signer_kid: merchant_signer.kid().to_string(),
             detached_jws: String::new(),
         };
-        receipt.detached_jws = merchant_signer
-            .sign_detached_jws_with_typ(&receipt.unsigned_claims(), "x402-receipt+jws")?;
+        receipt.detached_jws = merchant_signer.sign_detached_jws_typed(
+            &receipt.unsigned_claims(),
+            JwsArtifactTyp::X402SettlementReceipt,
+        )?;
         Ok(receipt)
     }
 
-    /// Verifies CAIP-2 network ID and Merchant Ed25519 detached JWS signature on the receipt.
+    /// Verifies CAIP-2 network ID and Merchant Ed25519 detached JWS signature
+    /// (`typ = "x402-receipt+jws"`) on the receipt.
     pub fn verify(&self, expected_merchant_vk: &[u8; 32]) -> Result<(), WebMcpGateError> {
         validate_caip2_network_id(&self.caip2_network)?;
         if self.challenge_id.trim().is_empty()
@@ -1989,10 +2635,12 @@ impl X402SettlementReceipt {
                 "X402SettlementReceipt missing challenge_id, 64-hex proof_hash_sha256, or settlement_tx_ref".to_string(),
             ));
         }
-        let hdr = verify_detached_jws(
+        let _ = CanonicalHex64::parse(&self.proof_hash_sha256)?;
+        let hdr = verify_detached_jws_with_typ(
             &self.detached_jws,
             &self.unsigned_claims(),
             expected_merchant_vk,
+            JwsArtifactTyp::X402SettlementReceipt,
         )
         .map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
@@ -2027,6 +2675,62 @@ impl X402SettlementReceipt {
         let receipt: Self = decode_x402_header_json(header_value, &norm)?;
         validate_caip2_network_id(&receipt.caip2_network)?;
         Ok(receipt)
+    }
+}
+
+/// Bounded single-use anti-replay ledger for `x402` M2M payment proofs (`16,384` entries, `RT-35`, `RT-36`).
+#[derive(Debug, Clone)]
+pub struct X402ReplayLedger {
+    spent_nonces: BoundedLruMap<String, String>,
+}
+
+impl Default for X402ReplayLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl X402ReplayLedger {
+    /// Maximum tracked `x402` challenge nonces (`RT-35`).
+    pub const MAX_ENTRIES: usize = 16_384;
+
+    /// Creates a new bounded `X402ReplayLedger`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            spent_nonces: BoundedLruMap::without_ttl(Self::MAX_ENTRIES),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spent_nonces.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spent_nonces.is_empty()
+    }
+
+    /// Verifies an [`X402PaymentProof`] against `challenge` and records `(challenge_id, nonce)` as
+    /// single-use spent (`RT-01`, `RT-36`).
+    pub fn verify_and_record_proof(
+        &mut self,
+        proof: &X402PaymentProof,
+        challenge: &X402Challenge,
+        expected_payer_vk: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<String, WebMcpGateError> {
+        let proof_hash = proof.verify_against_challenge(challenge, expected_payer_vk, now_unix)?;
+        let key = format!("{}:{}", challenge.challenge_id, challenge.nonce);
+        if self.spent_nonces.contains_key_at(&key, now_unix) {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: key,
+                reason: "replayed x402 payment proof nonce rejected".to_string(),
+            });
+        }
+        self.spent_nonces.insert(key, proof_hash.clone(), now_unix);
+        Ok(proof_hash)
     }
 }
 
@@ -2067,9 +2771,24 @@ mod tests {
             hnp_spend_ceiling_minor: hnp_ceiling,
             ..SalesGatePolicy::default()
         };
-        sales_policy.register_buyer_identity(&buyer);
-        sales_policy.register_merchant_identity(&merchant);
-        sales_policy.register_hitl_surface_identity(&hitl_surface);
+        sales_policy.bind_buyer_identity(
+            &buyer,
+            CompanyId::parse("tenant_acme_corp").expect("valid company_id"),
+            BTreeSet::from(
+                [PrincipalId::parse("buyer_sales_agent").expect("valid buyer_agent_id")],
+            ),
+        );
+        sales_policy.bind_merchant_identity(
+            &merchant,
+            PrincipalId::parse("merchant_cloud_01").expect("valid merchant_id"),
+            BTreeSet::from([
+                CanonicalOrigin::parse("https://seller.example.com").expect("valid origin")
+            ]),
+        );
+        sales_policy.bind_hitl_surface_identity(
+            &hitl_surface,
+            BTreeSet::from([CompanyId::parse("tenant_acme_corp").expect("valid company_id")]),
+        );
 
         TestActors {
             buyer,
@@ -2147,6 +2866,8 @@ mod tests {
             total_amount_minor: total,
             currency: "USD".to_string(),
             expires_at_unix: 1_700_003_600,
+            accepted_proposal_hash_sha256: None,
+            negotiated_terms: None,
             merchant_kid: String::new(),
             merchant_authorization_jws: String::new(),
             buyer_kid: String::new(),
@@ -2372,9 +3093,13 @@ mod tests {
             }
         ));
 
-        // Attaching the human override ticket resolves the escalated HNP pause cleanly!
+        // Attaching the human override ticket (and binding `payment.hitl_ticket_hash`) resolves the escalated HNP pause cleanly!
+        let mut payment_over_bound = payment_over.clone();
+        payment_over_bound.hitl_ticket_hash = Some(ticket_over.compute_ticket_hash_sha256()?);
+        payment_over_bound.sign_with(&actors.buyer)?;
         let escalated_ok = verify_ap2_checkout_gate(
             &Ap2CheckoutGateInput {
+                payment: &payment_over_bound,
                 hitl_ticket: Some(&ticket_over),
                 ..overflow_input
             },
@@ -3006,9 +3731,294 @@ mod tests {
         };
 
         crate::attestation::verify_worm_receipt_chain(
-            &[r1.audit_receipt, r2.audit_receipt],
+            &[r1.audit_receipt.clone(), r2.audit_receipt.clone()],
             &actors.gate.verifying_key_bytes(),
         )?;
+        r1.audit_receipt.verify_against_json_payload(
+            &r1.canonical_audit_payload(),
+            &actors.gate.verifying_key_bytes(),
+        )?;
+        r2.audit_receipt.verify_against_json_payload(
+            &r2.canonical_audit_payload(),
+            &actors.gate.verifying_key_bytes(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn rt02_rt04_rt24_rt30_enforces_principal_key_binding_kid_parity_single_spend_deal_and_typ()
+    -> Result<(), WebMcpGateError> {
+        let actors = setup_actors(true, 50_000);
+        let mut ledger = IdempotencyLedger::new();
+        let (intent, mut cart, mut payment, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt02-1",
+                idem_key: "idem-rt02-1",
+            },
+        )?;
+
+        // 1. Legacy unbound `trusted_buyer_keys` entry MUST fail closed (`RT-02`).
+        let rogue = Ed25519Identity::from_secret_bytes("vk:ed25519:rogue-flat", [0x91_u8; 32]);
+        let mut polluted_policy = actors.sales_policy.clone();
+        polluted_policy.register_buyer_identity(&rogue);
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &payment,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &polluted_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 2. `caller_id != intent.buyer_agent_id` MUST fail closed (`RT-02`).
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "different_agent_same_tenant",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &payment,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 3. Cross-layer buyer `kid` mismatch (`intent` signed by `buyer`, `payment` signed by `buyer_alt`
+        //    even when `buyer_alt` is bound to the exact same company & agent!) MUST fail closed (`RT-02`).
+        let buyer_alt =
+            Ed25519Identity::from_secret_bytes("vk:ed25519:buyer-alt-key", [0x92_u8; 32]);
+        let mut two_key_policy = actors.sales_policy.clone();
+        two_key_policy.bind_buyer_identity(
+            &buyer_alt,
+            CompanyId::parse("tenant_acme_corp")?,
+            BTreeSet::from([PrincipalId::parse("buyer_sales_agent")?]),
+        );
+        let mut mismatched_payment = payment.clone();
+        mismatched_payment.sign_with(&buyer_alt)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &mismatched_payment,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &two_key_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 4. Cross-tenant key impersonation (`rogue` bound only to `tenant_rival_org` signing `IntentMandate`
+        //    claiming `tenant_acme_corp`) MUST fail closed (`RT-02`).
+        let mut multi_tenant_policy = actors.sales_policy.clone();
+        multi_tenant_policy.bind_buyer_identity(
+            &rogue,
+            CompanyId::parse("tenant_rival_org")?,
+            BTreeSet::from([PrincipalId::parse("rogue_agent")?]),
+        );
+        let mut forged_intent = intent.clone();
+        let forged_intent_hash = forged_intent.sign_with(&rogue)?;
+        let mut forged_cart = cart.clone();
+        forged_cart.intent_hash_sha256 = forged_intent_hash.clone();
+        let forged_checkout_hash = forged_cart.sign_dual(&actors.merchant, &rogue)?;
+        let mut forged_payment = payment.clone();
+        forged_payment.intent_hash_sha256 = forged_intent_hash;
+        forged_payment.checkout_hash_sha256 = forged_checkout_hash;
+        forged_payment.transaction_id = forged_cart.transaction_id()?;
+        forged_payment.sign_with(&rogue)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &forged_intent,
+                    cart: &forged_cart,
+                    payment: &forged_payment,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &multi_tenant_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 5. `RT-24`: `payment_net_days == 0` negotiated terms MUST reject `InvoiceNetTerms` rail.
+        cart.accepted_proposal_hash_sha256 = Some("a".repeat(64));
+        cart.negotiated_terms = Some(NegotiatedCommercialTerms {
+            negotiation_id: Some("neg-rt24-01".to_string()),
+            governance_policy_hash: Some("b".repeat(64)),
+            payment_net_days: 0,
+            delivery_sla_days: 5,
+            warranty_months: 12,
+        });
+        cart.buyer_kid = actors.buyer.kid().to_string();
+        let split_hash = cart.sign_merchant(&actors.merchant)?;
+        assert_eq!(
+            cart.verify_merchant_draft_signature(
+                &actors.merchant.verifying_key_bytes(),
+                1_700_000_100
+            )?,
+            split_hash
+        );
+        cart.sign_buyer(&actors.buyer)?;
+        payment.checkout_hash_sha256 = split_hash;
+        payment.transaction_id = cart.transaction_id()?;
+        payment.payment_rail = SalesPaymentRail::InvoiceNetTerms;
+        payment.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &payment,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // Switching back to immediate `CardNetworkAp2` settles once, and a second settlement reusing
+        // the same `accepted_proposal_hash_sha256` with fresh `nonce` & `idempotency_key` MUST reject (`RT-04`)!
+        payment.payment_rail = SalesPaymentRail::CardNetworkAp2;
+        payment.sign_with(&actors.buyer)?;
+        let first_ok = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &intent,
+                cart: &cart,
+                payment: &payment,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(first_ok, SalesGateOutcome::Authorized { .. }));
+
+        let (intent_dup, mut cart_dup, mut payment_dup, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt04-fresh",
+                idem_key: "idem-rt04-fresh",
+            },
+        )?;
+        cart_dup.accepted_proposal_hash_sha256 = Some("a".repeat(64));
+        let dup_hash = cart_dup.sign_dual(&actors.merchant, &actors.buyer)?;
+        payment_dup.checkout_hash_sha256 = dup_hash;
+        payment_dup.transaction_id = cart_dup.transaction_id()?;
+        payment_dup.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent_dup,
+                    cart: &cart_dup,
+                    payment: &payment_dup,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_150,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::IdempotencyConflict { .. })
+        ));
+
+        // 6. `RT-30`: Cross-artifact JOSE `typ` substitution on `IntentMandate` MUST fail closed.
+        let mut wrong_typ_intent = intent_dup;
+        wrong_typ_intent.detached_jws = actors.buyer.sign_detached_jws_typed(
+            &wrong_typ_intent.unsigned_claims(),
+            JwsArtifactTyp::Ap2PaymentMandate,
+        )?;
+        assert!(matches!(
+            wrong_typ_intent.verify_and_hash(&actors.buyer.verifying_key_bytes(), 1_700_000_150),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
         Ok(())
     }
 }
