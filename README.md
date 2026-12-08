@@ -175,8 +175,9 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 - **[`docs/ARCHITECTURE_v4.0.md`](./docs/ARCHITECTURE_v4.0.md)** — `v0.4.0` Two-Stage Imperative Cryptographic Shell + Pure Verified Security Kernel architecture, full 21-module / 252-theorem / 10-target inventory, formal Architecture Decision Records **`ADR-16` through `ADR-22`**, and `v0.3.0 -> v0.4.0` breaking migration guide.
 - **[`docs/TEST_LOG_v4.0.md`](./docs/TEST_LOG_v4.0.md)** — Formal `v0.4.0` verification & execution ledger (`252/252` `#print axioms`-audited Lean 4 theorems, `299/299` Cargo tests across 10 targets, `10,500` Rust-vs-Lean JSONL differential vectors, and the `RT-01`..`RT-49` + `GAP-1`..`GAP-6` regression traceability matrices).
 - **[`proofs/README.md`](./proofs/README.md)** — Complete 252-theorem Lean 4 (`leanprover/lean4:v4.20.0`) reference monitor inventory (`proofs/WebMcpKernel/*.lean` + `proofs/ArbiterInvariants.lean`), `webmcp-spec-oracle --batch-jsonl` DRT workflow, and 8 Kani CBMC bit-precise harnesses.
-- **[`docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)** — Comprehensive 49-finding remediation specification and 12 net-new 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12`).
-- **[`docs/RED_TEAM_AUDIT_v0.3.0.md`](./docs/RED_TEAM_AUDIT_v0.3.0.md)** — Pre-remediation 5-track adversarial red-team audit report documenting the 49 canonical `v0.3.0` findings (`RT-01`–`RT-49`) and 5 compound cross-module attack chains closed in `v0.4.0`.
+- **[`docs/security/POST_REMEDIATION_AUDIT_v0.4.0.md`](./docs/security/POST_REMEDIATION_AUDIT_v0.4.0.md)** — Independent 5-axis post-remediation security audit and `v0.4.0` release sign-off (`49/49` findings closed, `12/12` SOTA upgrades wired, `8/8` RC runtime gaps remediated).
+- **[`docs/security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./docs/security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)** — Comprehensive 49-finding remediation specification and 12 net-new 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12`).
+- **[`docs/security/RED_TEAM_AUDIT_v0.3.0.md`](./docs/security/RED_TEAM_AUDIT_v0.3.0.md)** — Pre-remediation 5-track adversarial red-team audit report documenting the 49 canonical `v0.3.0` findings (`RT-01`–`RT-49`) and 5 compound cross-module attack chains closed in `v0.4.0`.
 
 ### Simulation Reports, Client Forms & Deterministic Sales Stack (`LLM -> Jev -> Rust Kernel -> Lean 4`)
 - **[`docs/A2A_SIMULATION_MATRIX_REPORT.md`](./docs/A2A_SIMULATION_MATRIX_REPORT.md)** — 32-scenario A2A purchase & negotiation stress-simulation report with visual charts ([`tests/a2a_stress_simulation_matrix.rs`](./tests/a2a_stress_simulation_matrix.rs)).
@@ -187,7 +188,7 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 
 ### Historical Architecture & Compliance Records
 - **[`docs/ARCHITECTURE_v3.0.md`](./docs/ARCHITECTURE_v3.0.md)** & **[`docs/TEST_LOG_v3.0.md`](./docs/TEST_LOG_v3.0.md)** — Historical `v0.3.0` ADRs (`ADR-11`–`ADR-15`) and test receipts.
-- **[`docs/ARCHITECTURE_v2.0.md`](./docs/ARCHITECTURE_v2.0.md)**, **[`docs/TEST_LOG_v2.0.md`](./docs/TEST_LOG_v2.0.md)**, **[`docs/A2A_COMMERCE_INTEGRATION_REPORT.md`](./docs/A2A_COMMERCE_INTEGRATION_REPORT.md)**, **[`docs/WEBMCP_COMPLIANCE_AUDIT.md`](./docs/WEBMCP_COMPLIANCE_AUDIT.md)**, and **[`docs/ARCHITECTURE_v1.0.md`](./docs/ARCHITECTURE_v1.0.md)** — Historical `v0.1.0`–`v0.2.0` architecture and protocol compliance records.
+- **[`docs/ARCHITECTURE_v2.0.md`](./docs/ARCHITECTURE_v2.0.md)**, **[`docs/TEST_LOG_v2.0.md`](./docs/TEST_LOG_v2.0.md)**, **[`docs/A2A_COMMERCE_INTEGRATION_REPORT.md`](./docs/A2A_COMMERCE_INTEGRATION_REPORT.md)**, **[`docs/security/WEBMCP_COMPLIANCE_AUDIT.md`](./docs/security/WEBMCP_COMPLIANCE_AUDIT.md)**, and **[`docs/ARCHITECTURE_v1.0.md`](./docs/ARCHITECTURE_v1.0.md)** — Historical `v0.1.0`–`v0.2.0` architecture and protocol compliance records.
 
 ---
 

@@ -4,9 +4,9 @@
 //! Comprehensive 49-Finding Adversarial Negative-Path Security Regression Suite (`v0.4.0`, `RT-01`–`RT-49`).
 //!
 //! # Architectural Rationale & Decision Record (`RT-49`)
-//! Every canonical security finding from `docs/RED_TEAM_AUDIT_v0.3.0.md` (`RT-01` through `RT-49`)
+//! Every canonical security finding from `docs/security/RED_TEAM_AUDIT_v0.3.0.md` (`RT-01` through `RT-49`)
 //! is locked permanently behind its own dedicated negative-path regression test matching Section 6
-//! of `docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`. Every test exercises real production
+//! of `docs/security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`. Every test exercises real production
 //! `webmcp_gate` APIs, compiled `webmcp-gate` MCP stdio subprocesses, Node.js plugin launcher
 //! subprocesses, and RFC 6455 loopback mock CDP sockets, asserting deterministic fail-closed
 //! rejection with zero `.unwrap()` / `.expect()` calls and zero mock bypasses.

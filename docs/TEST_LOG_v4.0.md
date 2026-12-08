@@ -198,7 +198,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 ## 5. 49-Row Red-Team Finding Traceability Matrix (`RT-01` – `RT-49`)
 
-Every canonical finding in [`docs/RED_TEAM_AUDIT_v0.3.0.md`](./RED_TEAM_AUDIT_v0.3.0.md) is mapped below to its remediated production modules and its dedicated negative-path regression test in [`tests/security_regression_v040.rs`](../tests/security_regression_v040.rs):
+Every canonical finding in [`docs/security/RED_TEAM_AUDIT_v0.3.0.md`](./security/RED_TEAM_AUDIT_v0.3.0.md) is mapped below to its remediated production modules and its dedicated negative-path regression test in [`tests/security_regression_v040.rs`](../tests/security_regression_v040.rs):
 
 | Finding ID | Priority / Severity | Remediated Production Modules | Dedicated Regression Test (`tests/security_regression_v040.rs`) | Status |
 | :--- | :---: | :--- | :--- | :---: |

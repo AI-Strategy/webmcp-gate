@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **Plan Version** | `v0.4.0-arch.1` |
 | **Target Crate & Release** | `webmcp-gate v0.4.0` (`edition = "2024"`, `rust-version = "1.100"`) |
-| **Baseline Commits** | `f13595c` (`v0.3.0` standalone release) / `28cb6e8` (`docs/RED_TEAM_AUDIT_v0.3.0.md` baseline) |
+| **Baseline Commits** | `f13595c` (`v0.3.0` standalone release) / `28cb6e8` (`docs/security/RED_TEAM_AUDIT_v0.3.0.md` baseline) |
 | **Audit Closure Target** | **49 / 49 canonical findings** (`RT-01`–`RT-09` P0, `RT-10`–`RT-32` P1, `RT-33`–`RT-44` P2, `RT-45`–`RT-49` P3) |
 | **SOTA Upgrade Scope** | **12 net-new 2025–2026 architectural enhancements** (`SOTA-01` – `SOTA-12`) |
 | **Formal Assurance Gate** | **112 zero-`sorry` Lean 4 theorems** (`proofs/WebMcpKernel/*`) + **10k `proptest` batch oracle (`<500 ms`)** + **8 `#[cfg(kani)]` harnesses** |

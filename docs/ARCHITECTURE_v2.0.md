@@ -260,5 +260,5 @@ use webmcp_gate::sales::{
 ## 5. Companion Reports & Verification Evidence
 
 - **Visual A2A Commerce Integration & Simulation Report:** [`docs/A2A_COMMERCE_INTEGRATION_REPORT.md`](./A2A_COMMERCE_INTEGRATION_REPORT.md)
-- **Compliance Audit Matrix:** [`docs/WEBMCP_COMPLIANCE_AUDIT.md`](./WEBMCP_COMPLIANCE_AUDIT.md)
+- **Compliance Audit Matrix:** [`docs/security/WEBMCP_COMPLIANCE_AUDIT.md`](./security/WEBMCP_COMPLIANCE_AUDIT.md)
 - **Verification & Test Log:** [`docs/TEST_LOG_v2.0.md`](./TEST_LOG_v2.0.md)
