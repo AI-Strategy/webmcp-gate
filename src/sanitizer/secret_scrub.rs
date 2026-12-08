@@ -348,6 +348,7 @@ pub(super) struct SecretScrubCursors<'a> {
     five_dash_exhausted: bool,
     uri_term_cursor: usize,
     uri_term_initialized: bool,
+    uri_last_http_query_secret: Option<usize>,
     db_cred_cursor: usize,
     next_db_cred: Option<usize>,
     db_cred_exhausted: bool,
@@ -371,6 +372,7 @@ impl<'a> SecretScrubCursors<'a> {
             five_dash_exhausted: false,
             uri_term_cursor: 0,
             uri_term_initialized: false,
+            uri_last_http_query_secret: None,
             db_cred_cursor: 0,
             next_db_cred: None,
             db_cred_exhausted: false,
@@ -458,16 +460,56 @@ impl<'a> SecretScrubCursors<'a> {
     }
 
     fn uri_terminator_at_or_after(&mut self, min_pos: usize) -> usize {
+        const HTTP_QUERY_SECRET_KEYS: &[&[u8]] = &[
+            b"key=",
+            b"api_key=",
+            b"apikey=",
+            b"token=",
+            b"access_token=",
+            b"secret=",
+            b"password=",
+            b"passwd=",
+            b"pwd=",
+            b"x-amz-signature=",
+            b"client_secret=",
+            b"auth=",
+        ];
         if self.uri_term_initialized && min_pos <= self.uri_term_cursor {
             return self.uri_term_cursor;
         }
         let start = self.uri_term_cursor.max(min_pos);
         self.uri_term_initialized = true;
+        self.uri_last_http_query_secret = None;
         for (rel, ch) in self.raw[start..].char_indices() {
             self.lookahead_byte_visits += ch.len_utf8();
             if is_uri_or_auth_terminator(ch) {
                 self.uri_term_cursor = start + rel;
                 return self.uri_term_cursor;
+            }
+            if matches!(ch, '?' | '&' | '#') {
+                let abs = start + rel;
+                let tail = &self.bytes[abs + 1..];
+                for &kw in HTTP_QUERY_SECRET_KEYS {
+                    if tail.len() > kw.len()
+                        && tail[..kw.len()].eq_ignore_ascii_case(kw)
+                        && !matches!(
+                            tail[kw.len()],
+                            b'&' | b'#'
+                                | b' '
+                                | b'\t'
+                                | b'\n'
+                                | b'\r'
+                                | b'"'
+                                | b'\''
+                                | b')'
+                                | b'>'
+                                | b']'
+                        )
+                    {
+                        self.uri_last_http_query_secret = Some(abs);
+                        break;
+                    }
+                }
             }
         }
         self.uri_term_cursor = self.len;
@@ -520,6 +562,96 @@ impl<'a> SecretScrubCursors<'a> {
         self.db_cred_cursor = self.len;
         self.db_cred_exhausted = true;
         self.next_db_cred = None;
+        None
+    }
+}
+
+/// Validates an ISO/IEC 7812 payment card PAN (`13..=19` ASCII digits, IIN leading digit `2..=6`)
+/// using the Luhn mod-10 checksum (`RT2-24`).
+fn passes_luhn_pan(digits: &[u8]) -> bool {
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    if !matches!(digits[0], b'2' | b'3' | b'4' | b'5' | b'6') {
+        return false;
+    }
+    if digits.iter().all(|&d| d == digits[0]) {
+        return false;
+    }
+    let mut sum: u32 = 0;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        if !d.is_ascii_digit() {
+            return false;
+        }
+        let mut val = u32::from(d - b'0');
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+/// Attempts to match a contiguous, hyphen-, or space-delimited Luhn-validated payment card PAN
+/// starting at `pos` in `raw` (`RT2-24`). Runs in $O(1)$ bounded time (at most 28 bytes inspected)
+/// with zero heap allocations.
+fn scan_luhn_pan_len(raw: &str, pos: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let first = *bytes.get(pos)?;
+    if !matches!(first, b'2' | b'3' | b'4' | b'5' | b'6') {
+        return None;
+    }
+    if pos > 0 {
+        let prev = bytes[pos - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.') {
+            return None;
+        }
+    }
+
+    let mut digits = [0u8; 20];
+    let mut digit_count = 0usize;
+    let mut last_digit_end = pos;
+    let mut prev_sep = false;
+    let mut i = pos;
+    let max_scan = (pos + 28).min(bytes.len());
+
+    while i < max_scan {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            if digit_count >= 19 {
+                // 20+ digits is not a payment card PAN; reject the entire run.
+                return None;
+            }
+            digits[digit_count] = b;
+            digit_count += 1;
+            last_digit_end = i + 1;
+            prev_sep = false;
+            i += 1;
+        } else if (b == b'-' || b == b' ') && !prev_sep && digit_count > 0 {
+            prev_sep = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+
+    if !(13..=19).contains(&digit_count) {
+        return None;
+    }
+    if let Some(&after) = bytes.get(last_digit_end)
+        && (after.is_ascii_alphanumeric() || after == b'_')
+    {
+        return None;
+    }
+
+    if passes_luhn_pan(&digits[..digit_count]) {
+        Some(last_digit_end - pos)
+    } else {
         None
     }
 }
@@ -778,9 +910,15 @@ pub(super) fn scrub_secrets_inner(
                     found_at_in_authority = true;
                 }
             }
-            let _ = authority_len;
             if found_at_in_authority {
                 matched_uri = Some(("HTTP_CREDENTIAL_URI", uri_len));
+            } else if cursors
+                .uri_last_http_query_secret
+                .is_some_and(|secret_pos| {
+                    secret_pos >= pos + scheme_len + authority_len && secret_pos < uri_end_abs
+                })
+            {
+                matched_uri = Some(("HTTP_QUERY_SECRET_URI", uri_len));
             }
         }
         if let Some((kind, uri_len)) = matched_uri {
@@ -792,6 +930,20 @@ pub(super) fn scrub_secrets_inner(
             });
             out.push_str(&placeholder);
             pos += uri_len;
+            continue;
+        }
+
+        // 4b. Luhn-validated payment card PANs (`13..=19` digits, contiguous/hyphen/space delimited,
+        //     `RT2-24` Zero-Raw-PAN invariant).
+        if let Some(pan_len) = scan_luhn_pan_len(raw, pos) {
+            let pan_span = &rest[..pan_len];
+            let placeholder = redaction_tag("PAYMENT_CARD_PAN", pan_span);
+            spans.push(ScrubbedSecretSpan {
+                kind: "PAYMENT_CARD_PAN".to_string(),
+                redaction_placeholder: placeholder.clone(),
+            });
+            out.push_str(&placeholder);
+            pos += pan_len;
             continue;
         }
 
@@ -843,6 +995,13 @@ pub(super) fn scrub_secrets_inner(
         // backslashes never exempt high-entropy tokens, and `/`-bearing high-entropy non-URL
         // secret tokens (such as prefixed Base64 secrets after `sha256:not64hex/`) are scrubbed
         // while clean URL paths and `//host/path` URIs remain untouched.
+        if matched_kind.is_none()
+            && candidate.len() >= 32
+            && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+            && shannon_entropy_milli_bits(candidate.as_bytes()) >= 3_500
+        {
+            matched_kind = Some("HEX_SECRET_TOKEN");
+        }
         if matched_kind.is_none()
             && candidate.len() >= 24
             && !(preceded_by_url_scheme_colon && candidate.starts_with("//"))

@@ -60,6 +60,94 @@ pub const MIN_IJSON_SAFE_INT: i64 = -9_007_199_254_740_991;
 /// Maximum exact IEEE-754 binary64 / RFC 7493 §2.2 safe unsigned integer (`2^53 - 1`).
 pub const MAX_IJSON_SAFE_UINT: u64 = 9_007_199_254_740_991;
 
+/// Maximum exact IEEE-754 binary64 / RFC 7493 §2.2 safe magnitude as `f64` (`2^53 - 1`).
+pub const MAX_IJSON_SAFE_F64: f64 = 9_007_199_254_740_991.0;
+
+/// Single-pass lexical JSON number pre-scan enforcing RFC 7493 `±(2^53 - 1)` closure BEFORE
+/// `serde_json` coerces `> u64::MAX` / `< i64::MIN` integer tokens to lossy `f64` (`RT2-25`).
+fn prescan_strict_ijson_numbers(raw: &str) -> Result<(), WebMcpGateError> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Skip JSON string literals while respecting backslash escapes.
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                let sb = bytes[i];
+                if sb == b'\\' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                i += 1;
+                if sb == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            if bytes[i] == b'-' {
+                i += 1;
+            }
+            let mut has_dot_or_exp = false;
+            while i < len {
+                let nb = bytes[i];
+                if nb.is_ascii_digit() {
+                    i += 1;
+                } else if matches!(nb, b'.' | b'e' | b'E' | b'+' | b'-') {
+                    has_dot_or_exp = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let token = &raw[start..i];
+            if has_dot_or_exp {
+                if let Ok(f) = token.parse::<f64>()
+                    && (!f.is_finite() || f.abs() > MAX_IJSON_SAFE_F64)
+                {
+                    return Err(WebMcpGateError::CanonicalJsonError(format!(
+                        "floating-point number '{token}' exceeds RFC 7493 I-JSON safe magnitude ±(2^53 - 1)"
+                    )));
+                }
+            } else if token != "-" {
+                match token.parse::<i128>() {
+                    Ok(v)
+                        if (i128::from(MIN_IJSON_SAFE_INT)..=i128::from(MAX_IJSON_SAFE_INT))
+                            .contains(&v) => {}
+                    Ok(_) => {
+                        return Err(WebMcpGateError::CanonicalJsonError(format!(
+                            "integer literal '{token}' exceeds RFC 7493 I-JSON safe range [{MIN_IJSON_SAFE_INT}, {MAX_IJSON_SAFE_INT}]"
+                        )));
+                    }
+                    Err(_) => {
+                        // Overflowed i128 (e.g. > 39 digits) or malformed syntax; reject huge
+                        // digit runs fail-closed before serde_json float fallback.
+                        let digits_only = token.strip_prefix('-').unwrap_or(token);
+                        if !digits_only.is_empty()
+                            && digits_only.bytes().all(|d| d.is_ascii_digit())
+                        {
+                            return Err(WebMcpGateError::CanonicalJsonError(format!(
+                                "integer literal '{token}' exceeds RFC 7493 I-JSON safe range [{MIN_IJSON_SAFE_INT}, {MAX_IJSON_SAFE_INT}]"
+                            )));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    Ok(())
+}
+
 /// Streaming `serde::de::Visitor` enforcing bounded container depth, duplicate-key rejection at
 /// every object level, NUL-free object member names, and optional RFC 7493 `±(2^53 - 1)` safe
 /// integer bounds (`RT-48`, `SOTA-05`).
@@ -141,6 +229,11 @@ impl<'de> Visitor<'de> for StrictIJsonVisitor {
             return Err(E::custom(
                 "non-finite floating-point number rejected in I-JSON / JCS",
             ));
+        }
+        if self.enforce_safe_int && v.abs() > MAX_IJSON_SAFE_F64 {
+            return Err(E::custom(format!(
+                "floating-point number {v} exceeds RFC 7493 I-JSON safe magnitude ±(2^53 - 1)"
+            )));
         }
         serde_json::Number::from_f64(v)
             .map(Value::Number)
@@ -224,6 +317,9 @@ fn parse_json_with_visitor(
     max_depth: usize,
     enforce_safe_int: bool,
 ) -> Result<Value, WebMcpGateError> {
+    if enforce_safe_int {
+        prescan_strict_ijson_numbers(raw)?;
+    }
     let mut deserializer = serde_json::Deserializer::from_str(raw);
     let visitor = StrictIJsonVisitor {
         current_depth: 0,
@@ -284,6 +380,11 @@ pub fn validate_strict_ijson_value(value: &Value, max_depth: usize) -> Result<()
                         return Err(WebMcpGateError::CanonicalJsonError(
                             "non-finite floating-point number rejected in I-JSON".to_string(),
                         ));
+                    }
+                    if f.abs() > MAX_IJSON_SAFE_F64 {
+                        return Err(WebMcpGateError::CanonicalJsonError(format!(
+                            "floating-point number {f} exceeds RFC 7493 I-JSON safe magnitude ±(2^53 - 1)"
+                        )));
                     }
                     Ok(())
                 } else {
@@ -559,6 +660,11 @@ fn write_jcs_number(
         return Ok(());
     }
     if let Some(f) = num.as_f64() {
+        if enforce_ijson_strict && (!f.is_finite() || f.abs() > MAX_IJSON_SAFE_F64) {
+            return Err(WebMcpGateError::CanonicalJsonError(format!(
+                "floating-point number {f} exceeds RFC 7493 I-JSON safe magnitude ±(2^53 - 1)"
+            )));
+        }
         return format_ecmascript_f64(f, out);
     }
     Err(WebMcpGateError::CanonicalJsonError(format!(
@@ -1020,5 +1126,69 @@ mod tests {
             "\""
         );
         assert_eq!(out, expected.as_bytes());
+    }
+
+    #[test]
+    fn rt2_25_enforces_strict_ijson_lexical_and_float_safe_closure() -> Result<(), WebMcpGateError>
+    {
+        // Reject > u64::MAX, < i64::MIN, > 2^53-1 float literals, and scientific exponents > 2^53-1.
+        for unsafe_json in [
+            r#"{"n":18446744073709551616}"#,
+            r#"{"n":18446744073709551617}"#,
+            r#"{"n":-9223372036854775809}"#,
+            r#"{"n":9999999999999999999999999999999999999999}"#,
+            r#"{"n":9007199254740992}"#,
+            r#"{"n":-9007199254740992}"#,
+            r#"{"n":9007199254740992.0}"#,
+            r#"{"n":9007199254740993.0}"#,
+            r#"{"n":-9007199254740992.0}"#,
+            r#"{"n":9007199254740991.5}"#,
+            r#"{"n":1e20}"#,
+            r#"{"n":-1e21}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_strict_ijson(unsafe_json, MAX_JCS_DEPTH),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected parse_strict_ijson to reject {unsafe_json}"
+            );
+            assert!(
+                matches!(
+                    parse_strict_ijson_slice(unsafe_json.as_bytes(), MAX_JCS_DEPTH),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected parse_strict_ijson_slice to reject {unsafe_json}"
+            );
+            assert!(
+                matches!(
+                    canonicalize_jcs_str_ijson_strict(unsafe_json),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected canonicalize_jcs_str_ijson_strict to reject {unsafe_json}"
+            );
+        }
+
+        // Already-parsed Value trees carrying floats > 2^53-1 must also fail closed.
+        let unsafe_float_val = json!({"n": 9_007_199_254_740_992.0_f64});
+        assert!(matches!(
+            validate_strict_ijson_value(&unsafe_float_val, MAX_JCS_DEPTH),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+        assert!(matches!(
+            canonicalize_jcs_value_ijson_strict(&unsafe_float_val),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
+        // Exact ±(2^53-1) boundary + floats within safe magnitude satisfy JCS <-> Strict I-JSON closure.
+        let safe_json = r#"{"a":9007199254740991,"b":-9007199254740991,"c":9007199254740991.0,"d":1e-7,"s":"99999999999999999999999999"}"#;
+        let canonical_once = canonicalize_jcs_str_ijson_strict(safe_json)?;
+        let canonical_str = std::str::from_utf8(&canonical_once)
+            .map_err(|e| WebMcpGateError::CanonicalJsonError(e.to_string()))?;
+        let reparsed = parse_strict_ijson(canonical_str, MAX_JCS_DEPTH)?;
+        validate_strict_ijson_value(&reparsed, MAX_JCS_DEPTH)?;
+        let canonical_twice = canonicalize_jcs_value_ijson_strict(&reparsed)?;
+        assert_eq!(canonical_once, canonical_twice);
+        Ok(())
     }
 }

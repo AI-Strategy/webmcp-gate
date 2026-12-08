@@ -829,10 +829,13 @@ fn parse_origin_authority(
 }
 
 fn parse_strict_tcp_port(raw_origin: &str, port_str: &str) -> Result<u16, WebMcpGateError> {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(WebMcpGateError::OriginNotAllowed {
             origin: raw_origin.to_string(),
-            reason: format!("invalid TCP port '{port_str}'"),
+            reason: format!("invalid TCP port '{port_str}' (leading zeros and non-digits forbidden)"),
         });
     }
     let port: u16 = port_str
@@ -1620,6 +1623,38 @@ mod tests {
                 .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
             assert!(serde_json::from_str::<WebMcpToolName>(&json).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rt2_02_rejects_leading_zero_ports_in_canonical_origin() -> Result<(), WebMcpGateError> {
+        for bad_origin in [
+            "https://shop.example:0443",
+            "https://shop.example:00443",
+            "https://shop.example:000443",
+            "https://shop.example:08443",
+            "https://shop.example:0",
+            "http://127.0.0.1:080",
+            "http://[::1]:08080",
+        ] {
+            assert!(
+                matches!(
+                    CanonicalOrigin::parse_strict(bad_origin, true, None),
+                    Err(WebMcpGateError::OriginNotAllowed { .. })
+                ),
+                "expected leading-zero port origin to be rejected: {bad_origin}"
+            );
+        }
+
+        // Canonical ports without leading zeros remain accepted.
+        assert_eq!(
+            CanonicalOrigin::parse_strict("https://shop.example:443", false, None)?.as_str(),
+            "https://shop.example"
+        );
+        assert_eq!(
+            CanonicalOrigin::parse_strict("https://shop.example:8443", false, None)?.as_str(),
+            "https://shop.example:8443"
+        );
         Ok(())
     }
 }

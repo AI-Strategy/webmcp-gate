@@ -227,6 +227,33 @@ fn decode_json_like_escapes_in_plain_text(raw: &str) -> String {
                 i += 2;
                 continue;
             }
+            // JS `\xXX` 2-hex-digit escape (`RT2-24`, e.g. `ghp\x5f...`).
+            if next_b == b'x'
+                && let Some(hex_slice) = bytes.get(i + 2..i + 4)
+                && let Ok(hex2) = core::str::from_utf8(hex_slice)
+                && hex2.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(byte_val) = u8::from_str_radix(hex2, 16)
+            {
+                out.push(char::from(byte_val));
+                i += 4;
+                continue;
+            }
+            // ES6 `\u{...}` braced Unicode codepoint escape (`RT2-24`, e.g. `\u{E0061}`, `\u{5f}`).
+            if next_b == b'u'
+                && bytes.get(i + 2) == Some(&b'{')
+                && let Some(brace_tail) = bytes.get(i + 3..)
+                && let Some(close_rel) = brace_tail.iter().take(8).position(|&b| b == b'}')
+                && close_rel > 0
+                && let Some(hex_bytes) = brace_tail.get(..close_rel)
+                && let Ok(hex_str) = core::str::from_utf8(hex_bytes)
+                && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(cp) = u32::from_str_radix(hex_str, 16)
+                && let Some(ch) = char::from_u32(cp)
+            {
+                out.push(ch);
+                i += 3 + close_rel + 1;
+                continue;
+            }
             if next_b == b'u'
                 && let Some(hex_slice) = bytes.get(i + 2..i + 6)
                 && let Ok(hex4) = core::str::from_utf8(hex_slice)
@@ -522,6 +549,12 @@ pub fn sanitize_output_pipeline_with_nonce(
                     validate_value_against_output_schema(tool_name, schema, &parsed_val)?;
                 }
                 let ast_stats = sanitize_json_ast_recursively(&mut parsed_val)?;
+                // Post-sanitization `outputSchema` re-verification (`RT2-45`) prevents
+                // invisible-char stripping, HTML escaping, or secret redaction from inducing
+                // constraint drift (`uniqueItems`, `not`, `maxLength`, `const`, `enum`).
+                if let Some(schema) = output_schema {
+                    validate_value_against_output_schema(tool_name, schema, &parsed_val)?;
+                }
                 stats = ast_stats;
                 let reencoded = serde_json::to_string(&parsed_val)
                     .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;

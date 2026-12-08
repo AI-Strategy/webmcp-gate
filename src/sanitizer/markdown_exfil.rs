@@ -368,13 +368,50 @@ pub(super) fn is_standalone_markdown_ref_title_line(line: &str) -> bool {
             || (trimmed.starts_with('(') && trimmed.ends_with(')')))
 }
 
+/// Strips repeatable CommonMark block-container prefixes (leading whitespace, blockquote `>`,
+/// unordered list markers `- `, `* `, `+ `, and ordered list markers `1. `, `1) `) so reference
+/// definitions hoisted from list items or blockquotes (`- [pixel]: https://...`) are always
+/// discovered and scrubbed (`RT2-23`, `CVE-2025-32711`).
+pub(super) fn strip_commonmark_block_prefixes(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(after_bq) = trimmed.strip_prefix('>') {
+            line = after_bq;
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        // Unordered list marker: `-`, `*`, or `+` followed by space/tab (or end of line).
+        if let Some(&first) = bytes.first()
+            && matches!(first, b'-' | b'*' | b'+')
+            && bytes.get(1).is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            line = &trimmed[2..];
+            continue;
+        }
+        // Ordered list marker: 1..=9 ASCII digits followed by `.` or `)` and space/tab.
+        let digit_count = bytes.iter().take(9).take_while(|b| b.is_ascii_digit()).count();
+        if digit_count > 0
+            && bytes
+                .get(digit_count)
+                .is_some_and(|&b| b == b'.' || b == b')')
+            && bytes
+                .get(digit_count + 1)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            line = &trimmed[digit_count + 2..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
 pub(super) fn collect_markdown_ref_defs(no_comments: &str, visits: &mut usize) -> BTreeMap<String, String> {
     let mut ref_defs: BTreeMap<String, String> = BTreeMap::new();
     let lines: Vec<&str> = no_comments.lines().collect();
     let mut i = 0usize;
 
     while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+        let trimmed = strip_commonmark_block_prefixes(lines[i]);
         if trimmed.starts_with('[') {
             if let Some((ref_label, after_bracket)) = parse_bracket_segment(trimmed) {
                 *visits += after_bracket;
@@ -387,7 +424,7 @@ pub(super) fn collect_markdown_ref_defs(no_comments: &str, visits: &mut usize) -
                                 .entry(norm_key)
                                 .or_insert_with(|| same_line_target.to_string());
                         } else if let Some(next_line) = lines.get(i + 1) {
-                            let next_trimmed = next_line.trim();
+                            let next_trimmed = strip_commonmark_block_prefixes(next_line).trim();
                             if !next_trimmed.is_empty() && !next_trimmed.starts_with('[') {
                                 ref_defs
                                     .entry(norm_key)
@@ -423,9 +460,7 @@ pub(super) fn is_at_line_start_whitespace_only(s: &str, pos: usize) -> bool {
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |nl| nl + 1);
-    prefix[line_start..]
-        .iter()
-        .all(|&b| b == b' ' || b == b'\t')
+    strip_commonmark_block_prefixes(&s[line_start..pos]).is_empty()
 }
 
 pub(super) fn sanitize_visible_link_text(visible_text: &str) -> String {
@@ -533,14 +568,17 @@ pub(super) fn neutralize_markdown_and_zero_html_inner(raw: &str) -> (String, Vec
             }
 
             let shortcut_key = normalize_markdown_ref_key(alt_text);
-            if let Some(target_url) = ref_defs.get(&shortcut_key) {
-                let host = sanitize_host_label(target_url);
-                scrubbed_ref_hosts.insert(shortcut_key, host.clone());
-                hazards.push(format!("blocked_reference_image:{host}"));
-                md_cleaned.push_str(&format!("[BLOCKED_MARKDOWN_IMAGE host=\"{host}\"]"));
-                pos = after_alt_pos;
-                continue;
-            }
+            let host = if let Some(target_url) = ref_defs.get(&shortcut_key) {
+                let h = sanitize_host_label(target_url);
+                scrubbed_ref_hosts.insert(shortcut_key, h.clone());
+                h
+            } else {
+                "unresolved-ref".to_string()
+            };
+            hazards.push(format!("blocked_reference_image:{host}"));
+            md_cleaned.push_str(&format!("[BLOCKED_MARKDOWN_IMAGE host=\"{host}\"]"));
+            pos = after_alt_pos;
+            continue;
         }
 
         // 4c. Standard & reference Markdown links: `[visible](target)`, `[visible][ref]`,
@@ -689,7 +727,7 @@ pub(super) fn neutralize_markdown_and_zero_html_inner(raw: &str) -> (String, Vec
         let mut idx = 0usize;
         while idx < lines.len() {
             let line = lines[idx];
-            let trimmed = line.trim_start();
+            let trimmed = strip_commonmark_block_prefixes(line);
             let mut replaced = false;
             if trimmed.starts_with('[')
                 && let Some((ref_label, consumed)) = parse_bracket_segment(trimmed)
@@ -706,7 +744,9 @@ pub(super) fn neutralize_markdown_and_zero_html_inner(raw: &str) -> (String, Vec
                         // Drop the multi-line destination continuation line (+ optional line-3 title).
                         let mut skip = 2usize;
                         if idx + 2 < lines.len()
-                            && is_standalone_markdown_ref_title_line(lines[idx + 2])
+                            && is_standalone_markdown_ref_title_line(
+                                strip_commonmark_block_prefixes(lines[idx + 2]),
+                            )
                         {
                             skip = 3;
                         }
@@ -714,7 +754,9 @@ pub(super) fn neutralize_markdown_and_zero_html_inner(raw: &str) -> (String, Vec
                         continue;
                     }
                     if idx + 1 < lines.len()
-                        && is_standalone_markdown_ref_title_line(lines[idx + 1])
+                        && is_standalone_markdown_ref_title_line(
+                            strip_commonmark_block_prefixes(lines[idx + 1]),
+                        )
                     {
                         idx += 2;
                         continue;

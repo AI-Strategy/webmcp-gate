@@ -124,23 +124,41 @@ pub(super) fn decode_commonmark_destination(raw_target: &str) -> (String, bool) 
         }
 
         if bytes[i] == b'&' {
-            // 1. Standard `;`-terminated numeric or named HTML character reference.
-            if let Some(semi_rel) = bytes[i + 1..].iter().take(16).position(|&b| b == b';') {
+            // 1. Standard `;`-terminated numeric or named HTML character reference (`RT2-23`:
+            //    scan up to `;` without a 16-byte truncation cap and strip arbitrary leading `'0'`s
+            //    so `&#x0000006a;avascript:` and `&#00000000106;avascript:` decode faithfully).
+            if let Some(semi_rel) = bytes[i + 1..].iter().position(|&b| b == b';') {
                 let body = &dest_slice[i + 1..i + 1 + semi_rel];
                 let (decoded_ch, is_numeric) = if let Some(hex_digits) =
                     body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
                 {
+                    let valid_hex =
+                        !hex_digits.is_empty() && hex_digits.bytes().all(|b| b.is_ascii_hexdigit());
+                    let trimmed_hex = hex_digits.trim_start_matches('0');
+                    let canon_hex = if trimmed_hex.is_empty() {
+                        "0"
+                    } else {
+                        trimmed_hex
+                    };
                     (
-                        (!hex_digits.is_empty() && hex_digits.len() <= 6)
-                            .then(|| u32::from_str_radix(hex_digits, 16).ok())
+                        valid_hex
+                            .then(|| u32::from_str_radix(canon_hex, 16).ok())
                             .flatten()
                             .and_then(char::from_u32),
                         true,
                     )
                 } else if let Some(dec_digits) = body.strip_prefix('#') {
+                    let valid_dec =
+                        !dec_digits.is_empty() && dec_digits.bytes().all(|b| b.is_ascii_digit());
+                    let trimmed_dec = dec_digits.trim_start_matches('0');
+                    let canon_dec = if trimmed_dec.is_empty() {
+                        "0"
+                    } else {
+                        trimmed_dec
+                    };
                     (
-                        (!dec_digits.is_empty() && dec_digits.len() <= 7)
-                            .then(|| dec_digits.parse::<u32>().ok())
+                        valid_dec
+                            .then(|| canon_dec.parse::<u32>().ok())
                             .flatten()
                             .and_then(char::from_u32),
                         true,
@@ -167,49 +185,66 @@ pub(super) fn decode_commonmark_destination(raw_target: &str) -> (String, bool) 
                     i += semi_rel + 2;
                     continue;
                 }
+                if !seen_query_qmark || is_numeric {
+                    had_obfuscation = true;
+                }
             } else if i + 3 <= bytes.len() && bytes[i + 1] == b'#' {
-                // 2. Semicolon-omitted HTML5 numeric entity (`&#x68&#x74...` or `&#106avascript:`).
+                // 2. Semicolon-omitted HTML5 numeric entity (`&#x00000068&#x74...` or `&#106avascript:`).
                 if matches!(bytes[i + 2], b'x' | b'X') {
                     let hex_len = bytes[i + 3..]
                         .iter()
-                        .take(6)
                         .take_while(|b| b.is_ascii_hexdigit())
                         .count();
                     if hex_len > 0
                         && let Ok(hex_str) = core::str::from_utf8(&bytes[i + 3..i + 3 + hex_len])
-                        && let Ok(cp) = u32::from_str_radix(hex_str, 16)
-                        && let Some(ch) = char::from_u32(cp)
                     {
                         had_obfuscation = true;
-                        if !ch.is_ascii_whitespace()
-                            && !is_any_control_char(ch)
-                            && !is_invisible_or_bidi_char(ch)
+                        let trimmed_hex = hex_str.trim_start_matches('0');
+                        let canon_hex = if trimmed_hex.is_empty() {
+                            "0"
+                        } else {
+                            trimmed_hex
+                        };
+                        if let Ok(cp) = u32::from_str_radix(canon_hex, 16)
+                            && let Some(ch) = char::from_u32(cp)
                         {
-                            out.push(ch);
+                            if !ch.is_ascii_whitespace()
+                                && !is_any_control_char(ch)
+                                && !is_invisible_or_bidi_char(ch)
+                            {
+                                out.push(ch);
+                            }
+                            i += 3 + hex_len;
+                            continue;
                         }
-                        i += 3 + hex_len;
-                        continue;
                     }
                 } else {
                     let dec_len = bytes[i + 2..]
                         .iter()
-                        .take(7)
                         .take_while(|b| b.is_ascii_digit())
                         .count();
                     if dec_len > 0
                         && let Ok(dec_str) = core::str::from_utf8(&bytes[i + 2..i + 2 + dec_len])
-                        && let Ok(cp) = dec_str.parse::<u32>()
-                        && let Some(ch) = char::from_u32(cp)
                     {
                         had_obfuscation = true;
-                        if !ch.is_ascii_whitespace()
-                            && !is_any_control_char(ch)
-                            && !is_invisible_or_bidi_char(ch)
+                        let trimmed_dec = dec_str.trim_start_matches('0');
+                        let canon_dec = if trimmed_dec.is_empty() {
+                            "0"
+                        } else {
+                            trimmed_dec
+                        };
+                        if let Ok(cp) = canon_dec.parse::<u32>()
+                            && let Some(ch) = char::from_u32(cp)
                         {
-                            out.push(ch);
+                            if !ch.is_ascii_whitespace()
+                                && !is_any_control_char(ch)
+                                && !is_invisible_or_bidi_char(ch)
+                            {
+                                out.push(ch);
+                            }
+                            i += 2 + dec_len;
+                            continue;
                         }
-                        i += 2 + dec_len;
-                        continue;
                     }
                 }
             }

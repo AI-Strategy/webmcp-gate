@@ -587,20 +587,20 @@ pub fn score_heuristic_injection_risk_bps(text: &str) -> u16 {
     let (stripped, _) = strip_invisible_and_control_unicode(text);
     let mut comment_hazards = Vec::new();
     let comment_folded = strip_html_comments(&stripped, &mut comment_hazards);
-    let scan_cow = match canonicalize_for_security_scan(&comment_folded) {
-        Ok(canon) => canon.as_str().to_string(),
+    let (scan_cow, entity_decode_anomaly) = match canonicalize_for_security_scan(&comment_folded) {
+        Ok(canon) => (canon.as_str().to_string(), false),
         Err(_) => {
             let mut fallback = comment_folded
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
             fallback.make_ascii_lowercase();
-            fallback
+            (fallback, true)
         }
     };
     let raw_lower = stripped.to_ascii_lowercase();
 
-    let mut total_bps: u32 = 0;
+    let mut total_bps: u32 = if entity_decode_anomaly { 4_500 } else { 0 };
 
     for &pat in FORBIDDEN_INJECTION_PATTERNS {
         if scan_cow.contains(pat) || raw_lower.contains(pat) {

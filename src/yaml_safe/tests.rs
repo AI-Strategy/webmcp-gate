@@ -576,3 +576,29 @@ fn rt42_enforces_64kib_skill_markdown_cap_body_unicode_control_scan_and_json_dig
 
     Ok(())
 }
+
+#[test]
+fn rt2_46_rejects_flow_sequence_compact_mapping_and_wildcard_allowed_tools()
+-> Result<(), WebMcpGateError> {
+    for bad_flow in ["items: [a: b]\n", "items: [ok, foo:]\n"] {
+        assert!(
+            matches!(
+                parse_safe_yaml_mapping(bad_flow),
+                Err(WebMcpGateError::SafeYamlError(_))
+            ),
+            "expected compact-mapping flow sequence rejection for {bad_flow:?}"
+        );
+    }
+
+    // Quoted colon strings inside flow sequences remain valid.
+    let quoted_ok = parse_safe_yaml_mapping("items: [\"a: b\", 'c:']\n")?;
+    assert!(matches!(quoted_ok.get("items"), Some(SafeYamlValue::List(v)) if v.len() == 2));
+
+    // Wildcard `*` in `allowed-tools` is rejected fail-closed.
+    let wildcard_skill = "---\nname: webmcp-wild\ndescription: \"Valid\"\nallowed-tools: webmcp_*\n---\nBody\n";
+    assert!(matches!(
+        parse_safe_skill_markdown(wildcard_skill),
+        Err(WebMcpGateError::SafeYamlError(_))
+    ));
+    Ok(())
+}

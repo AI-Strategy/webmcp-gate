@@ -310,6 +310,14 @@ pub(super) fn parse_inline_flow_list(
                         "empty element in flow sequence on line {line_no}"
                     )));
                 }
+                if !elem_raw.starts_with('"')
+                    && !elem_raw.starts_with('\'')
+                    && (elem_raw.contains(": ") || elem_raw.ends_with(':'))
+                {
+                    return Err(WebMcpGateError::SafeYamlError(format!(
+                        "unquoted compact mapping inside YAML flow sequence is forbidden on line {line_no}"
+                    )));
+                }
                 items.push(parse_scalar_token(elem_raw, field, line_no)?);
                 start = idx + 1;
             }
@@ -329,6 +337,14 @@ pub(super) fn parse_inline_flow_list(
         if *key_counter > MAX_SAFE_YAML_KEYS {
             return Err(WebMcpGateError::SafeYamlError(format!(
                 "YAML key/item count exceeded maximum ({MAX_SAFE_YAML_KEYS})"
+            )));
+        }
+        if !tail.starts_with('"')
+            && !tail.starts_with('\'')
+            && (tail.contains(": ") || tail.ends_with(':'))
+        {
+            return Err(WebMcpGateError::SafeYamlError(format!(
+                "unquoted compact mapping inside YAML flow sequence is forbidden on line {line_no}"
             )));
         }
         items.push(parse_scalar_token(tail, field, line_no)?);
@@ -619,7 +635,7 @@ pub(super) fn validate_allowed_tool_name(tool: &str) -> Result<String, WebMcpGat
         || trimmed.len() > 64
         || !trimmed
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '(' | ')' | '*'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '(' | ')'))
     {
         return Err(WebMcpGateError::SafeYamlError(format!(
             "invalid allowed-tools identifier '{trimmed}'"
