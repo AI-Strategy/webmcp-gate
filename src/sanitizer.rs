@@ -565,15 +565,13 @@ pub fn reject_prompt_injection(field: &str, text: &str) -> Result<(), WebMcpGate
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    let uts39_opt = canonicalize_for_security_scan(&comment_folded).ok();
+    let uts39_canon = canonicalize_for_security_scan(&comment_folded)?;
 
     for pat in FORBIDDEN_INJECTION_PATTERNS {
         let matched = raw_lower.contains(pat)
             || normalized.contains(pat)
             || comment_norm.contains(pat)
-            || uts39_opt
-                .as_ref()
-                .is_some_and(|canon| canon.as_str().contains(pat));
+            || uts39_canon.as_str().contains(pat);
         if matched {
             return Err(WebMcpGateError::ToolPoisoningDetected {
                 field: field.to_string(),

@@ -2756,12 +2756,7 @@ impl A2aTaskStore {
         }
         if !task.mid_chain_failure_taints.is_empty() && now_unix > 0 {
             for t in &task.mid_chain_failure_taints {
-                let _ = self.record_context_mid_chain_failure(
-                    &task.context_id,
-                    None,
-                    t.clone(),
-                    now_unix,
-                );
+                self.record_context_mid_chain_failure(&task.context_id, None, t.clone(), now_unix)?;
             }
         }
         let task_id = task.id.clone();
@@ -2792,7 +2787,9 @@ impl A2aTaskStore {
         Ok(task)
     }
 
-    fn verify_task_access(
+    /// Verifies whether `caller` is authorized to inspect or subscribe to `task_id` (`RT-36`).
+    #[must_use]
+    pub fn verify_task_access(
         &self,
         task_id: &str,
         caller: Option<&AuthenticatedCaller>,
@@ -2822,7 +2819,14 @@ impl A2aTaskStore {
         !self.require_bearer_or_x402_auth
     }
 
-    fn is_security_locked(&self, context_id: &str, task_id: Option<&str>, now_unix: u64) -> bool {
+    /// Returns `true` if `context_id` or `task_id` has an active monotonic security latch (`RT-17`).
+    #[must_use]
+    pub fn is_security_locked(
+        &self,
+        context_id: &str,
+        task_id: Option<&str>,
+        now_unix: u64,
+    ) -> bool {
         let ctx_locked = self.is_context_security_locked(context_id, now_unix);
         let task_map_locked = task_id
             .and_then(|id| self.task_security_locks.get(id).copied())
@@ -3521,10 +3525,9 @@ fn apply_working_step_with_context(
                 &endpoint_url,
                 ctx.now_unix,
             );
-            (
-                "x402",
-                serde_json::to_value(&chal).unwrap_or_else(|_| json!({})),
-            )
+            let serialized_chal = serde_json::to_value(&chal)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            ("x402", serialized_chal)
         } else {
             (
                 "dpop",
@@ -3592,7 +3595,7 @@ fn apply_working_step_with_context(
                 .unwrap_or(1);
             let merchant_origin = str_field(directives, &["merchantOrigin", "merchant_origin"])
                 .unwrap_or("https://seller.example.com");
-            let computed_hash = jcs_sha256_hex(directives).unwrap_or_else(|_| "0".repeat(64));
+            let computed_hash = jcs_sha256_hex(directives)?;
             let checkout_hash =
                 str_field(directives, &["checkoutHashSha256", "checkout_hash_sha256"])
                     .unwrap_or(&computed_hash);
@@ -4116,7 +4119,7 @@ fn apply_working_step_without_context(
             .unwrap_or(1);
         let merchant_origin = str_field(directives, &["merchantOrigin", "merchant_origin"])
             .unwrap_or("https://seller.example.com");
-        let computed_hash = jcs_sha256_hex(directives).unwrap_or_else(|_| "0".repeat(64));
+        let computed_hash = jcs_sha256_hex(directives)?;
         let checkout_hash = str_field(directives, &["checkoutHashSha256", "checkout_hash_sha256"])
             .unwrap_or(&computed_hash);
 
@@ -4400,7 +4403,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                 let previously_locked =
                     store.is_security_locked(&expected_ctx_id, Some(&existing_id), ctx.now_unix);
                 if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
 
                 let supplied_ctx = message
@@ -4445,7 +4448,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                     if let Err(e) = append_bounded_history(task, message) {
                         let msg = e.to_string();
                         task.force_reject_terminal(msg.clone());
-                        return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
+                        return jsonrpc_err(id, e.jsonrpc_error_code(), &msg);
                     }
                     if task.status.state != TaskState::Working
                         && let Err(e) = task.transition_to(
@@ -4456,7 +4459,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                     {
                         let msg = e.to_string();
                         task.force_reject_terminal(msg.clone());
-                        return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
+                        return jsonrpc_err(id, e.jsonrpc_error_code(), &msg);
                     }
                     (was_ir, was_ar, task.id.clone(), task.context_id.clone())
                 };
@@ -4494,14 +4497,14 @@ pub fn handle_a2a_jsonrpc_with_context(
                 store.tasks.insert(task_id_cl.clone(), task_owned);
                 store.touch_task(&task_id_cl);
                 if let Err(e) = step_res {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
                 jsonrpc_ok(id, &snapshot)
             } else {
                 let (task_id, context_id) = store.allocate_ids(message.context_id.as_deref());
                 let previously_locked = store.is_security_locked(&context_id, None, ctx.now_unix);
                 if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
 
                 message.task_id = Some(task_id.clone());
@@ -4521,14 +4524,14 @@ pub fn handle_a2a_jsonrpc_with_context(
                     task.latch_security_lock(negotiated.ap2_mandate_active);
                 }
                 if let Err(e) = append_bounded_history(&mut task, message) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
                 if let Err(e) = task.transition_to(
                     TaskState::Working,
                     None,
                     Some("started task via message/send".to_string()),
                 ) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
                 if let Err(e) = apply_working_step_with_context(
                     store,
@@ -4540,11 +4543,11 @@ pub fn handle_a2a_jsonrpc_with_context(
                     false,
                     None,
                 ) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
                 let snapshot = task.clone();
                 if let Err(e) = store.insert_task_at(task, ctx.now_unix) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
                 jsonrpc_ok(id, &snapshot)
             }
@@ -4608,7 +4611,7 @@ pub fn handle_a2a_jsonrpc_with_context(
             let previously_locked =
                 store.is_security_locked(&found_ctx_id, Some(task_id), ctx.now_unix);
             if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
-                return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
             }
             if negotiated.security_locked {
                 store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
@@ -4682,7 +4685,7 @@ pub fn handle_a2a_jsonrpc_with_context(
             let previously_locked =
                 store.is_security_locked(&found_ctx_id, Some(task_id), ctx.now_unix);
             if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
-                return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
             }
             if negotiated.security_locked {
                 store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
@@ -4692,7 +4695,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                     let snapshot = canceled.clone();
                     jsonrpc_ok(id, &snapshot)
                 }
-                Err(e) => jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string()),
+                Err(e) => jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string()),
             }
         }
         other => jsonrpc_err(
@@ -4975,7 +4978,7 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     let snapshot = canceled.clone();
                     jsonrpc_ok(id, &snapshot)
                 }
-                Err(e) => jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string()),
+                Err(e) => jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string()),
             }
         }
         other => jsonrpc_err(
