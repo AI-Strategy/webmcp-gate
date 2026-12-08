@@ -7,7 +7,8 @@ on:
     paths-ignore:
       - "docs/**"
       - "!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md"
-      - "*.md"
+      - "README.md"
+      - "CHANGELOG.md"
       - "LICENSE"
       - "NOTICE"
       - ".github/ISSUE_TEMPLATE/**"
@@ -15,7 +16,8 @@ on:
     paths-ignore:
       - "docs/**"
       - "!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md"
-      - "*.md"
+      - "README.md"
+      - "CHANGELOG.md"
       - "LICENSE"
       - "NOTICE"
       - ".github/ISSUE_TEMPLATE/**"
@@ -36,41 +38,51 @@ env:
 
 jobs:
   lean4-proofs-and-differential-oracle:
-    name: Lean 4.20 Zero-Axiom Proofs, 10.5k DRT & Security Regression Suite
-    runs-on: ubuntu-latest
+    name: Lean 4.20 Zero-Axiom Proofs, 10.5k DRT & Security Regression Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust toolchain (rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.1 + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 
-      - name: Install Lean 4 (elan leanprover/lean4:v4.20.0)
+      - name: Install Lean 4 (SHA-256 verified elan v4.1.2 + leanprover/lean4:v4.20.0)
+        shell: bash
         run: |
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-            | sh -s -- -y --default-toolchain leanprover/lean4:v4.20.0
+          ELAN_INIT_URL="https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh"
+          ELAN_INIT_SHA256="4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264"
+          curl --proto '=https' --tlsv1.2 -sSfL "$ELAN_INIT_URL" -o elan-init.sh
+          echo "${ELAN_INIT_SHA256}  elan-init.sh" | sha256sum -c -
+          sh elan-init.sh -y --default-toolchain leanprover/lean4:v4.20.0
+          rm -f elan-init.sh
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy across all targets (-D warnings, zero unwrap/expect)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy across workspace & all targets/features (--locked -D warnings)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Validate plugin launcher script syntax
         run: node --check plugin/scripts/webmcp-gate-launcher.mjs
@@ -78,39 +90,44 @@ jobs:
       - name: Build Lean 4 WebMcpKernel, ArbiterInvariants & webmcp-spec-oracle
         run: lake --dir proofs build
 
-      - name: Audit zero sorryAx / zero custom axioms across all 252 Lean 4 theorems
+      - name: Audit zero sorryAx / zero custom axioms across all Lean 4 theorems
         run: python3 scripts/verify_zero_axioms.py
 
-      - name: Run full Rust + 49-finding RT suite + 10,500-vector Lean 4 differential oracle
+      - name: Run full workspace Rust + security regression + Lean 4 differential oracle (--locked)
         env:
           WEBMCP_REQUIRE_LEAN_ORACLE: "1"
-        run: cargo test --all-targets
+          WEBMCP_REQUIRE_DRIFT_CHECK: "1"
+        run: cargo test --workspace --all-targets --all-features --locked
 
   owasp-supply-chain-and-calibration:
     name: OWASP-05 Supply Chain (cargo-audit, cargo-deny) & Pure-Rust Calibration Canary
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.1)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run RustSec advisory audit (cargo-audit)
-        uses: rustsec/audit-check@v2
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run cargo-deny policy check (config/deny.toml)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Run cargo-deny policy check (config/deny.toml, --locked)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          arguments: --config config/deny.toml check advisories licenses bans sources
+          arguments: --all-features --locked --config config/deny.toml
+          command: check
+          command-arguments: advisories bans licenses sources
 
-      - name: Run pure-Rust OWASP GenAI hardening & calibration canary suite
-        run: cargo test --test owasp_genai_hardening
+      - name: Run pure-Rust OWASP GenAI hardening & calibration canary suite (--locked)
+        run: cargo test --locked --test owasp_genai_hardening
 
   kani-cbmc-bit-precise:
     name: Kani CBMC (${{ matrix.harness }})
@@ -127,19 +144,19 @@ jobs:
           - kani_principal_and_origin_canonical_idempotence
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Kani CBMC harness (${{ matrix.harness }})
-        uses: model-checking/kani-github-action@v1
+        uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           args: --lib --harness ${{ matrix.harness }} --solver cadical
 
   kani-cbmc-u128-nightly:
-    name: Kani CBMC u128 Division Nightly (${{ matrix.harness }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Kani CBMC u128 Division Financial Harnesses (${{ matrix.harness }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -151,12 +168,12 @@ jobs:
           - kani_concession_decay_1indexed_u16
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Kani CBMC u128 harness (${{ matrix.harness }})
-        uses: model-checking/kani-github-action@v1
+        uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           args: --lib --harness ${{ matrix.harness }} --solver cadical

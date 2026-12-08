@@ -156,7 +156,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 unicode-normalization = "0.1"
 unicode-security = "0.1"
-ureq = { version = "2.12", default-features = false, features = ["native-tls"], optional = true }
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]

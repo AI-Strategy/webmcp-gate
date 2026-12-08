@@ -16,6 +16,8 @@ jobs:
   build-binaries:
     name: Build (${{ matrix.target_key }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -42,18 +44,19 @@ jobs:
             ext: zip
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.1)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build release binary
-        run: cargo build --release -p webmcp-gate --target ${{ matrix.target }}
+      - name: Build release binary (--locked)
+        run: cargo build --release --locked -p webmcp-gate --target ${{ matrix.target }}
 
       - name: Stage binary, archive & per-target metadata
         shell: bash
@@ -85,7 +88,7 @@ jobs:
           '
 
       - name: Upload target artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target_key }}
           path: |
@@ -93,24 +96,25 @@ jobs:
             dist/meta-${{ matrix.target_key }}.json
           if-no-files-found: error
 
-  publish-release:
-    name: Assemble Manifest & Publish GitHub Release
+  sign-manifest:
+    name: Assemble & Sign Release Manifest (Isolated Least-Privilege Signing)
     needs: build-binaries
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # RT2-40: Signing job holds ONLY contents: read; it cannot publish releases.
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 
       - name: Download all target artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           pattern: release-*
@@ -145,29 +149,59 @@ jobs:
             );
           '
 
-      - name: Sign webmcp-gate-manifest.json with Ed25519 (when release signing key secret is configured)
+      - name: Sign webmcp-gate-manifest.json with Ed25519 (fail-closed)
         shell: bash
         env:
           WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM: ${{ secrets.WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM }}
         run: |
-          if [ -n "${WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM:-}" ]; then
-            node scripts/sign_release_manifest.mjs --manifest release-assets/webmcp-gate-manifest.json
-            node scripts/sign_release_manifest.mjs --manifest release-assets/webmcp-gate-manifest.json --verify-only
-          else
-            echo "WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM secret not configured; skipping Ed25519 manifest signing."
+          if [ -z "${WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM:-}" ]; then
+            echo "ERROR (RT2-16): WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM secret is required for tagged releases." >&2
+            exit 1
           fi
+          node scripts/sign_release_manifest.mjs --manifest release-assets/webmcp-gate-manifest.json
+          node scripts/sign_release_manifest.mjs --manifest release-assets/webmcp-gate-manifest.json --verify-only
 
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
           (cd release-assets && sha256sum webmcp-gate-*.tar.gz webmcp-gate-*.zip webmcp-gate-manifest.json* > SHA256SUMS.txt)
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload signed release assets artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          generate_release_notes: true
-          files: |
+          name: signed-release-assets
+          path: |
             release-assets/webmcp-gate-*.tar.gz
             release-assets/webmcp-gate-*.zip
             release-assets/webmcp-gate-manifest.json*
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release (Isolated Release Upload, No Signing Secret)
+    needs: sign-manifest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # RT2-40: Release upload job holds contents: write and has ZERO access to signing keys.
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signed-release-assets
+          path: release-assets
+
+      - name: Create GitHub Release via gh CLI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            --generate-notes \
+            --verify-tag \
+            release-assets/webmcp-gate-*.tar.gz \
+            release-assets/webmcp-gate-*.zip \
+            release-assets/webmcp-gate-manifest.json* \
             release-assets/SHA256SUMS.txt
