@@ -1489,16 +1489,19 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(10)]
     fn kani_principal_and_origin_canonical_idempotence() {
         let raw_bytes: [u8; 4] = kani::any();
         kani::assume(raw_bytes.iter().all(|b| *b <= 0x7F));
-        if let Ok(s) = core::str::from_utf8(&raw_bytes) {
-            if let Ok(pid) = PrincipalId::parse(s) {
-                assert_eq!(PrincipalId::parse(pid.as_str()), Ok(pid));
-            }
-            if let Ok(cid) = CanonicalCallerId::parse(s) {
-                assert_eq!(CanonicalCallerId::parse(cid.as_str()), Ok(cid));
-            }
+        let mut s = String::with_capacity(4);
+        for b in raw_bytes {
+            s.push(char::from(b));
+        }
+        if let Ok(pid) = PrincipalId::parse(&s) {
+            assert_eq!(PrincipalId::parse(pid.as_str()), Ok(pid));
+        }
+        if let Ok(cid) = CanonicalCallerId::parse(&s) {
+            assert_eq!(CanonicalCallerId::parse(cid.as_str()), Ok(cid));
         }
     }
 }
