@@ -773,3 +773,148 @@ fn reputation_anti_sybil_wash_trading_epoch_isolation_quarantine_and_revocation(
     ));
     Ok(())
 }
+
+#[test]
+fn reputation_ledger_rejects_unsigned_forged_audit_receipt_and_unregistered_attestor()
+-> Result<(), WebMcpGateError> {
+    let trusted_gate = derive_id("rep-rt05", "trusted-gate");
+    let rogue_gate = derive_id("rep-rt05", "rogue-gate");
+    let seller_key = derive_id("rep-rt05", "honest-seller");
+    let buyer_key = derive_id("rep-rt05", "honest-buyer");
+    let sockpuppet_key = derive_id("rep-rt05", "unregistered-sockpuppet");
+
+    let mut ledger = ReputationLedger::new().with_trusted_gate_identity(&trusted_gate)?;
+    for (id, key, co) in [
+        ("honest-seller", &seller_key, "seller-llc"),
+        ("honest-buyer", &buyer_key, "buyer-llc"),
+    ] {
+        ledger.register_agent(AgentPrincipalBinding {
+            agent_id: id.to_string(),
+            verifying_key_hex: hex::encode(key.verifying_key_bytes()),
+            principal_company_id: co.to_string(),
+            principal_owner_epoch: 1,
+            kya_tier: KyaVerificationTier::DomainVerifiedDidWeb,
+            a2a_card_url: None,
+            mcp_endpoint: None,
+            x402_address: None,
+            created_at_unix: NOW_UNIX,
+            revoked: false,
+            revocation_reason: None,
+        })?;
+    }
+
+    // 1. Blank / unsigned `audit_receipt.ed25519_detached_jws` MUST fail closed (`RT-05`, `RT-49`).
+    let mut unsigned_receipt = make_verified_receipt(
+        "tx-rt05-unsigned",
+        "honest-seller",
+        "honest-buyer",
+        40_000,
+        "USD",
+        &trusted_gate,
+    )?;
+    unsigned_receipt.audit_receipt.ed25519_detached_jws.clear();
+    let mut att_unsigned = ReputationAttestation {
+        attestation_id: "att-rt05-unsigned".to_string(),
+        subject_agent_id: "honest-seller".to_string(),
+        subject_role: ReputationRole::Seller,
+        subject_owner_epoch: 1,
+        attestor_agent_id: "honest-buyer".to_string(),
+        transaction_id: unsigned_receipt.transaction_id.clone(),
+        receipt_checkout_hash_sha256: unsigned_receipt.checkout_hash_sha256.clone(),
+        settlement_amount_minor: 40_000,
+        currency: "USD".to_string(),
+        rating_bps: 10_000,
+        tags: vec![ReputationTag::FulfillmentOnTime],
+        issued_at_unix: NOW_UNIX + 10,
+        attestor_kid: String::new(),
+        attestor_detached_jws: String::new(),
+    };
+    att_unsigned.sign_with(&buyer_key)?;
+    assert!(
+        ledger
+            .record_receipt_backed_attestation(
+                att_unsigned,
+                &unsigned_receipt,
+                &buyer_key.verifying_key_bytes(),
+            )
+            .is_err()
+    );
+
+    // 2. Forged `audit_receipt` signed by an untrusted rogue gate key MUST fail closed.
+    let rogue_receipt = make_verified_receipt(
+        "tx-rt05-rogue",
+        "honest-seller",
+        "honest-buyer",
+        40_000,
+        "USD",
+        &rogue_gate,
+    )?;
+    let mut att_rogue = ReputationAttestation {
+        attestation_id: "att-rt05-rogue".to_string(),
+        subject_agent_id: "honest-seller".to_string(),
+        subject_role: ReputationRole::Seller,
+        subject_owner_epoch: 1,
+        attestor_agent_id: "honest-buyer".to_string(),
+        transaction_id: rogue_receipt.transaction_id.clone(),
+        receipt_checkout_hash_sha256: rogue_receipt.checkout_hash_sha256.clone(),
+        settlement_amount_minor: 40_000,
+        currency: "USD".to_string(),
+        rating_bps: 10_000,
+        tags: vec![ReputationTag::FulfillmentOnTime],
+        issued_at_unix: NOW_UNIX + 20,
+        attestor_kid: String::new(),
+        attestor_detached_jws: String::new(),
+    };
+    att_rogue.sign_with(&buyer_key)?;
+    assert!(
+        ledger
+            .record_receipt_backed_attestation(
+                att_rogue,
+                &rogue_receipt,
+                &buyer_key.verifying_key_bytes(),
+            )
+            .is_err()
+    );
+
+    // 3. Unregistered sockpuppet `attestor_agent_id` MUST fail closed even with a gate-signed receipt.
+    let sock_receipt = make_verified_receipt(
+        "tx-rt05-sock",
+        "honest-seller",
+        "unregistered-sockpuppet",
+        40_000,
+        "USD",
+        &trusted_gate,
+    )?;
+    let mut att_sock = ReputationAttestation {
+        attestation_id: "att-rt05-sock".to_string(),
+        subject_agent_id: "honest-seller".to_string(),
+        subject_role: ReputationRole::Seller,
+        subject_owner_epoch: 1,
+        attestor_agent_id: "unregistered-sockpuppet".to_string(),
+        transaction_id: sock_receipt.transaction_id.clone(),
+        receipt_checkout_hash_sha256: sock_receipt.checkout_hash_sha256.clone(),
+        settlement_amount_minor: 40_000,
+        currency: "USD".to_string(),
+        rating_bps: 10_000,
+        tags: vec![ReputationTag::FulfillmentOnTime],
+        issued_at_unix: NOW_UNIX + 30,
+        attestor_kid: String::new(),
+        attestor_detached_jws: String::new(),
+    };
+    att_sock.sign_with(&sockpuppet_key)?;
+    assert!(
+        ledger
+            .record_receipt_backed_attestation(
+                att_sock,
+                &sock_receipt,
+                &sockpuppet_key.verifying_key_bytes(),
+            )
+            .is_err()
+    );
+
+    // Score remains strictly at KYA prior (50) with zero verified receipts minted.
+    let seller_bd = ledger.compute_score_breakdown("honest-seller");
+    assert_eq!(seller_bd.score, 50);
+    assert_eq!(seller_bd.verified_receipt_count, 0);
+    Ok(())
+}
