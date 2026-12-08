@@ -2,8 +2,8 @@
 
 - **Date:** `2026-12-07`
 - **Target Engine:** `webmcp-gate v0.3.0` (`#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`)
-- **Executable Suite:** [`tests/a2a_stress_simulation_matrix.rs`](../tests/a2a_stress_simulation_matrix.rs) (`32` independent end-to-end simulations across `8` scenario categories)
-- **Chart Generator:** [`scripts/render_simulation_charts.py`](../scripts/render_simulation_charts.py)
+- **Executable Suite:** [`tests/a2a_stress_simulation_matrix.rs`](../../tests/a2a_stress_simulation_matrix.rs) (`32` independent end-to-end simulations across `8` scenario categories)
+- **Chart Generator:** [`scripts/render_simulation_charts.py`](../../scripts/render_simulation_charts.py)
 - **Telemetry Seal:** `blake3:4f53e83db0a5005d621a8cca790b40a80df3d18a6f3ba00525a72f7d0d7d4416`
 
 ---
@@ -21,7 +21,7 @@ To stress-test every real-world outcome in autonomous Agent-to-Agent (A2A) comme
 | **Full Multi-Signature E2E Settlement** | **`84 ms – 235 ms`** | Debug build; includes full Ed25519 JWS signing/verification, RFC 8785 JCS hashing, and WORM receipt sealing |
 | **Reproducibility Command** | `cargo test --test a2a_stress_simulation_matrix -- --nocapture` | Zero external network or LLM API dependencies |
 
-![A2A Simulation Matrix Overview](./assets/sim_matrix_overview.png)
+![A2A Simulation Matrix Overview](../assets/sim_matrix_overview.png)
 
 ---
 
@@ -33,7 +33,7 @@ In `SIM-05`, the Buyer Agent (secret max ceiling `$94.00/unit` = `$2,350.00` for
 
 In `SIM-06`, `concession_cap_for_round` (Lean 4 Theorem 4) verified strict monotonic non-increasing decay (`500 -> 425 -> 361 -> 306 -> 260 -> 221 -> 187 -> 158 bps` at `15%` decay/round), preventing runaway concessions.
 
-![Negotiation Dynamics & Concession Decay](./assets/sim_negotiation_dynamics.png)
+![Negotiation Dynamics & Concession Decay](../assets/sim_negotiation_dynamics.png)
 
 ### 2.2 Receipt-Backed Reputation Defense: Anti-Sybil Ceiling & Anti-Laundering (`SIM-26`, `SIM-28`)
 
@@ -41,13 +41,13 @@ In `SIM-26`, a colluding buyer-seller pair executed **6 consecutive settled trad
 
 In `SIM-28`, an honest KYB seller (`60 -> 90` across 3 unique buyers) was sold to a new owner (`transfer_principal_owner`, incrementing `principal_owner_epoch` `1 -> 2`). Positive reputation reset immediately back to the `60` prior (defeating "reputation-purchase rug-pulls"). When the new owner executed a rug-pull (`-45` slash -> score `15`, `quarantined = true`) and attempted to launder the ban by transferring ownership again to `epoch 3`, the quarantine and score `15` **persisted intact**.
 
-![Reputation & Anti-Sybil Defense](./assets/sim_reputation_sybil_defense.png)
+![Reputation & Anti-Sybil Defense](../assets/sim_reputation_sybil_defense.png)
 
 ### 2.3 Measured Runtime Enforcement Latency Across All 32 Simulations
 
 Deterministic guardrails (state machine transitions, Pizza Coupon Guard, PCI-DSS Zero-Raw-PAN screening, `IdempotencyLedger` anti-replay, and lying-hint verb classification) execute in **single- to double-digit microseconds**, while multi-party cryptographic flows (dual Ed25519 signatures, JCS canonicalization, `x402` v2 verification, and WORM chain verification) complete in milliseconds—even in an unoptimized debug build.
 
-![Measured Enforcement Latency Across 32 Simulations](./assets/sim_latency_and_security.png)
+![Measured Enforcement Latency Across 32 Simulations](../assets/sim_latency_and_security.png)
 
 ---
 
@@ -173,7 +173,7 @@ Stress-tests deceptive browser UI metadata, the Jev System-One safety ratchet, a
 ## 5. Formal Verification & Test Execution Log
 
 ### Architectural Rationale
-- **Why an Executable Integration Matrix Instead of Static Mock Data:** Implementing all 32 scenarios inside [`tests/a2a_stress_simulation_matrix.rs`](../tests/a2a_stress_simulation_matrix.rs) ensures that every metric, latency bar, negotiation curve, and cryptographic receipt in this report is produced directly by the live Rust codebase and automatically re-verified in CI whenever any policy, negotiation, or settlement code changes.
+- **Why an Executable Integration Matrix Instead of Static Mock Data:** Implementing all 32 scenarios inside [`tests/a2a_stress_simulation_matrix.rs`](../../tests/a2a_stress_simulation_matrix.rs) ensures that every metric, latency bar, negotiation curve, and cryptographic receipt in this report is produced directly by the live Rust codebase and automatically re-verified in CI whenever any policy, negotiation, or settlement code changes.
 - **Root Directory Hygiene:** Telemetry JSON writes exclusively to gitignored `target/a2a_simulation_matrix_results.json`, the chart generator lives under `scripts/render_simulation_charts.py`, and final human-readable assets live under `docs/` and `docs/assets/`.
 
 ### Recorded Verification Receipts

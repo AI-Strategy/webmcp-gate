@@ -4,9 +4,9 @@
 - **Date:** `2026-12-08`
 - **Standalone Repository:** `https://github.com/AI-Strategy/webmcp-gate` (Edition `2024`, MSRV `1.100`, `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`)
 - **Direct Dependency Footprint:** **8 direct crates** (`base64`, `blake3`, `ed25519-dalek`, `hex`, `serde`, `serde_json`, `sha2`, `thiserror`) — zero `tokio`, zero `rustls`/OpenSSL, zero `serde_yaml`, zero floats in financial/scoring paths.
-- **Formal Proofs:** [`proofs/ArbiterInvariants.lean`](../proofs/ArbiterInvariants.lean) (**41 zero-`sorry` Lean 4 theorems**, pure `Init` stdlib) + [`proofs/README.md`](../proofs/README.md)
-- **Verification & Release Receipts:** [`docs/TEST_LOG_v3.0.md`](./TEST_LOG_v3.0.md) (`114/114` `cargo nextest` tests, `4/4` simulations, dual-staged release binary SHA-256)
-- **Extends:** [`docs/ARCHITECTURE_v2.0.md`](./ARCHITECTURE_v2.0.md) (`ADR-01` through `ADR-10` for Chrome 149–162 WebMCP Consumer/Producer, RFC 8785 JCS, Ed25519 WORM receipts, Progressive Disclosure, Safe YAML, `UCP-E-000006` / AP2 / `x402`, Zero-Raw-Secret Sanitizer, and `evals.json`)
+- **Formal Proofs:** [`proofs/ArbiterInvariants.lean`](../../proofs/ArbiterInvariants.lean) (**41 zero-`sorry` Lean 4 theorems**, pure `Init` stdlib) + [`proofs/README.md`](../../proofs/README.md)
+- **Verification & Release Receipts:** [`docs/testing/TEST_LOG_v3.0.md`](../testing/TEST_LOG_v3.0.md) (`114/114` `cargo nextest` tests, `4/4` simulations, dual-staged release binary SHA-256)
+- **Extends:** [`docs/architecture/ARCHITECTURE_v2.0.md`](./ARCHITECTURE_v2.0.md) (`ADR-01` through `ADR-10` for Chrome 149–162 WebMCP Consumer/Producer, RFC 8785 JCS, Ed25519 WORM receipts, Progressive Disclosure, Safe YAML, `UCP-E-000006` / AP2 / `x402`, Zero-Raw-Secret Sanitizer, and `evals.json`)
 
 ---
 
@@ -70,7 +70,7 @@ flowchart TB
 
 ## 3. Architectural Decision Records (`ADR-11` through `ADR-15`)
 
-*(Continues the numbering from `ADR-01`–`ADR-10` in [`docs/ARCHITECTURE_v2.0.md`](./ARCHITECTURE_v2.0.md).)*
+*(Continues the numbering from `ADR-01`–`ADR-10` in [`docs/architecture/ARCHITECTURE_v2.0.md`](./ARCHITECTURE_v2.0.md).)*
 
 ### ADR-11: Two-Brain Gemini Negotiator + Rust Deterministic Arbiter vs. Monolithic LLM Negotiation
 - **Decision:** Split commercial negotiation across a strict zero-knowledge security boundary in `src/negotiation.rs`:
@@ -114,7 +114,7 @@ flowchart TB
 
 ### ADR-15: Formal Verification in Lean 4 (`41` Theorems) & 4-Version MCP Backward Compatibility
 - **Decision:**
-  1. **Machine-Checked Lean 4 Proof Suite ([`proofs/ArbiterInvariants.lean`](../proofs/ArbiterInvariants.lean)):** Author **41 zero-`sorry`, zero-axiom theorems** using **only** Lean 4's core `Init` standard library (zero Mathlib download, checks in milliseconds with `lean -D warningAsError=true proofs/ArbiterInvariants.lean`) covering 7 invariant families mapped 1:1 to pure Rust functions:
+  1. **Machine-Checked Lean 4 Proof Suite ([`proofs/ArbiterInvariants.lean`](../../proofs/ArbiterInvariants.lean)):** Author **41 zero-`sorry`, zero-axiom theorems** using **only** Lean 4's core `Init` standard library (zero Mathlib download, checks in milliseconds with `lean -D warningAsError=true proofs/ArbiterInvariants.lean`) covering 7 invariant families mapped 1:1 to pure Rust functions:
      - Gross Margin Floor Ceiling Soundness & Minimality (`src/negotiation.rs`)
      - Checked Discount, Line-Item Monotonicity & `CartMandate` Total Conservation (`src/negotiation.rs`, `src/sales.rs`)
      - BATNA Envelope Enforcement, Non-Empty ZOPA & Empty-ZOPA Impossibility (`src/negotiation.rs`)
@@ -122,7 +122,7 @@ flowchart TB
      - Pairwise Anti-Sybil Reputation Boundedness (`∀ n, cumPairWeight n ≤ 185`, `cumPairWeight 1000000 = 185`, `src/reputation.rs`)
      - A2A v1.0 Absorbing Terminal States & Monotonic `UCP-E-000006` `SecurityLocked` (`src/a2a.rs`)
      - Governance DoA Non-Autonomous Escalation Monotonicity (`src/yaml_safe.rs`, `src/negotiation.rs`)
-     - Structured for direct Rust MIR verification via **Charon + Aeneas** (MIR → Lean 4 refinement) and **Kani** (fixed-width `u16`/`u64`/`u128` overflow & panic-freedom bounded model checking), documented in [`proofs/README.md`](../proofs/README.md).
+     - Structured for direct Rust MIR verification via **Charon + Aeneas** (MIR → Lean 4 refinement) and **Kani** (fixed-width `u16`/`u64`/`u128` overflow & panic-freedom bounded model checking), documented in [`proofs/README.md`](../../proofs/README.md).
   2. **4-Version MCP Backward Compatibility (`src/main.rs`, `src/skills.rs`):** Track the negotiated `protocolVersion` per session across `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, dynamically gating wire fields so strict legacy clients (`deny_unknown_fields`) never fail:
      - `capabilities.extensions` (`SEP-2640` `io.modelcontextprotocol/skills`): emitted only on `>= 2025-11-25`; all versions still receive full `resources/*` and `prompts/*` access to all 3 skills.
      - Tool `outputSchema` and `structuredContent`: emitted only on `>= 2025-06-18`, and **omitted** whenever `isError: true`.

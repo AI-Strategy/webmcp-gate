@@ -18,7 +18,7 @@ This guide explains how to install, pin, configure, and verify **`webmcp-gate` `
 
 ## What Ships Inside `plugin/`
 
-The [`plugin/`](./) directory in this repository is a complete, self-contained Antigravity plugin bundle:
+The [`plugin/`](./.) directory in this repository is a complete, self-contained Antigravity plugin bundle:
 
 ```text
 ~/.gemini/config/plugins/webmcp-gate/

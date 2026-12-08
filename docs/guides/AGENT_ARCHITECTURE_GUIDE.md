@@ -1,6 +1,6 @@
 # Sales Agent Architecture & Operating Guide (`webmcp-gate`)
 
-> **Companion Editable Form:** Configure your agent's identity, allowed tools, negotiation bounds, and escalation templates in [`AGENT_CONFIG_FORM.md`](./AGENT_CONFIG_FORM.md).
+> **Companion Editable Form:** Configure your agent's identity, allowed tools, negotiation bounds, and escalation templates in [`AGENT_CONFIG_FORM.md`](../forms/AGENT_CONFIG_FORM.md).
 
 ---
 
@@ -91,7 +91,7 @@ Before drafting counter-offers or invoking stateful checkout tools, the agent pa
 
 ## 4. Testing & Continuous Evaluation of the Sales Agent
 
-Before deploying any change to [`AGENT_CONFIG_FORM.md`](./AGENT_CONFIG_FORM.md), system prompts, or tool bindings, run `webmcp-gate`'s **zero-LLM, deterministic CI verification suite**:
+Before deploying any change to [`AGENT_CONFIG_FORM.md`](../forms/AGENT_CONFIG_FORM.md), system prompts, or tool bindings, run `webmcp-gate`'s **zero-LLM, deterministic CI verification suite**:
 
 1. **Tool Surface Linting (`webmcp-gate lint`):** Verifies Chrome WebMCP budgets (`30/30/500/150/1500` chars), positive-language descriptions (`WMCP-LANG-001`), parameter hygiene (`WMCP-LANG-002`), Chrome 159+ `outputSchema` presence (`WMCP-SCHEMA-001`), consequential sales safeguards (`WMCP-SALES-001..002`), and Jaccard overlap (`WMCP-OVERLAP-001`).
 2. **Deterministic Trajectory & Invariant Evals (`webmcp-gate eval`):** Uses a zero-ReDoS polynomial-time $O(|P| \cdot |S|)$ Thompson matcher over Chrome-compatible `evals.json` call graphs (`Ordered`, `Unordered`, `SingleCall`, `$gte`/`$lte`/`$contains`/`$pattern`) to verify `toolSuccessRate` and `recoveryRate` (`100%` required on built-in 5-case sales defense suite).

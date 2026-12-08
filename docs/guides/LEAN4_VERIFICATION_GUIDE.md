@@ -1,6 +1,6 @@
 # Lean 4 Formal Verification Guide for Deterministic Sales Rules (`webmcp-gate`)
 
-> **Companion Editable Form:** Select and customize your client's formal theorem obligations and zero-`sorry` CI gates in [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md).
+> **Companion Editable Form:** Select and customize your client's formal theorem obligations and zero-`sorry` CI gates in [`LEAN4_INVARIANTS_FORM.md`](../forms/LEAN4_INVARIANTS_FORM.md).
 
 ---
 
@@ -32,7 +32,7 @@ flowchart TB
 Teams adopt Lean 4 in two progressive stages:
 
 ### Level 1 — Client Rulebook Specification Proofs (Fastest to Adopt)
-Compile the client's [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) parameters (`SalesGatePolicy`, `DeclarativeSalesYamlPolicy`, `GovernanceYamlRules`, tiered approval thresholds) into a Lean 4 file and prove:
+Compile the client's [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md) parameters (`SalesGatePolicy`, `DeclarativeSalesYamlPolicy`, `GovernanceYamlRules`, tiered approval thresholds) into a Lean 4 file and prove:
 - **No contradictory thresholds** (e.g., `max_autonomous_discount_bps ≤ manager_approval_discount_bps ≤ cfo_approval_discount_bps ≤ 10000`).
 - **Complete coverage** (every possible `(amount_minor, rail, category, human_present)` combination maps cleanly to an unambiguous `Authorized`, `PauseForHitl`, or `Reject` verdict).
 - **One-way safety ratchet** (Jev pre-triage can only escalate or block, never weaken a deterministic ceiling).
@@ -56,7 +56,7 @@ Below are illustrative Lean 4 specifications directly mirroring `src/a2a.rs` and
 
 ### Example 1: Google A2A v1.0 Absorbing Terminal States (`THM-STATE-01`)
 
-Mirrors `TaskState::can_transition_to` in [`src/a2a.rs`](../src/a2a.rs):
+Mirrors `TaskState::can_transition_to` in [`src/a2a.rs`](../../src/a2a.rs):
 
 ```lean
 namespace WebMcpGate.A2A
@@ -112,7 +112,7 @@ end WebMcpGate.A2A
 
 ### Example 2: HNP Spend-Ceiling Escalation & Zero Ledger Mutation (`THM-CAP-02`, `THM-CAP-03`)
 
-Mirrors Step 8 & Step 9 of `verify_ap2_checkout_gate` in [`src/sales.rs`](../src/sales.rs):
+Mirrors Step 8 & Step 9 of `verify_ap2_checkout_gate` in [`src/sales.rs`](../../src/sales.rs):
 
 ```lean
 namespace WebMcpGate.Sales

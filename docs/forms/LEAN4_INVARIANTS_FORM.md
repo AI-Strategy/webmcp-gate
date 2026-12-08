@@ -1,6 +1,6 @@
 # Lean 4 Formal Sales Invariants & Proof-Obligation Form (`webmcp-gate`)
 
-> **Companion Verification Guide:** Read [`LEAN4_VERIFICATION_GUIDE.md`](./LEAN4_VERIFICATION_GUIDE.md) for the complete formal verification architecture, concrete Lean 4 theorem patterns matching `webmcp-gate`, Rust-to-Lean 4 extraction (`Charon` / `Aeneas` / `Hax`), `lake build` CI enforcement, and Trusted Computing Base (TCB) boundaries.
+> **Companion Verification Guide:** Read [`LEAN4_VERIFICATION_GUIDE.md`](../guides/LEAN4_VERIFICATION_GUIDE.md) for the complete formal verification architecture, concrete Lean 4 theorem patterns matching `webmcp-gate`, Rust-to-Lean 4 extraction (`Charon` / `Aeneas` / `Hax`), `lake build` CI enforcement, and Trusted Computing Base (TCB) boundaries.
 >
 > **Related Forms:** [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) · [`AGENT_CONFIG_FORM.md`](./AGENT_CONFIG_FORM.md) · [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md)
 

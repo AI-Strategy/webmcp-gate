@@ -1,6 +1,6 @@
 # Client Deterministic Sales Rules Form (`webmcp-gate v0.2.0`)
 
-> **Companion Process Guide:** Before filling out this form, review [`DETERMINISTIC_SALES_PROCESS.md`](./DETERMINISTIC_SALES_PROCESS.md) for a step-by-step walkthrough of how these rules are onboarded, enforced at runtime, escalated to human approvers, and audited.
+> **Companion Process Guide:** Before filling out this form, review [`DETERMINISTIC_SALES_PROCESS.md`](../guides/DETERMINISTIC_SALES_PROCESS.md) for a step-by-step walkthrough of how these rules are onboarded, enforced at runtime, escalated to human approvers, and audited.
 >
 > **Companion Stack Forms:** [`AGENT_CONFIG_FORM.md`](./AGENT_CONFIG_FORM.md) (Sales Agent) · [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md) (Jev System One Decisions) · [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md) (Lean 4 Formal Proofs)
 

@@ -2,7 +2,7 @@
 
 - **Report Version:** `v2.0`
 - **Date:** `2026-12-07`
-- **Target Binary:** `webmcp-gate v0.2.0` (pure-Rust `#![forbid(unsafe_code)]`; see [`docs/TEST_LOG_v2.0.md`](./TEST_LOG_v2.0.md) for final test matrix & release binary SHA-256)
+- **Target Binary:** `webmcp-gate v0.2.0` (pure-Rust `#![forbid(unsafe_code)]`; see [`docs/testing/TEST_LOG_v2.0.md`](./TEST_LOG_v2.0.md) for final test matrix & release binary SHA-256)
 - **Standards Covered:** Chrome 149–162 WebMCP (`document.modelContext`, Origin Trial `4163014905550602241`), Anthropic MCP `2025-11-25` + `SEP-2640` MCP Skills, Google A2A Protocol `v1.0`, UCP `2026-08-25` (`UCP-E-000006` AP2 Mandate SecurityLock), AP2 Cryptographic Mandate Triplet (`Intent -> Cart -> Payment`), `x402` v1/v2 CAIP-2 M2M Settlement, RFC 8785 UTF-16 JCS, and RFC 7515 Appendix F Detached Ed25519 JWS.
 
 ---
@@ -11,11 +11,11 @@
 
 ### 1.1 End-to-End Dual-Rail A2A Commerce Architecture
 
-![A2A Commerce End-to-End Architecture](./assets/a2a_commerce_architecture.jpg)
+![A2A Commerce End-to-End Architecture](../assets/a2a_commerce_architecture.jpg)
 
 ### 1.2 Multi-Party A2A Sales Interactions, HITL Pause & Zero-Trust Defense
 
-![A2A Sales Protocol Interactions](./assets/a2a_sales_interactions.jpg)
+![A2A Sales Protocol Interactions](../assets/a2a_sales_interactions.jpg)
 
 ---
 

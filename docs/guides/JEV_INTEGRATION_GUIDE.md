@@ -1,6 +1,6 @@
 # Jev System One Decision Layer — Architecture & Integration Guide
 
-> **Companion Editable Form:** Define your organization's typed Jev decision schemas, confidence bands, and fallbacks in [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md).
+> **Companion Editable Form:** Define your organization's typed Jev decision schemas, confidence bands, and fallbacks in [`JEV_DECISION_RULES_FORM.md`](../forms/JEV_DECISION_RULES_FORM.md).
 
 ---
 
@@ -110,6 +110,6 @@ pub fn evaluate_jev_pre_checkout_triage(
 ## 5. Safe Rollout: Shadow Mode -> Calibration -> Active Mode
 
 1. **Phase 1 — Shadow Mode (Logging Only):** Run Jev asynchronously alongside your existing Phase 2A Human-Present workflow. Record `(decision_id, model_version, verdict, confidence, latency_ms)` and compare against actual human HITL approve/reject outcomes.
-2. **Phase 2 — Calibration Audit:** Measure Expected Calibration Error (ECE) and false-pass rates across each `Decision ID` in [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md). Adjust confidence bands until false passes fall below your Finance/Risk ceiling (e.g., `<= 0.5%`).
+2. **Phase 2 — Calibration Audit:** Measure Expected Calibration Error (ECE) and false-pass rates across each `Decision ID` in [`JEV_DECISION_RULES_FORM.md`](../forms/JEV_DECISION_RULES_FORM.md). Adjust confidence bands until false passes fall below your Finance/Risk ceiling (e.g., `<= 0.5%`).
 3. **Phase 3 — Active Mode (Tightening Gate):** Enable Jev to actively route `Uncertain` / `Adverse` decisions into `PauseForHitl` or `HaltAndRequote` while preserving `webmcp-gate` as the sole settlement authority.
 4. **Phase 4 — Continuous Drift Checks:** Re-audit calibration monthly or whenever Jev model versions, vendor catalogs, or pricing tiers change.

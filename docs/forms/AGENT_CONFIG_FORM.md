@@ -1,6 +1,6 @@
 # Sales Agent Configuration & Guardrail Form (`webmcp-gate`)
 
-> **Companion Architecture Guide:** Read [`AGENT_ARCHITECTURE_GUIDE.md`](./AGENT_ARCHITECTURE_GUIDE.md) for the full agent execution loop, tool-disclosure lifecycle, prompt-injection defenses, and how the Agent coordinates with **Jev** (System One decisions), **`webmcp-gate`** (deterministic Rust enforcement), and **Lean 4** (formal proofs).
+> **Companion Architecture Guide:** Read [`AGENT_ARCHITECTURE_GUIDE.md`](../guides/AGENT_ARCHITECTURE_GUIDE.md) for the full agent execution loop, tool-disclosure lifecycle, prompt-injection defenses, and how the Agent coordinates with **Jev** (System One decisions), **`webmcp-gate`** (deterministic Rust enforcement), and **Lean 4** (formal proofs).
 >
 > **Related Forms:** [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) · [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md) · [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md)
 

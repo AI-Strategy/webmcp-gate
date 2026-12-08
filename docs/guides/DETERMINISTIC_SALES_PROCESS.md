@@ -1,6 +1,6 @@
 # Deterministic Agentic Sales Process Guide (`webmcp-gate v0.2.0`)
 
-> **Companion Editable Rules Form:** To configure your organization's specific spend ceilings, approved vendors, payment rails, and human approvers, fill out [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md).
+> **Companion Editable Rules Form:** To configure your organization's specific spend ceilings, approved vendors, payment rails, and human approvers, fill out [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md).
 >
 > **Companion Stack Guides:** [`AGENT_ARCHITECTURE_GUIDE.md`](./AGENT_ARCHITECTURE_GUIDE.md) (Sales Agent) · [`JEV_INTEGRATION_GUIDE.md`](./JEV_INTEGRATION_GUIDE.md) (Jev System One Decisions) · [`LEAN4_VERIFICATION_GUIDE.md`](./LEAN4_VERIFICATION_GUIDE.md) (Lean 4 Formal Proofs)
 
@@ -33,7 +33,7 @@ flowchart LR
 
 | Actor | Type | Responsibilities in the Sales Process |
 | :--- | :---: | :--- |
-| **Client Business / Sales Owner** | Human | Defines allowed vendors, product categories, discount/margin guardrails, and operational escalation triggers in [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md). |
+| **Client Business / Sales Owner** | Human | Defines allowed vendors, product categories, discount/margin guardrails, and operational escalation triggers in [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md). |
 | **Finance / CFO Owner** | Human | Sets exact integer minor-unit spend ceilings (`hnp_spend_ceiling_minor`, `max_amount_minor`), approves payment rails and tokenized vault references, and acts as Tier 2/3 HITL signer. |
 | **Security / Compliance Owner** | Human | Reviews domain allowlists, registers Ed25519 public key IDs (`kid`), enforces PCI-DSS Zero-Raw-PAN rules, and governs WORM audit retention. |
 | **Engineering Integrator** | Human | Translates the approved Markdown form into `WebMcpGatePolicy`, `SalesGatePolicy`, and `IntentMandate` templates; verifies everything via `webmcp-gate` CLI tests before release. |
@@ -59,7 +59,7 @@ The complete process consists of **three lifecycle phases**:
 Follow these five steps whenever onboarding a new client or updating an existing client's sales rules:
 
 ### Step A1: Complete the Client Rules Form
-1. Copy [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) into your client configuration repository.
+1. Copy [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md) into your client configuration repository.
 2. Business, Finance, and Security stakeholders fill in Sections 1 through 8:
    - Rollout stage (**Phase 1 Read-Only**, **Phase 2A Human-Present**, or **Phase 2B Bounded HNP**).
    - Spend ceilings in **both** human-readable currency and exact **integer minor units** (`u64`).
@@ -266,7 +266,7 @@ Every authorized transaction returns a `SalesSettlementReceipt` containing:
 ### 6.2 Rule Change Management Process
 Client deterministic sales rules are treated as **production financial code**:
 
-1. **Propose Change:** Edit the client's versioned copy of [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) in a dedicated Git pull request and bump the **Form Version & Effective Date**.
+1. **Propose Change:** Edit the client's versioned copy of [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md) in a dedicated Git pull request and bump the **Form Version & Effective Date**.
 2. **Collect Stakeholder Sign-Off:** Require written approval in Section 9 from Business, Finance (for any ceiling, currency, or rail change), and Security (for any domain, key ring, or caller change).
 3. **Update Policy & Re-Verify:** Engineering updates `WebMcpGatePolicy` / `SalesGatePolicy` and runs `webmcp-gate doctor`, `lint`, `eval`, and `simulate all` plus `cargo nextest run`.
 4. **Deploy & Archive:** Merge the PR, deploy the updated configuration, and retain the prior rules version alongside the WORM `SignedAuditReceipt` log so historical audits always know which rules were active at any timestamp.

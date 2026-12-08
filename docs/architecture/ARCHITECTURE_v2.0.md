@@ -4,8 +4,8 @@
 - **Date:** `2026-12-07`
 - **Standalone Repository:** `https://github.com/AI-Strategy/webmcp-gate` (Edition `2024`, MSRV `1.100`, `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`)
 - **Plugin Integration:** Compatible with cross-project MCP / Antigravity plugin loaders (`~/.gemini/config/plugins/webmcp-gate`)
-- **Release Binary:** `target/release/webmcp-gate` (see [`docs/TEST_LOG_v2.0.md`](./TEST_LOG_v2.0.md) for final release artifact size and SHA-256 receipt)
-- **Supersedes:** [`docs/ARCHITECTURE_v1.0.md`](./ARCHITECTURE_v1.0.md) (Phase 1 Read-Only Consumer MVP)
+- **Release Binary:** `target/release/webmcp-gate` (see [`docs/testing/TEST_LOG_v2.0.md`](../testing/TEST_LOG_v2.0.md) for final release artifact size and SHA-256 receipt)
+- **Supersedes:** [`docs/architecture/ARCHITECTURE_v1.0.md`](./ARCHITECTURE_v1.0.md) (Phase 1 Read-Only Consumer MVP)
 
 ---
 
@@ -259,6 +259,6 @@ use webmcp_gate::sales::{
 
 ## 5. Companion Reports & Verification Evidence
 
-- **Visual A2A Commerce Integration & Simulation Report:** [`docs/A2A_COMMERCE_INTEGRATION_REPORT.md`](./A2A_COMMERCE_INTEGRATION_REPORT.md)
-- **Compliance Audit Matrix:** [`docs/security/WEBMCP_COMPLIANCE_AUDIT.md`](./security/WEBMCP_COMPLIANCE_AUDIT.md)
-- **Verification & Test Log:** [`docs/TEST_LOG_v2.0.md`](./TEST_LOG_v2.0.md)
+- **Visual A2A Commerce Integration & Simulation Report:** [`docs/testing/A2A_COMMERCE_INTEGRATION_REPORT.md`](../testing/A2A_COMMERCE_INTEGRATION_REPORT.md)
+- **Compliance Audit Matrix:** [`docs/security/WEBMCP_COMPLIANCE_AUDIT.md`](../security/WEBMCP_COMPLIANCE_AUDIT.md)
+- **Verification & Test Log:** [`docs/testing/TEST_LOG_v2.0.md`](../testing/TEST_LOG_v2.0.md)

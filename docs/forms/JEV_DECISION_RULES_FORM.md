@@ -1,6 +1,6 @@
 # Jev System One Decision Rules & Schema Form (`webmcp-gate`)
 
-> **Companion Integration Guide:** Read [`JEV_INTEGRATION_GUIDE.md`](./JEV_INTEGRATION_GUIDE.md) for the full explanation of how TypeSafe AI's **Jev** ("System One" decision model) pairs with the generative Sales Agent, Rust `webmcp-gate` enforcement, and Lean 4 formal proofs.
+> **Companion Integration Guide:** Read [`JEV_INTEGRATION_GUIDE.md`](../guides/JEV_INTEGRATION_GUIDE.md) for the full explanation of how TypeSafe AI's **Jev** ("System One" decision model) pairs with the generative Sales Agent, Rust `webmcp-gate` enforcement, and Lean 4 formal proofs.
 >
 > **Related Forms:** [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) · [`AGENT_CONFIG_FORM.md`](./AGENT_CONFIG_FORM.md) · [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md)
 
