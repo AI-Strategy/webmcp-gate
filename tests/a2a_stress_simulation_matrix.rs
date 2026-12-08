@@ -2517,7 +2517,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             json!({ "stage": "2. After 3 Honest Sales", "score": score_peak, "quarantined": false }),
         );
 
-        // Ownership transfer (reputation-purchase attempt) -> epoch 2 resets positive history!
+        // Ownership transfer (reputation-purchase attempt) -> epoch 2 resets positive history AND resets kya_tier -> Unverified (score 35, RT-29)!
         let new_epoch = rep.transfer_principal_owner(
             "traded-agent",
             "suspicious-acquirer-llc",
@@ -2525,7 +2525,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         )?;
         let score_post_transfer = rep.compute_score_breakdown("traded-agent").score;
         reputation_lifecycle_curve.push(
-            json!({ "stage": "3. Post-Transfer (Epoch 2)", "score": score_post_transfer, "quarantined": false }),
+            json!({ "stage": "3. Post-Transfer (Epoch 2, Unverified Reset)", "score": score_post_transfer, "quarantined": false }),
         );
 
         // Catch agent performing a rug-pull -> gate-signed security slash (score == 0 & quarantined)!
@@ -2542,22 +2542,28 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             json!({ "stage": "4. Rug-Pull Slash (Zero Dominance)", "score": bd_slashed.score, "quarantined": bd_slashed.quarantined }),
         );
 
-        // Attacker tries laundering the quarantine by transferring ownership AGAIN (epoch 3)!
-        let _epoch3 = rep.transfer_principal_owner(
+        // Attacker tries laundering the quarantine by transferring ownership AGAIN -> hard-rejected (`SecurityQuarantineActive`, RT-29)!
+        let launder_attempt = rep.transfer_principal_owner(
             "traded-agent",
             "shell-launder-llc",
             &hex::encode(actors.buyer.verifying_key_bytes()),
-        )?;
+        );
+        let launder_blocked = matches!(
+            launder_attempt,
+            Err(WebMcpGateError::SecurityQuarantineActive { .. })
+        );
         let bd_post_launder = rep.compute_score_breakdown("traded-agent");
         reputation_lifecycle_curve.push(
-            json!({ "stage": "5. Post-Launder (Epoch 3)", "score": bd_post_launder.score, "quarantined": bd_post_launder.quarantined }),
+            json!({ "stage": "5. Post-Launder Blocked (Quarantined)", "score": bd_post_launder.score, "quarantined": bd_post_launder.quarantined }),
         );
 
         let passed = score_peak == 90
             && new_epoch == 2
-            && score_post_transfer == 60
+            && score_post_transfer == 35
+            && launder_blocked
             && bd_slashed.quarantined
             && bd_slashed.score == 0
+            && bd_post_launder.owner_epoch == 2
             && bd_post_launder.quarantined
             && bd_post_launder.score == 0;
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -2565,11 +2571,11 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         results.push(ScenarioRunRecord {
             id: "SIM-28".to_string(),
             category: "Reputation Attack".to_string(),
-            title: "ERC-8004 Reputation-Purchase Transfer Reset & Quarantine Persistence"
+            title: "ERC-8004 Reputation-Purchase Transfer Reset & Quarantine Escape Block"
                 .to_string(),
-            expected_outcome: "Epoch Reset + Quarantine Persists".to_string(),
+            expected_outcome: "Epoch Reset (35) + Quarantine Escape Blocked".to_string(),
             observed_outcome: format!(
-                "Score 90 -> 60 on transfer; Rug-Pull -> {} (quarantined persists across epoch 3)",
+                "Score 90 -> 35 (Unverified) on transfer; Rug-Pull -> {} (post-quarantine transfer blocked)",
                 bd_post_launder.score
             ),
             passed,

@@ -737,9 +737,9 @@ fn reputation_anti_sybil_wash_trading_epoch_isolation_quarantine_and_revocation(
         BuyerCreditDecision::RequireUpfrontRailOnly { .. }
     ));
 
-    // 3. Rug-pull slash persists across ERC-8004 ownership transfer (cannot launder quarantine!),
-    //    forces score == 0 (`RT-29` unconditional slash zero dominance), and kill-switch revocation
-    //    immediately fails closed with AgentKeyRevoked.
+    // 3. Rug-pull slash forces score == 0 (`RT-29` unconditional slash zero dominance), blocks
+    //    quarantine-escape ERC-8004 ownership transfers with `SecurityQuarantineActive`, and
+    //    kill-switch revocation immediately fails closed with `AgentKeyRevoked`.
     ledger.record_gate_signed_security_slash(
         "slash-target-seller-1",
         "target-seller",
@@ -749,13 +749,16 @@ fn reputation_anti_sybil_wash_trading_epoch_isolation_quarantine_and_revocation(
         &gate,
     )?;
     let rotated = derive_id("rep-adv", "target-seller-new-owner");
-    let epoch2 = ledger.transfer_principal_owner(
-        "target-seller",
-        "shell-acquirer",
-        &hex::encode(rotated.verifying_key_bytes()),
-    )?;
-    assert_eq!(epoch2, 2);
+    assert!(matches!(
+        ledger.transfer_principal_owner(
+            "target-seller",
+            "shell-acquirer",
+            &hex::encode(rotated.verifying_key_bytes()),
+        ),
+        Err(WebMcpGateError::SecurityQuarantineActive { .. })
+    ));
     let post_transfer = ledger.compute_score_breakdown("target-seller");
+    assert_eq!(post_transfer.owner_epoch, 1);
     assert!(post_transfer.quarantined);
     assert_eq!(post_transfer.score, 0);
     assert!(matches!(

@@ -2373,7 +2373,7 @@ give_get_max_net_days_for_high_discount: 15\n";
     let wash_ring_caught = ring_alpha_breakdown.wash_trading_flagged
         && !ring_alpha_breakdown.wash_trading_cycles.is_empty();
 
-    // ERC-8004 ownership transfer isolates Seller's legacy epoch-1 trust (score resets from 100 -> 60 prior).
+    // ERC-8004 ownership transfer isolates Seller's legacy epoch-1 trust & resets kya_tier -> Unverified (100 -> 35 prior, RT-29).
     let new_seller_owner_key = Ed25519Identity::derive_scoped(
         "webmcp-gate.sim.negotiated-reputation-trade",
         "seller-new-owner-epoch2",
@@ -2388,11 +2388,12 @@ give_get_max_net_days_for_high_discount: 15\n";
     let seller_after_transfer = rep_ledger.compute_score_breakdown(seller_id);
     let epoch_isolated = new_epoch == 2
         && seller_after_transfer.owner_epoch == 2
+        && seller_after_transfer.kya_tier == KyaVerificationTier::Unverified
         && seller_after_transfer.verified_receipt_count == 0
-        && seller_after_transfer.score
-            == KyaVerificationTier::VerifiedEnterpriseKyb.base_prior_score();
+        && seller_after_transfer.score == KyaVerificationTier::Unverified.base_prior_score();
 
-    // Rug-pulling Seller slashed via gate-signed SignedSecuritySlash & quarantined immediately (score = 0) -> BlockSeller.
+    // Rug-pulling Seller slashed via gate-signed SignedSecuritySlash & quarantined immediately (score = 0) -> BlockSeller,
+    // and any post-quarantine ownership transfer attempt is hard-blocked (`SecurityQuarantineActive`, RT-29).
     let evidence_hash = jcs_sha256_hex(&json!({
         "event": "ToolRugPullDetected",
         "seller": seller_id,
@@ -2406,10 +2407,25 @@ give_get_max_net_days_for_high_discount: 15\n";
         SIM_NOW_UNIX + 300,
         &ids.gate_signer,
     )?;
+    let launder_key = Ed25519Identity::derive_scoped(
+        "webmcp-gate.sim.negotiated-reputation-trade",
+        "seller-launder-epoch3",
+        SIM_MASTER_SEED,
+    )
+    .with_kid("merchant-epoch3-key");
+    let quarantine_transfer_blocked = matches!(
+        rep_ledger.transfer_principal_owner(
+            seller_id,
+            "launder-shell-corp",
+            &hex::encode(launder_key.verifying_key_bytes()),
+        ),
+        Err(WebMcpGateError::SecurityQuarantineActive { .. })
+    );
     let seller_slashed = rep_ledger.compute_score_breakdown(seller_id);
     let seller_post_slash_decision =
         trust_policy.evaluate_seller_for_buyer(seller_id, true, &rep_ledger)?;
-    let rug_pull_quarantined = seller_slashed.quarantined
+    let rug_pull_quarantined = quarantine_transfer_blocked
+        && seller_slashed.quarantined
         && seller_slashed.score == 0
         && matches!(
             seller_post_slash_decision,
@@ -2421,7 +2437,7 @@ give_get_max_net_days_for_high_discount: 15\n";
         actor: "adversary->reputation-ledger".to_string(),
         action: "flag_3node_wash_ring_isolate_erc8004_epoch_and_quarantine_rug_pull".to_string(),
         passed: wash_ring_caught && epoch_isolated && rug_pull_quarantined,
-        detail: "Flagged 3-node circular wash-trading Sybil ring, isolated legacy trust on ERC-8004 owner epoch bump (100 -> 60), and gate-slashed & quarantined rug-pulling Seller (score 0, BlockSeller).".to_string(),
+        detail: "Flagged 3-node circular wash-trading Sybil ring, isolated legacy trust & reset kya_tier to Unverified on ERC-8004 owner epoch bump (100 -> 35), gate-slashed & quarantined rug-pulling Seller (score 0, BlockSeller), and blocked post-quarantine ownership transfer.".to_string(),
         evidence: json!({
             "washTradingRingBreakdown": ring_alpha_breakdown,
             "sellerAfterEpochTransfer": seller_after_transfer,

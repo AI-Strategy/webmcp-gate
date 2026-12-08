@@ -3091,6 +3091,8 @@ fn apply_working_step_with_context(
             unacknowledged_failure_hashes: &active_failure_hashes,
             required_quote_provenance: required_quote_provenance.as_ref(),
             sd_disclosures: &sd_disclosures,
+            reputation_ledger: Some(ctx.reputation_ledger),
+            reputation_policy: Some(ctx.reputation_policy),
         };
 
         let gate_res = verify_ap2_checkout_gate_extended(

@@ -3525,6 +3525,8 @@ pub struct Ap2CheckoutSecurityContext<'a> {
     pub unacknowledged_failure_hashes: &'a [String],
     pub required_quote_provenance: Option<&'a ProvenanceRecord>,
     pub sd_disclosures: &'a [SdJwtDisclosure],
+    pub reputation_ledger: Option<&'a crate::reputation::ReputationLedger>,
+    pub reputation_policy: Option<&'a crate::reputation::ReputationTrustPolicy>,
 }
 
 impl<'a> Ap2CheckoutSecurityContext<'a> {
@@ -3534,7 +3536,20 @@ impl<'a> Ap2CheckoutSecurityContext<'a> {
             unacknowledged_failure_hashes: &[],
             required_quote_provenance: None,
             sd_disclosures: &[],
+            reputation_ledger: None,
+            reputation_policy: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_reputation_gate(
+        mut self,
+        ledger: &'a crate::reputation::ReputationLedger,
+        policy: &'a crate::reputation::ReputationTrustPolicy,
+    ) -> Self {
+        self.reputation_ledger = Some(ledger);
+        self.reputation_policy = Some(policy);
+        self
     }
 
     #[must_use]
@@ -3919,6 +3934,112 @@ pub fn verify_ap2_checkout_gate_extended(
         &cart_merchant_origin,
     )?;
 
+    // 5a. Live `ReputationLedger` & `ReputationTrustPolicy` gate (`RT-29`, `RT-40`, `SOTA-12`):
+    //     Enforces multi-index kill-switch revocations (`PrincipalId`, `[u8; 32]` key, `CompanyId`),
+    //     unconditional gate security quarantine blocks (`SecurityQuarantineActive`), trust-floor
+    //     hard blocks (`BlockSeller` / `BlockBuyer`), and registered-KYA HNP / Net-Terms HITL step-up.
+    let mut reputation_requires_hitl = false;
+    if let Some(rep_ledger) = security_ctx.reputation_ledger {
+        rep_ledger.ensure_not_revoked(intent_buyer_agent.as_str())?;
+        rep_ledger.ensure_not_revoked(cart_merchant_id.as_str())?;
+        if rep_ledger
+            .revoked_registry()
+            .is_verifying_key_revoked(&buyer_key_rec.verifying_key)
+        {
+            return Err(WebMcpGateError::AgentKeyRevoked {
+                agent_id: intent_buyer_agent.as_str().to_string(),
+                reason: "buyer Ed25519 verifying key is revoked in RevokedAgentRegistry"
+                    .to_string(),
+            });
+        }
+        if rep_ledger
+            .revoked_registry()
+            .is_company_revoked(&intent_buyer_company)
+        {
+            return Err(WebMcpGateError::AgentKeyRevoked {
+                agent_id: intent_buyer_agent.as_str().to_string(),
+                reason: format!(
+                    "buyer company '{}' is revoked in RevokedAgentRegistry",
+                    intent_buyer_company
+                ),
+            });
+        }
+        if rep_ledger
+            .revoked_registry()
+            .is_verifying_key_revoked(&merchant_key_rec.verifying_key)
+        {
+            return Err(WebMcpGateError::AgentKeyRevoked {
+                agent_id: cart_merchant_id.as_str().to_string(),
+                reason: "merchant Ed25519 verifying key is revoked in RevokedAgentRegistry"
+                    .to_string(),
+            });
+        }
+        if rep_ledger.is_principal_quarantined(&intent_buyer_agent) {
+            return Err(WebMcpGateError::SecurityQuarantineActive {
+                principal_id: intent_buyer_agent.as_str().to_string(),
+                reason: "buyer principal is under active security quarantine in ReputationLedger"
+                    .to_string(),
+            });
+        }
+        if rep_ledger.is_principal_quarantined(&cart_merchant_id) {
+            return Err(WebMcpGateError::SecurityQuarantineActive {
+                principal_id: cart_merchant_id.as_str().to_string(),
+                reason:
+                    "merchant principal is under active security quarantine in ReputationLedger"
+                        .to_string(),
+            });
+        }
+
+        let default_rep_pol = crate::reputation::ReputationTrustPolicy::default();
+        let rep_pol = security_ctx.reputation_policy.unwrap_or(&default_rep_pol);
+        if let crate::reputation::SellerTrustDecision::BlockSeller { score, reason } =
+            rep_pol.evaluate_seller_for_buyer(cart_merchant_id.as_str(), false, rep_ledger)?
+        {
+            return Err(WebMcpGateError::ReputationInsufficient {
+                agent_id: cart_merchant_id.as_str().to_string(),
+                score,
+                min_required: rep_pol.min_seller_score_for_hitl_allowed,
+                reason,
+            });
+        }
+        let buyer_credit_dec = rep_pol.evaluate_buyer_for_seller(
+            intent_buyer_agent.as_str(),
+            input.payment.payment_rail,
+            rep_ledger,
+        )?;
+        if let crate::reputation::BuyerCreditDecision::BlockBuyer { score, reason } =
+            buyer_credit_dec
+        {
+            return Err(WebMcpGateError::ReputationInsufficient {
+                agent_id: intent_buyer_agent.as_str().to_string(),
+                score,
+                min_required: rep_pol.min_buyer_score_for_allowed,
+                reason,
+            });
+        }
+        if rep_ledger
+            .try_get_binding(cart_merchant_id.as_str())?
+            .is_some()
+            && !matches!(
+                rep_pol.evaluate_seller_for_buyer(cart_merchant_id.as_str(), true, rep_ledger)?,
+                crate::reputation::SellerTrustDecision::AllowAutonomousHnp { .. }
+            )
+        {
+            reputation_requires_hitl = true;
+        }
+        if input.payment.payment_rail == SalesPaymentRail::InvoiceNetTerms
+            && rep_ledger
+                .try_get_binding(intent_buyer_agent.as_str())?
+                .is_some()
+            && !matches!(
+                buyer_credit_dec,
+                crate::reputation::BuyerCreditDecision::UnlockNetTermsAndDiscounts { .. }
+            )
+        {
+            reputation_requires_hitl = true;
+        }
+    }
+
     let intent_hash = input
         .intent
         .verify_and_hash(&buyer_key_rec.verifying_key, input.now_unix)?;
@@ -4118,7 +4239,8 @@ pub fn verify_ap2_checkout_gate_extended(
         || !sales_policy.allow_autonomous_hnp
         || over_hnp_budget
         || zero_amount
-        || has_mid_chain_failure_taint;
+        || has_mid_chain_failure_taint
+        || reputation_requires_hitl;
 
     let has_supplied_ticket_or_hash =
         input.hitl_ticket.is_some() || input.payment.hitl_ticket_hash.is_some();
@@ -6933,6 +7055,7 @@ mod tests {
                         unacknowledged_failure_hashes: &[],
                         required_quote_provenance: None,
                         sd_disclosures: &bad_discs,
+                        ..Ap2CheckoutSecurityContext::new()
                     },
                     &actors.webmcp_policy,
                     &actors.sales_policy,
@@ -6976,6 +7099,7 @@ mod tests {
                     unacknowledged_failure_hashes: &[],
                     required_quote_provenance: Some(&wrong_price_prov),
                     sd_disclosures: std::slice::from_ref(&disclosure_ok),
+                    ..Ap2CheckoutSecurityContext::new()
                 },
                 &actors.webmcp_policy,
                 &actors.sales_policy,
@@ -7025,6 +7149,7 @@ mod tests {
                 unacknowledged_failure_hashes: &failure_hashes,
                 required_quote_provenance: Some(&valid_prov),
                 sd_disclosures: std::slice::from_ref(&disclosure_ok),
+                ..Ap2CheckoutSecurityContext::new()
             },
             &actors.webmcp_policy,
             &actors.sales_policy,
@@ -7145,6 +7270,7 @@ mod tests {
                     unacknowledged_failure_hashes: &failure_hashes,
                     required_quote_provenance: Some(&valid_prov),
                     sd_disclosures: std::slice::from_ref(&disclosure_ok),
+                    ..Ap2CheckoutSecurityContext::new()
                 },
                 &actors.webmcp_policy,
                 &actors.sales_policy,
@@ -7188,6 +7314,7 @@ mod tests {
                 unacknowledged_failure_hashes: &failure_hashes,
                 required_quote_provenance: Some(&valid_prov),
                 sd_disclosures: std::slice::from_ref(&disclosure_ok),
+                ..Ap2CheckoutSecurityContext::new()
             },
             &actors.webmcp_policy,
             &actors.sales_policy,

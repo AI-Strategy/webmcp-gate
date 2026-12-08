@@ -3115,6 +3115,28 @@ impl NegotiationArbiter {
         self
     }
 
+    /// Evaluates a counterparty principal against the live [`crate::reputation::ReputationLedger`]
+    /// and [`crate::reputation::ReputationTrustPolicy`], rejecting revoked (`AgentKeyRevoked`),
+    /// quarantined (`SecurityQuarantineActive`), wash-flagged, or below-minimum principals fail-closed
+    /// (`RT-29`, `RT-40`, `SOTA-12`).
+    pub fn verify_counterparty_reputation(
+        &self,
+        counterparty_id: &str,
+        min_required_score: u8,
+        ledger: &crate::reputation::ReputationLedger,
+        policy: &crate::reputation::ReputationTrustPolicy,
+    ) -> Result<crate::reputation::ReputationScoreBreakdown, WebMcpGateError> {
+        let pid = PrincipalId::parse(counterparty_id)?;
+        ledger.ensure_not_revoked(pid.as_str())?;
+        if ledger.is_principal_quarantined(&pid) {
+            return Err(WebMcpGateError::SecurityQuarantineActive {
+                principal_id: pid.into_inner(),
+                reason: "counterparty principal is quarantined in ReputationLedger".to_string(),
+            });
+        }
+        policy.require_minimum_reputation(pid.as_str(), min_required_score, ledger)
+    }
+
     fn evaluate_arbiter_governance(
         &self,
         params: &NegotiationParameterVector,
