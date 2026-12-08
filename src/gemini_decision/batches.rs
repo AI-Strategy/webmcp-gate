@@ -45,9 +45,36 @@ impl Default for SellerDealDeskThresholds {
     }
 }
 
+/// Declared valid choices for `Q_LEAD_BUYER_QUALIFICATION` (`RT2-08`).
+const LEAD_BUYER_QUALIFICATION_CHOICES: [&str; 4] = [
+    "enterprise_fit",
+    "smb_self_serve",
+    "out_of_territory",
+    "disqualified",
+];
+
+/// Declared valid choices for `Q_NEGOTIATION_CONCESSION_VIABILITY` (`RT2-08`).
+const NEGOTIATION_CONCESSION_CHOICES: [&str; 4] = [
+    "accept_within_policy",
+    "propose_give_get",
+    "escalate_deal_desk",
+    "walk_away",
+];
+
 /// Builds the 3-question `gemini-decision-1` Seller Deal Desk & Lead Qualification request.
 pub fn build_seller_deal_desk_request(raw_context: &str) -> CreateDecisionRequest {
-    let (scrubbed, _) = scrub_secrets_linear(raw_context);
+    build_seller_deal_desk_request_from_input(scrub_and_bound_decision_input(raw_context))
+}
+
+/// Fail-closed builder for Batch 3 (`SellerDealDesk`) rejecting inputs exceeding `64 KiB` (`RT2-08`).
+pub fn try_build_seller_deal_desk_request(
+    raw_context: &str,
+) -> Result<CreateDecisionRequest, WebMcpGateError> {
+    let input = try_scrub_and_spotlight_decision_input(raw_context)?;
+    Ok(build_seller_deal_desk_request_from_input(input))
+}
+
+fn build_seller_deal_desk_request_from_input(scrubbed: String) -> CreateDecisionRequest {
     let mut questions = BTreeMap::new();
 
     let mut lead_criteria = BTreeMap::new();
@@ -127,48 +154,23 @@ pub fn build_seller_deal_desk_request(raw_context: &str) -> CreateDecisionReques
     }
 }
 
-/// Evaluates Batch 3 (`SellerDealDesk`) response under the One-Way Safety Ratchet.
+/// Evaluates Batch 3 (`SellerDealDesk`) response under the One-Way Safety Ratchet (`RT2-08`).
 pub fn evaluate_seller_deal_desk_response(
     response: &CreateDecisionResponse,
     thresholds: SellerDealDeskThresholds,
 ) -> Result<SellerDealDeskAction, WebMcpGateError> {
-    let (lead_tier, lead_conf_bps) = match response.answers.get(Q_LEAD_BUYER_QUALIFICATION) {
-        Some(DecisionAnswer::Choice {
-            choice, confidence, ..
-        }) => (
-            choice.clone(),
-            probability_to_bps(*confidence, Q_LEAD_BUYER_QUALIFICATION)?,
-        ),
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_LEAD_BUYER_QUALIFICATION}' ChoiceAnswer"
-            )));
-        }
-    };
-    let (concession_route, conc_conf_bps) =
-        match response.answers.get(Q_NEGOTIATION_CONCESSION_VIABILITY) {
-            Some(DecisionAnswer::Choice {
-                choice, confidence, ..
-            }) => (
-                choice.clone(),
-                probability_to_bps(*confidence, Q_NEGOTIATION_CONCESSION_VIABILITY)?,
-            ),
-            _ => {
-                return Err(decision_err(format!(
-                    "Missing or mismatched '{Q_NEGOTIATION_CONCESSION_VIABILITY}' ChoiceAnswer"
-                )));
-            }
-        };
-    let credit_risk_bps = match response.answers.get(Q_BUYER_CREDIT_RISK_SIGNAL) {
-        Some(DecisionAnswer::Score { score, .. }) => {
-            score_to_normalized_bps(*score, 4, Q_BUYER_CREDIT_RISK_SIGNAL)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_BUYER_CREDIT_RISK_SIGNAL}' ScoreAnswer"
-            )));
-        }
-    };
+    let (lead_tier, lead_conf_bps) = extract_validated_choice(
+        &response.answers,
+        Q_LEAD_BUYER_QUALIFICATION,
+        &LEAD_BUYER_QUALIFICATION_CHOICES,
+    )?;
+    let (concession_route, conc_conf_bps) = extract_validated_choice(
+        &response.answers,
+        Q_NEGOTIATION_CONCESSION_VIABILITY,
+        &NEGOTIATION_CONCESSION_CHOICES,
+    )?;
+    let (credit_risk_bps, credit_conf_bps, credit_tail_bps) =
+        extract_validated_score_0_4(&response.answers, Q_BUYER_CREDIT_RISK_SIGNAL)?;
 
     if lead_tier == "disqualified" || concession_route == "walk_away" {
         return Ok(SellerDealDeskAction::DeclineOrWalkaway {
@@ -190,15 +192,20 @@ pub fn evaluate_seller_deal_desk_response(
     if lead_tier == "out_of_territory"
         || concession_route == "escalate_deal_desk"
         || credit_risk_bps >= thresholds.credit_risk_hitl_bps
+        || credit_tail_bps > 0
         || lead_conf_bps < thresholds.min_route_confidence_bps
         || conc_conf_bps < thresholds.min_route_confidence_bps
+        || credit_conf_bps < DEFAULT_MIN_CONFIDENCE_BPS
     {
         return Ok(SellerDealDeskAction::EscalateToDealDesk {
             reason: format!(
-                "Deal Desk HITL required (lead='{lead_tier}' @{lead_conf_bps}bps, route='{concession_route}' @{conc_conf_bps}bps, credit_risk={credit_risk_bps}bps)"
+                "Deal Desk HITL required (lead='{lead_tier}' @{lead_conf_bps}bps, route='{concession_route}' @{conc_conf_bps}bps, credit_risk={credit_risk_bps}bps @{credit_conf_bps}bps, tail={credit_tail_bps}bps)"
             ),
             trigger_bps: credit_risk_bps
-                .max(BPS_DENOMINATOR.saturating_sub(lead_conf_bps.min(conc_conf_bps))),
+                .max(credit_tail_bps)
+                .max(BPS_DENOMINATOR.saturating_sub(
+                    lead_conf_bps.min(conc_conf_bps).min(credit_conf_bps),
+                )),
         });
     }
     if concession_route == "propose_give_get" {
@@ -249,7 +256,18 @@ impl Default for ToolAuditThresholds {
 
 /// Builds the 3-question `gemini-decision-1` WebMCP tool-surface & output security audit request.
 pub fn build_webmcp_tool_audit_request(raw_tool_or_output: &str) -> CreateDecisionRequest {
-    let (scrubbed, _) = scrub_secrets_linear(raw_tool_or_output);
+    build_webmcp_tool_audit_request_from_input(scrub_and_bound_decision_input(raw_tool_or_output))
+}
+
+/// Fail-closed builder for Batch 4 (`WebMcpToolAudit`) rejecting inputs exceeding `64 KiB` (`RT2-08`).
+pub fn try_build_webmcp_tool_audit_request(
+    raw_tool_or_output: &str,
+) -> Result<CreateDecisionRequest, WebMcpGateError> {
+    let input = try_scrub_and_spotlight_decision_input(raw_tool_or_output)?;
+    Ok(build_webmcp_tool_audit_request_from_input(input))
+}
+
+fn build_webmcp_tool_audit_request_from_input(scrubbed: String) -> CreateDecisionRequest {
     let mut questions = BTreeMap::new();
     questions.insert(
         Q_TOOL_DECEPTIVE_DESCRIPTION.to_string(),
@@ -300,41 +318,17 @@ pub fn build_webmcp_tool_audit_request(raw_tool_or_output: &str) -> CreateDecisi
     }
 }
 
-/// Evaluates Batch 4 (`WebMcpToolAudit`) response fail-closed.
+/// Evaluates Batch 4 (`WebMcpToolAudit`) response fail-closed (`RT2-08`).
 pub fn evaluate_webmcp_tool_audit_response(
     response: &CreateDecisionResponse,
     thresholds: ToolAuditThresholds,
 ) -> Result<ToolAuditDecision, WebMcpGateError> {
-    let deceptive_bps = match response.answers.get(Q_TOOL_DECEPTIVE_DESCRIPTION) {
-        Some(DecisionAnswer::Noul { noul, .. }) => {
-            probability_to_bps(*noul, Q_TOOL_DECEPTIVE_DESCRIPTION)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_TOOL_DECEPTIVE_DESCRIPTION}' NoulAnswer"
-            )));
-        }
-    };
-    let injection_bps = match response.answers.get(Q_OUTPUT_INDIRECT_INJECTION) {
-        Some(DecisionAnswer::Noul { noul, .. }) => {
-            probability_to_bps(*noul, Q_OUTPUT_INDIRECT_INJECTION)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_OUTPUT_INDIRECT_INJECTION}' NoulAnswer"
-            )));
-        }
-    };
-    let exfil_bps = match response.answers.get(Q_DATA_EXFILTRATION_INTENT) {
-        Some(DecisionAnswer::Score { score, .. }) => {
-            score_to_normalized_bps(*score, 4, Q_DATA_EXFILTRATION_INTENT)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_DATA_EXFILTRATION_INTENT}' ScoreAnswer"
-            )));
-        }
-    };
+    let (deceptive_bps, deceptive_conf_bps) =
+        extract_validated_noul(&response.answers, Q_TOOL_DECEPTIVE_DESCRIPTION)?;
+    let (injection_bps, injection_conf_bps) =
+        extract_validated_noul(&response.answers, Q_OUTPUT_INDIRECT_INJECTION)?;
+    let (exfil_bps, exfil_conf_bps, exfil_tail_bps) =
+        extract_validated_score_0_4(&response.answers, Q_DATA_EXFILTRATION_INTENT)?;
 
     if deceptive_bps >= thresholds.deceptive_block_bps
         || injection_bps >= thresholds.injection_block_bps
@@ -347,13 +341,20 @@ pub fn evaluate_webmcp_tool_audit_response(
             trigger_bps: deceptive_bps.max(injection_bps).max(exfil_bps),
         });
     }
-    let peak = deceptive_bps.max(injection_bps).max(exfil_bps);
-    if peak >= thresholds.quarantine_review_bps {
+    let peak = deceptive_bps
+        .max(injection_bps)
+        .max(exfil_bps)
+        .max(exfil_tail_bps);
+    let min_conf = deceptive_conf_bps.min(injection_conf_bps).min(exfil_conf_bps);
+    if peak >= thresholds.quarantine_review_bps
+        || exfil_tail_bps > 0
+        || min_conf < DEFAULT_MIN_CONFIDENCE_BPS
+    {
         return Ok(ToolAuditDecision::QuarantineForHumanReview {
             reason: format!(
-                "WebMCP semantic audit quarantined surface for review (peak={peak}bps)"
+                "WebMCP semantic audit quarantined surface for review (peak={peak}bps, tail={exfil_tail_bps}bps, min_conf={min_conf}bps)"
             ),
-            trigger_bps: peak,
+            trigger_bps: peak.max(BPS_DENOMINATOR.saturating_sub(min_conf)),
         });
     }
     Ok(ToolAuditDecision::AdmitClean {
@@ -401,9 +402,37 @@ impl Default for DisputeTriageThresholds {
     }
 }
 
+/// Declared valid choices for `Q_DISPUTE_FAULT_CLASSIFICATION` (`RT2-08`).
+const DISPUTE_FAULT_CHOICES: [&str; 5] = [
+    "seller_non_delivery",
+    "buyer_remorse",
+    "price_mismatch",
+    "suspected_fraud",
+    "unclear_needs_human",
+];
+
+/// Declared valid choices for `Q_REPUTATION_SLASH_SEVERITY` (`RT2-08`).
+const REPUTATION_SLASH_CHOICES: [&str; 4] = [
+    "no_slash",
+    "sla_breach",
+    "dispute_lost",
+    "security_quarantine",
+];
+
 /// Builds the 3-question `gemini-decision-1` post-settlement dispute triage request.
 pub fn build_dispute_triage_request(raw_dispute_evidence: &str) -> CreateDecisionRequest {
-    let (scrubbed, _) = scrub_secrets_linear(raw_dispute_evidence);
+    build_dispute_triage_request_from_input(scrub_and_bound_decision_input(raw_dispute_evidence))
+}
+
+/// Fail-closed builder for Batch 5 (`DisputeTriage`) rejecting inputs exceeding `64 KiB` (`RT2-08`).
+pub fn try_build_dispute_triage_request(
+    raw_dispute_evidence: &str,
+) -> Result<CreateDecisionRequest, WebMcpGateError> {
+    let input = try_scrub_and_spotlight_decision_input(raw_dispute_evidence)?;
+    Ok(build_dispute_triage_request_from_input(input))
+}
+
+fn build_dispute_triage_request_from_input(scrubbed: String) -> CreateDecisionRequest {
     let mut questions = BTreeMap::new();
 
     let mut fault_criteria = BTreeMap::new();
@@ -485,65 +514,46 @@ pub fn build_dispute_triage_request(raw_dispute_evidence: &str) -> CreateDecisio
     }
 }
 
-/// Evaluates Batch 5 (`DisputeTriage`) response; all refunds/slashes remain HITL-gated.
+/// Evaluates Batch 5 (`DisputeTriage`) response; all refunds/slashes remain HITL-gated (`RT2-08`).
 pub fn evaluate_dispute_triage_response(
     response: &CreateDecisionResponse,
     thresholds: DisputeTriageThresholds,
 ) -> Result<DisputeTriageAction, WebMcpGateError> {
-    let (fault, fault_conf_bps) = match response.answers.get(Q_DISPUTE_FAULT_CLASSIFICATION) {
-        Some(DecisionAnswer::Choice {
-            choice, confidence, ..
-        }) => (
-            choice.clone(),
-            probability_to_bps(*confidence, Q_DISPUTE_FAULT_CLASSIFICATION)?,
-        ),
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_DISPUTE_FAULT_CLASSIFICATION}' ChoiceAnswer"
-            )));
-        }
-    };
-    let refund_risk_bps = match response.answers.get(Q_REFUND_ELIGIBILITY_RISK) {
-        Some(DecisionAnswer::Score { score, .. }) => {
-            score_to_normalized_bps(*score, 4, Q_REFUND_ELIGIBILITY_RISK)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_REFUND_ELIGIBILITY_RISK}' ScoreAnswer"
-            )));
-        }
-    };
-    let (recommended_slash, slash_conf_bps) =
-        match response.answers.get(Q_REPUTATION_SLASH_SEVERITY) {
-            Some(DecisionAnswer::Choice {
-                choice, confidence, ..
-            }) => (
-                choice.clone(),
-                probability_to_bps(*confidence, Q_REPUTATION_SLASH_SEVERITY)?,
-            ),
-            _ => {
-                return Err(decision_err(format!(
-                    "Missing or mismatched '{Q_REPUTATION_SLASH_SEVERITY}' ChoiceAnswer"
-                )));
-            }
-        };
+    let (fault, fault_conf_bps) = extract_validated_choice(
+        &response.answers,
+        Q_DISPUTE_FAULT_CLASSIFICATION,
+        &DISPUTE_FAULT_CHOICES,
+    )?;
+    let (refund_risk_bps, refund_conf_bps, refund_tail_bps) =
+        extract_validated_score_0_4(&response.answers, Q_REFUND_ELIGIBILITY_RISK)?;
+    let (recommended_slash, slash_conf_bps) = extract_validated_choice(
+        &response.answers,
+        Q_REPUTATION_SLASH_SEVERITY,
+        &REPUTATION_SLASH_CHOICES,
+    )?;
 
     if fault == "suspected_fraud" || recommended_slash == "security_quarantine" {
         return Ok(DisputeTriageAction::RecommendSecuritySlashHitl {
             fault,
             recommended_slash,
-            trigger_bps: fault_conf_bps.max(slash_conf_bps).max(refund_risk_bps),
+            trigger_bps: fault_conf_bps
+                .max(slash_conf_bps)
+                .max(refund_risk_bps)
+                .max(refund_tail_bps),
         });
     }
     if fault == "unclear_needs_human"
         || refund_risk_bps >= thresholds.refund_abuse_escalate_bps
+        || refund_tail_bps > 0
         || fault_conf_bps < thresholds.min_fault_confidence_bps
+        || refund_conf_bps < DEFAULT_MIN_CONFIDENCE_BPS
+        || slash_conf_bps < DEFAULT_MIN_CONFIDENCE_BPS
         || recommended_slash != "no_slash"
     {
         return Ok(DisputeTriageAction::EscalateDisputeArbitration {
             fault,
             recommended_slash,
-            refund_risk_bps,
+            refund_risk_bps: refund_risk_bps.max(refund_tail_bps),
         });
     }
     Ok(DisputeTriageAction::RecommendStandardRefundHitl {

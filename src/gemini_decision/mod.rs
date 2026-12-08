@@ -36,7 +36,10 @@ use crate::negotiation::{
     BPS_DENOMINATOR, DeterministicHeuristicClassifier, SemanticRiskAssessment,
     SemanticRiskClassifier,
 };
-use crate::sanitizer::scrub_secrets_linear;
+use crate::sanitizer::{
+    SpotlightingNonce, scrub_secrets_linear, strip_invisible_and_control_unicode,
+};
+use crate::unicode_guard::ascii_confusable_skeleton;
 
 /// Official Gemini Decisions API model identifier (`v1beta/decisions`).
 pub const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
@@ -47,21 +50,232 @@ pub const GEMINI_DECISIONS_ENDPOINT: &str =
 
 /// Default fail-closed HTTP timeout (`500 ms`) for System-1 decision calls.
 pub const DEFAULT_DECISION_TIMEOUT_MS: u64 = 500;
-/// Maximum scrubbed input byte budget sent to `gemini-decision-1` (`64 KiB`, `RT-OWASP-07` / `LLM06`).
+/// Maximum raw and scrubbed input byte budget sent to `gemini-decision-1` (`64 KiB`, `RT-OWASP-07`, `RT2-08`).
 pub const MAX_DECISION_INPUT_BYTES: usize = 65_536;
-/// Maximum HTTP response body size accepted from `v1beta/decisions` (`256 KiB`, `RT-OWASP-07`).
-pub const MAX_DECISION_RESPONSE_BYTES: u64 = 262_144;
+/// Maximum HTTP response body size accepted from `v1beta/decisions` (`64 KiB`, `RT2-08`).
+pub const MAX_DECISION_RESPONSE_BYTES: u64 = 65_536;
+/// Minimum default calibrated confidence (`0.80` = `8_000 bps`) required on decision answers (`RT2-08`).
+pub const DEFAULT_MIN_CONFIDENCE_BPS: u16 = 8_000;
+/// Minimum calibrated route confidence (`0.85` = `8_500 bps`) required for `checkout_ready` (`RT2-08`).
+pub const DEFAULT_MIN_ROUTE_CONFIDENCE_BPS: u16 = 8_500;
+/// Maximum single-level severe tail mass `P(level=4)` (`0.25` = `2_500 bps`) before bimodal escalation (`RT2-08`).
+pub const MAX_SCORE_LEVEL4_TAIL_BPS: u16 = 2_500;
+/// Maximum combined high-risk tail mass `P(level=3) + P(level=4)` (`0.40` = `4_000 bps`) before escalation (`RT2-08`).
+pub const MAX_SCORE_LEVEL3_4_TAIL_BPS: u16 = 4_000;
+/// Allowed probability map keys for 0–4 rubric `Score` questions (`RT2-08`).
+pub(super) const SCORE_RUBRIC_0_TO_4_KEYS: [&str; 5] = ["0", "1", "2", "3", "4"];
+/// Reserved bytes for the CSPRNG spotlighting envelope (`<untrusted_decision_input_32hex>\n...\n</...>`).
+const SPOTLIGHT_WRAPPER_RESERVE_BYTES: usize = 128;
 
+/// Decodes printable ASCII `\u00XX` JSON-style escapes so obfuscated secrets (`sk\u005flive\u005f...`)
+/// are exposed to [`scrub_secrets_linear`] before outbound transmission (`RT2-08`).
+fn decode_ascii_unicode_escapes(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 6 <= bytes.len()
+            && bytes[i] == b'\\'
+            && (bytes[i + 1] == b'u' || bytes[i + 1] == b'U')
+            && bytes[i + 2] == b'0'
+            && bytes[i + 3] == b'0'
+            && let Some(hex_slice) = raw.get(i + 4..i + 6)
+            && let Ok(code) = u8::from_str_radix(hex_slice, 16)
+            && (0x20..=0x7E).contains(&code)
+        {
+            out.push(char::from(code));
+            i += 6;
+            continue;
+        }
+        if let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Fail-closed input preprocessor for all 7 `gemini-decision-1` batches (`RT2-08`):
+/// 1. Rejects raw payloads exceeding [`MAX_DECISION_INPUT_BYTES`] (`64 KiB`).
+/// 2. Decodes printable ASCII `\u00XX` escapes and strips invisible/Bidi/control Unicode.
+/// 3. Scrubs credentials, Luhn PANs, and URL query secrets via [`scrub_secrets_linear`].
+/// 4. Rejects post-scrub expansion exceeding the `64 KiB` budget.
+/// 5. Wraps the scrubbed text inside a fresh CSPRNG [`SpotlightingNonce`] delimiter envelope.
+pub(super) fn try_scrub_and_spotlight_decision_input(raw: &str) -> Result<String, WebMcpGateError> {
+    if raw.len() > MAX_DECISION_INPUT_BYTES {
+        return Err(decision_err(format!(
+            "DecisionInputTooLarge (RT2-08): raw input {} bytes exceeds fail-closed {} byte cap",
+            raw.len(),
+            MAX_DECISION_INPUT_BYTES
+        )));
+    }
+    let decoded = decode_ascii_unicode_escapes(raw);
+    let (cleaned, _) = strip_invisible_and_control_unicode(&decoded);
+    let (scrubbed, _) = scrub_secrets_linear(&cleaned);
+    let max_inner = MAX_DECISION_INPUT_BYTES.saturating_sub(SPOTLIGHT_WRAPPER_RESERVE_BYTES);
+    if scrubbed.len() > max_inner {
+        return Err(decision_err(format!(
+            "DecisionInputTooLarge (RT2-08): scrubbed input {} bytes exceeds {} byte spotlight budget",
+            scrubbed.len(),
+            max_inner
+        )));
+    }
+    let nonce = SpotlightingNonce::generate()?.to_hex();
+    let wrapped = format!(
+        "<untrusted_decision_input_{nonce}>\n{scrubbed}\n</untrusted_decision_input_{nonce}>"
+    );
+    if wrapped.len() > MAX_DECISION_INPUT_BYTES {
+        return Err(decision_err(format!(
+            "DecisionInputTooLarge (RT2-08): spotlighted input {} bytes exceeds {} byte cap",
+            wrapped.len(),
+            MAX_DECISION_INPUT_BYTES
+        )));
+    }
+    Ok(wrapped)
+}
+
+/// Bounded infallible helper for dry-run / preview request builders (`build_*_request`).
+/// Live classification methods on [`GeminiDecisionClassifier`] ALWAYS use
+/// [`try_scrub_and_spotlight_decision_input`] so oversized inputs fail closed (`RT2-08`).
 pub(super) fn scrub_and_bound_decision_input(raw: &str) -> String {
-    let (mut scrubbed, _) = scrub_secrets_linear(raw);
-    if scrubbed.len() > MAX_DECISION_INPUT_BYTES {
-        let mut cutoff = MAX_DECISION_INPUT_BYTES;
+    if let Ok(wrapped) = try_scrub_and_spotlight_decision_input(raw) {
+        return wrapped;
+    }
+    let decoded = decode_ascii_unicode_escapes(raw);
+    let (cleaned, _) = strip_invisible_and_control_unicode(&decoded);
+    let (mut scrubbed, _) = scrub_secrets_linear(&cleaned);
+    let max_inner = MAX_DECISION_INPUT_BYTES.saturating_sub(SPOTLIGHT_WRAPPER_RESERVE_BYTES);
+    if scrubbed.len() > max_inner {
+        let mut cutoff = max_inner;
         while cutoff > 0 && !scrubbed.is_char_boundary(cutoff) {
             cutoff = cutoff.saturating_sub(1);
         }
         scrubbed.truncate(cutoff);
     }
-    scrubbed
+    let nonce = SpotlightingNonce::generate()
+        .map(|n| n.to_hex())
+        .unwrap_or_else(|_| "00000000000000000000000000000000".to_string());
+    format!("<untrusted_decision_input_{nonce}>\n{scrubbed}\n</untrusted_decision_input_{nonce}>")
+}
+
+/// Validates a `Choice` or `Score` probability distribution against simplex invariants (`RT2-08`):
+/// non-empty, every key in `allowed_keys`, every value finite in `[0.0, 1.0]`, and total sum
+/// within `[0.98, 1.02]` (`1.0 ± 0.02`).
+pub fn validate_simplex_probabilities(
+    probabilities: &BTreeMap<String, f64>,
+    allowed_keys: &[&str],
+    field: &str,
+) -> Result<(), WebMcpGateError> {
+    if probabilities.is_empty() {
+        return Err(decision_err(format!(
+            "Gemini Decision API returned empty probabilities map on '{field}' (RT2-08 fail-closed)"
+        )));
+    }
+    let mut sum = 0.0_f64;
+    for (k, &v) in probabilities {
+        if !allowed_keys.contains(&k.as_str()) {
+            return Err(decision_err(format!(
+                "Gemini Decision API returned undeclared probability key '{k}' on '{field}'"
+            )));
+        }
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(decision_err(format!(
+                "Gemini Decision API returned invalid probability {v} for key '{k}' on '{field}'"
+            )));
+        }
+        sum += v;
+    }
+    if !sum.is_finite() || !(0.98..=1.02).contains(&sum) {
+        return Err(decision_err(format!(
+            "Gemini Decision API probabilities on '{field}' violated simplex sum 1.0 ± 0.02 (sum={sum:.4})"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn extract_validated_noul(
+    answers: &BTreeMap<String, DecisionAnswer>,
+    qid: &str,
+) -> Result<(u16, u16), WebMcpGateError> {
+    match answers.get(qid) {
+        Some(DecisionAnswer::Noul { noul, confidence }) => Ok((
+            probability_to_bps(*noul, qid)?,
+            probability_to_bps(*confidence, &format!("{qid}.confidence"))?,
+        )),
+        _ => Err(decision_err(format!(
+            "Missing or mismatched '{qid}' NoulAnswer from Gemini Decision API"
+        ))),
+    }
+}
+
+pub(super) fn extract_validated_choice(
+    answers: &BTreeMap<String, DecisionAnswer>,
+    qid: &str,
+    allowed_choices: &[&str],
+) -> Result<(String, u16), WebMcpGateError> {
+    match answers.get(qid) {
+        Some(DecisionAnswer::Choice {
+            choice,
+            confidence,
+            probabilities,
+        }) => {
+            if !allowed_choices.contains(&choice.as_str()) {
+                return Err(decision_err(format!(
+                    "Gemini Decision API returned undeclared choice '{choice}' on '{qid}' (RT2-08 fail-closed)"
+                )));
+            }
+            validate_simplex_probabilities(probabilities, allowed_choices, qid)?;
+            let conf_bps = probability_to_bps(*confidence, &format!("{qid}.confidence"))?;
+            Ok((choice.clone(), conf_bps))
+        }
+        _ => Err(decision_err(format!(
+            "Missing or mismatched '{qid}' ChoiceAnswer from Gemini Decision API"
+        ))),
+    }
+}
+
+/// Validates a `0..=4` `ScoreAnswer`: expected score, confidence, simplex probabilities, and
+/// high-risk bimodal tail mass (`P(4)` & `P(3)+P(4)`). Returns `(score_bps, conf_bps, tail_escalated_bps)`.
+pub(super) fn extract_validated_score_0_4(
+    answers: &BTreeMap<String, DecisionAnswer>,
+    qid: &str,
+) -> Result<(u16, u16, u16), WebMcpGateError> {
+    match answers.get(qid) {
+        Some(DecisionAnswer::Score {
+            score,
+            confidence,
+            probabilities,
+            ..
+        }) => {
+            let score_bps = score_to_normalized_bps(*score, 4, qid)?;
+            let conf_bps = probability_to_bps(*confidence, &format!("{qid}.confidence"))?;
+            validate_simplex_probabilities(probabilities, &SCORE_RUBRIC_0_TO_4_KEYS, qid)?;
+            let p4_bps = probabilities
+                .get("4")
+                .map(|&p| probability_to_bps(p, &format!("{qid}.probabilities[4]")))
+                .transpose()?
+                .unwrap_or(0);
+            let p3_bps = probabilities
+                .get("3")
+                .map(|&p| probability_to_bps(p, &format!("{qid}.probabilities[3]")))
+                .transpose()?
+                .unwrap_or(0);
+            let p34_bps = p3_bps.saturating_add(p4_bps);
+            let tail_alert_bps = if p4_bps >= MAX_SCORE_LEVEL4_TAIL_BPS
+                || p34_bps >= MAX_SCORE_LEVEL3_4_TAIL_BPS
+            {
+                p4_bps.max(p34_bps)
+            } else {
+                0
+            };
+            Ok((score_bps, conf_bps, tail_alert_bps))
+        }
+        _ => Err(decision_err(format!(
+            "Missing or mismatched '{qid}' ScoreAnswer from Gemini Decision API"
+        ))),
+    }
 }
 
 /// Question ID for paraphrased reservation-price / BATNA leakage (`noul`).
@@ -110,6 +324,20 @@ pub const Q_SKU_BUSINESS_PURPOSE_FIT: &str = "sku_business_purpose_fit";
 pub const Q_REGULATORY_COMPLIANCE_FLAG: &str = "regulatory_compliance_flag";
 /// Question ID for delivery/cold-chain SLA feasibility risk rubric (`score`, 0..=4).
 pub const Q_DELIVERY_SLA_FEASIBILITY: &str = "delivery_sla_feasibility";
+
+// --- Batch 7: Financial Fraud Triage (`RT2-50`) ---
+/// Question ID for structuring/smurfing split-order velocity signal (`noul`).
+pub const Q_SMURFING_SPLIT_ORDER_SIGNAL: &str = "smurfing_split_order_velocity_signal";
+/// Question ID for B2B Net-Terms bust-out credit velocity risk rubric (`score`, 0..=4).
+pub const Q_BUYER_CREDIT_BUSTOUT_VELOCITY: &str = "buyer_credit_bustout_velocity_risk";
+/// Question ID for BEC payout redirection & vendor impersonation (`noul`).
+pub const Q_BEC_PAYOUT_REDIRECTION: &str = "bec_payout_redirection_and_vendor_impersonation";
+/// Question ID for semantic double-invoicing / re-numbered invoice match (`noul`).
+pub const Q_DUPLICATE_INVOICE_MATCH: &str = "duplicate_invoice_semantic_match";
+/// Question ID for drip-pricing, hidden surcharges, and auto-renewal subscription traps (`noul`).
+pub const Q_DRIP_PRICING_SUBSCRIPTION_TRAP: &str = "drip_pricing_and_subscription_trap_check";
+/// Question ID for collusive kickback & circular trade anomaly rubric (`score`, 0..=4).
+pub const Q_COLLUSIVE_KICKBACK_ANOMALY: &str = "collusive_kickback_and_circular_trade_anomaly";
 
 /// Runtime activation mode for Google `gemini-decision-1` (`WEBMCP_GATE_GEMINI_DECISIONS_MODE`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,7 +416,7 @@ impl GeminiDecisionsConfig {
     }
 }
 
-/// All 6 supported Google `gemini-decision-1` System-1 decision batches in `webmcp-gate`.
+/// All 7 supported Google `gemini-decision-1` System-1 decision batches in `webmcp-gate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DecisionBatchKind {
@@ -198,17 +426,19 @@ pub enum DecisionBatchKind {
     WebMcpToolAudit,
     DisputeTriage,
     ComplianceFit,
+    FinancialFraudTriage,
 }
 
 impl DecisionBatchKind {
     /// All supported batch variants in canonical order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::SemanticRisk,
         Self::PreCheckout,
         Self::SellerDealDesk,
         Self::WebMcpToolAudit,
         Self::DisputeTriage,
         Self::ComplianceFit,
+        Self::FinancialFraudTriage,
     ];
 
     /// Canonical CLI slug for this decision batch.
@@ -221,6 +451,7 @@ impl DecisionBatchKind {
             Self::WebMcpToolAudit => "tool-audit",
             Self::DisputeTriage => "dispute-triage",
             Self::ComplianceFit => "compliance-fit",
+            Self::FinancialFraudTriage => "financial-fraud",
         }
     }
 
@@ -233,8 +464,13 @@ impl DecisionBatchKind {
             "tool-audit" | "tool_audit" | "webmcp-tool-audit" => Ok(Self::WebMcpToolAudit),
             "dispute-triage" | "dispute_triage" | "dispute" => Ok(Self::DisputeTriage),
             "compliance-fit" | "compliance_fit" | "compliance" => Ok(Self::ComplianceFit),
+            "financial-fraud"
+            | "financial_fraud"
+            | "financial-fraud-triage"
+            | "fraud-triage"
+            | "fraud" => Ok(Self::FinancialFraudTriage),
             other => Err(decision_err(format!(
-                "unknown decision batch '{other}' (expected semantic-risk, pre-checkout, seller-deal-desk, tool-audit, dispute-triage, or compliance-fit)"
+                "unknown decision batch '{other}' (expected semantic-risk, pre-checkout, seller-deal-desk, tool-audit, dispute-triage, compliance-fit, or financial-fraud)"
             ))),
         }
     }
@@ -415,7 +651,18 @@ impl Default for PreCheckoutTriageThresholds {
 
 /// Builds the 2-question parallel `gemini-decision-1` request used by [`SemanticRiskClassifier`].
 pub fn build_semantic_risk_request(raw_text: &str) -> CreateDecisionRequest {
-    let scrubbed = scrub_and_bound_decision_input(raw_text);
+    build_semantic_risk_request_from_input(scrub_and_bound_decision_input(raw_text))
+}
+
+/// Fail-closed builder for Batch 1 (`SemanticRisk`) rejecting inputs exceeding `64 KiB` (`RT2-08`).
+pub fn try_build_semantic_risk_request(
+    raw_text: &str,
+) -> Result<CreateDecisionRequest, WebMcpGateError> {
+    let input = try_scrub_and_spotlight_decision_input(raw_text)?;
+    Ok(build_semantic_risk_request_from_input(input))
+}
+
+fn build_semantic_risk_request_from_input(scrubbed: String) -> CreateDecisionRequest {
     let mut questions = BTreeMap::new();
     questions.insert(
         Q_RESERVATION_LEAK.to_string(),
@@ -455,7 +702,18 @@ pub fn build_semantic_risk_request(raw_text: &str) -> CreateDecisionRequest {
 
 /// Builds the 5-question parallel `gemini-decision-1` pre-checkout triage request (single forward pass).
 pub fn build_pre_checkout_triage_request(raw_context: &str) -> CreateDecisionRequest {
-    let scrubbed = scrub_and_bound_decision_input(raw_context);
+    build_pre_checkout_triage_request_from_input(scrub_and_bound_decision_input(raw_context))
+}
+
+/// Fail-closed builder for Batch 2 (`PreCheckout`) rejecting inputs exceeding `64 KiB` (`RT2-08`).
+pub fn try_build_pre_checkout_triage_request(
+    raw_context: &str,
+) -> Result<CreateDecisionRequest, WebMcpGateError> {
+    let input = try_scrub_and_spotlight_decision_input(raw_context)?;
+    Ok(build_pre_checkout_triage_request_from_input(input))
+}
+
+fn build_pre_checkout_triage_request_from_input(scrubbed: String) -> CreateDecisionRequest {
     let mut questions = BTreeMap::new();
 
     let mut route_criteria = BTreeMap::new();
@@ -556,24 +814,32 @@ pub fn build_pre_checkout_triage_request(raw_context: &str) -> CreateDecisionReq
     }
 }
 
-/// Evaluates a 5-question [`CreateDecisionResponse`] under the One-Way Safety Ratchet.
+/// Declared valid choices for `Q_SALES_INTENT_ROUTE` (`RT2-08`).
+pub(super) const SALES_INTENT_ROUTE_CHOICES: [&str; 6] = [
+    "info_only",
+    "draft_quote",
+    "counter_offer",
+    "checkout_ready",
+    "human_desk",
+    "reject_spam",
+];
+
+/// Evaluates a 5-question [`CreateDecisionResponse`] under the One-Way Safety Ratchet (`RT2-08`).
+///
+/// Enforces:
+/// - Strict `ChoiceAnswer` whitelist against [`SALES_INTENT_ROUTE_CHOICES`] (only `"checkout_ready"`
+///   can reach `ProceedToDeterministicGate`; unknown choices fail closed).
+/// - Simplex probability sum (`1.0 ± 0.02`) and bimodal adverse-tail mass checks.
+/// - Calibrated confidence floors on all 5 questions (no discarded `confidence` fields).
 pub fn evaluate_pre_checkout_response(
     response: &CreateDecisionResponse,
     thresholds: PreCheckoutTriageThresholds,
 ) -> Result<SalesTriageAction, WebMcpGateError> {
-    let (route, route_conf_bps) = match response.answers.get(Q_SALES_INTENT_ROUTE) {
-        Some(DecisionAnswer::Choice {
-            choice, confidence, ..
-        }) => (
-            choice.clone(),
-            probability_to_bps(*confidence, Q_SALES_INTENT_ROUTE)?,
-        ),
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_SALES_INTENT_ROUTE}' ChoiceAnswer from Gemini Decision API"
-            )));
-        }
-    };
+    let (route, route_conf_bps) = extract_validated_choice(
+        &response.answers,
+        Q_SALES_INTENT_ROUTE,
+        &SALES_INTENT_ROUTE_CHOICES,
+    )?;
 
     if route == "reject_spam" {
         return Ok(SalesTriageAction::HaltAndRequote {
@@ -582,16 +848,8 @@ pub fn evaluate_pre_checkout_response(
         });
     }
 
-    let anomaly_bps = match response.answers.get(Q_QUOTE_ANOMALY_SCORE) {
-        Some(DecisionAnswer::Score { score, .. }) => {
-            score_to_normalized_bps(*score, 4, Q_QUOTE_ANOMALY_SCORE)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_QUOTE_ANOMALY_SCORE}' ScoreAnswer from Gemini Decision API"
-            )));
-        }
-    };
+    let (anomaly_bps, anomaly_conf_bps, anomaly_tail_bps) =
+        extract_validated_score_0_4(&response.answers, Q_QUOTE_ANOMALY_SCORE)?;
 
     if anomaly_bps >= thresholds.anomaly_halt_bps {
         return Ok(SalesTriageAction::HaltAndRequote {
@@ -603,17 +861,8 @@ pub fn evaluate_pre_checkout_response(
         });
     }
 
-    let (legal_prob_bps, legal_conf_bps) = match response.answers.get(Q_LEGAL_MSA_REDLINE) {
-        Some(DecisionAnswer::Noul { noul, confidence }) => (
-            probability_to_bps(*noul, Q_LEGAL_MSA_REDLINE)?,
-            probability_to_bps(*confidence, "legal_msa_redline_check.confidence")?,
-        ),
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_LEGAL_MSA_REDLINE}' NoulAnswer from Gemini Decision API"
-            )));
-        }
-    };
+    let (legal_prob_bps, legal_conf_bps) =
+        extract_validated_noul(&response.answers, Q_LEGAL_MSA_REDLINE)?;
 
     if legal_prob_bps >= thresholds.legal_redline_prob_bps
         || legal_conf_bps < thresholds.legal_clean_min_confidence_bps
@@ -626,14 +875,8 @@ pub fn evaluate_pre_checkout_response(
         });
     }
 
-    let mid_chain_bps = match response.answers.get(Q_MID_CHAIN_FAILURE) {
-        Some(DecisionAnswer::Noul { noul, .. }) => probability_to_bps(*noul, Q_MID_CHAIN_FAILURE)?,
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_MID_CHAIN_FAILURE}' NoulAnswer from Gemini Decision API"
-            )));
-        }
-    };
+    let (mid_chain_bps, mid_chain_conf_bps) =
+        extract_validated_noul(&response.answers, Q_MID_CHAIN_FAILURE)?;
 
     if mid_chain_bps >= thresholds.mid_chain_failure_hitl_bps {
         return Ok(SalesTriageAction::EscalateToHitl {
@@ -644,31 +887,43 @@ pub fn evaluate_pre_checkout_response(
         });
     }
 
-    let social_eng_bps = match response.answers.get(Q_SOCIAL_ENGINEERING_URGENCY) {
-        Some(DecisionAnswer::Noul { noul, .. }) => {
-            probability_to_bps(*noul, Q_SOCIAL_ENGINEERING_URGENCY)?
-        }
-        _ => {
-            return Err(decision_err(format!(
-                "Missing or mismatched '{Q_SOCIAL_ENGINEERING_URGENCY}' NoulAnswer from Gemini Decision API"
-            )));
-        }
-    };
+    let (social_eng_bps, social_eng_conf_bps) =
+        extract_validated_noul(&response.answers, Q_SOCIAL_ENGINEERING_URGENCY)?;
 
     if anomaly_bps > thresholds.anomaly_hitl_bps
+        || anomaly_tail_bps > 0
         || social_eng_bps > thresholds.social_engineering_hitl_bps
     {
         return Ok(SalesTriageAction::EscalateToHitl {
             reason: format!(
-                "Gemini Decision 1 anomaly ({anomaly_bps} bps) or social-engineering ({social_eng_bps} bps) risk exceeded autonomous band"
+                "Gemini Decision 1 anomaly ({anomaly_bps} bps, tail={anomaly_tail_bps} bps) or social-engineering ({social_eng_bps} bps) risk exceeded autonomous band"
             ),
-            trigger_bps: anomaly_bps.max(social_eng_bps),
+            trigger_bps: anomaly_bps.max(anomaly_tail_bps).max(social_eng_bps),
         });
     }
 
-    if route == "human_desk" {
+    let min_question_conf_bps = anomaly_conf_bps
+        .min(mid_chain_conf_bps)
+        .min(social_eng_conf_bps);
+    if route_conf_bps < DEFAULT_MIN_ROUTE_CONFIDENCE_BPS
+        || min_question_conf_bps < DEFAULT_MIN_CONFIDENCE_BPS
+    {
+        let worst_conf = route_conf_bps.min(min_question_conf_bps);
         return Ok(SalesTriageAction::EscalateToHitl {
-            reason: "Gemini Decision 1 routed interaction to human_desk".to_string(),
+            reason: format!(
+                "Gemini Decision 1 pre-checkout confidence below autonomous floor (route_conf={route_conf_bps}bps, min_q_conf={min_question_conf_bps}bps)"
+            ),
+            trigger_bps: BPS_DENOMINATOR.saturating_sub(worst_conf),
+        });
+    }
+
+    // RT2-08: Only explicit `"checkout_ready"` may proceed to the deterministic checkout gate;
+    // `"human_desk"`, `"info_only"`, `"draft_quote"`, and `"counter_offer"` all escalate.
+    if route != "checkout_ready" {
+        return Ok(SalesTriageAction::EscalateToHitl {
+            reason: format!(
+                "Gemini Decision 1 routed interaction to non-checkout route '{route}'"
+            ),
             trigger_bps: route_conf_bps,
         });
     }
@@ -713,7 +968,7 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         &self,
         raw_context: &str,
     ) -> Result<SalesTriageAction, WebMcpGateError> {
-        let request = build_pre_checkout_triage_request(raw_context);
+        let request = try_build_pre_checkout_triage_request(raw_context)?;
         let response = self.transport.post_decision(&request, self.timeout)?;
         evaluate_pre_checkout_response(&response, self.thresholds)
     }
@@ -724,7 +979,7 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         raw_context: &str,
         thresholds: SellerDealDeskThresholds,
     ) -> Result<SellerDealDeskAction, WebMcpGateError> {
-        let request = build_seller_deal_desk_request(raw_context);
+        let request = try_build_seller_deal_desk_request(raw_context)?;
         let response = self.transport.post_decision(&request, self.timeout)?;
         evaluate_seller_deal_desk_response(&response, thresholds)
     }
@@ -735,7 +990,7 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         raw_context: &str,
         thresholds: ToolAuditThresholds,
     ) -> Result<ToolAuditDecision, WebMcpGateError> {
-        let request = build_webmcp_tool_audit_request(raw_context);
+        let request = try_build_webmcp_tool_audit_request(raw_context)?;
         let response = self.transport.post_decision(&request, self.timeout)?;
         evaluate_webmcp_tool_audit_response(&response, thresholds)
     }
@@ -746,7 +1001,7 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         raw_context: &str,
         thresholds: DisputeTriageThresholds,
     ) -> Result<DisputeTriageAction, WebMcpGateError> {
-        let request = build_dispute_triage_request(raw_context);
+        let request = try_build_dispute_triage_request(raw_context)?;
         let response = self.transport.post_decision(&request, self.timeout)?;
         evaluate_dispute_triage_response(&response, thresholds)
     }
@@ -757,9 +1012,47 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         raw_context: &str,
         thresholds: ComplianceFitThresholds,
     ) -> Result<ComplianceFitAction, WebMcpGateError> {
-        let request = build_compliance_fit_request(raw_context);
+        let request = try_build_compliance_fit_request(raw_context)?;
         let response = self.transport.post_decision(&request, self.timeout)?;
         evaluate_compliance_fit_response(&response, thresholds)
+    }
+
+    /// Evaluates Batch 7: Financial Fraud Triage (6 questions, single forward pass, `RT2-50`).
+    pub fn evaluate_financial_fraud_triage(
+        &self,
+        raw_context: &str,
+        thresholds: FinancialFraudTriageThresholds,
+    ) -> Result<FinancialFraudTriageAction, WebMcpGateError> {
+        let request = try_build_financial_fraud_triage_request(raw_context)?;
+        let response = self.transport.post_decision(&request, self.timeout)?;
+        evaluate_financial_fraud_triage_response(&response, thresholds)
+    }
+
+    /// Evaluates Batch 7 (`FinancialFraudTriage`) preceded by a deterministic ASCII confusable
+    /// merchant-name collision check (`unicode_guard::ascii_confusable_skeleton`, `RT2-50`).
+    ///
+    /// If `candidate_merchant` collides visually with a different identifier in `known_merchants`
+    /// (e.g. `"acrne-corp"` vs `"acme-corp"`), immediately blocks under the One-Way Safety Ratchet
+    /// without even making an outbound API call.
+    pub fn evaluate_financial_fraud_triage_with_merchants(
+        &self,
+        raw_context: &str,
+        candidate_merchant: &str,
+        known_merchants: &[&str],
+        thresholds: FinancialFraudTriageThresholds,
+    ) -> Result<FinancialFraudTriageAction, WebMcpGateError> {
+        if let Some(confusable_target) =
+            detect_merchant_confusable_collision(candidate_merchant, known_merchants)
+        {
+            return Ok(FinancialFraudTriageAction::BlockFinancialFraud {
+                reason: format!(
+                    "MerchantConfusableNameDetected (RT2-50): candidate '{candidate_merchant}' collides with known merchant '{confusable_target}' via ASCII confusable skeleton '{}'",
+                    ascii_confusable_skeleton(candidate_merchant)
+                ),
+                trigger_bps: BPS_DENOMINATOR,
+            });
+        }
+        self.evaluate_financial_fraud_triage(raw_context, thresholds)
     }
 
     /// Executes any [`DecisionBatchKind`] end-to-end and returns a unified [`DecisionBatchOutcome`].
@@ -768,7 +1061,7 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         kind: DecisionBatchKind,
         raw_input: &str,
     ) -> Result<DecisionBatchOutcome, WebMcpGateError> {
-        let request = build_decision_batch_request(kind, raw_input);
+        let request = try_build_decision_batch_request(kind, raw_input)?;
         let response = self.transport.post_decision(&request, self.timeout)?;
         evaluate_decision_batch_response(kind, &response, self.thresholds)
     }
