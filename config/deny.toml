@@ -1,5 +1,5 @@
-# OWASP-05 (LLM04 / ASI04) Supply-Chain Policy for webmcp-gate
-# Run with: cargo deny --config config/deny.toml check advisories licenses bans sources
+# OWASP-05 (LLM04 / ASI04) Supply-Chain Policy for webmcp-gate (RT2-41)
+# Run with: cargo deny --all-features --locked --config config/deny.toml check advisories bans licenses sources
 
 [advisories]
 version = 2
@@ -10,22 +10,26 @@ version = 2
 allow = [
     "Apache-2.0",
     "MIT",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
     "CC0-1.0",
-    "BSL-1.0",
-    "MPL-2.0",
+    "CDLA-Permissive-2.0",
 ]
-confidence-threshold = 0.8
+confidence-threshold = 0.93
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
+deny = [
+    # RT2-41: Forbid C/OS TLS stacks and unmaintained/heavy runtime crates
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+    { crate = "serde_yaml" },
+    { crate = "tokio" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -42,6 +42,18 @@ export const DEFAULT_MANIFEST_PATH = resolve(
   "webmcp-gate-manifest.json",
 );
 
+/**
+ * Hardcoded root Ed25519 SPKI verifying key for official `plugin/bin/webmcp-gate-manifest.json`
+ * releases (`RT2-16`). Prevents self-signed manifest substitution via untrusted
+ * `manifest.releasePublicKeyPem` fields. Maintainers rotate this constant alongside
+ * the `WEBMCP_GATE_RELEASE_SIGNING_KEY_PEM` CI secret.
+ */
+export const PINNED_RELEASE_PUBLIC_KEY_PEM = [
+  "-----BEGIN PUBLIC KEY-----",
+  "MCowBQYDK2VwAyEAa3IG37BGwS4uVVlSa88vNjjWRExJGFPzLtVKiwO8Eoo=",
+  "-----END PUBLIC KEY-----",
+].join("\n");
+
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
@@ -158,8 +170,11 @@ export function assertNoSymlinkOrWritableAncestors(
     let ancestorStat;
     try {
       ancestorStat = fs.lstatSync(cursor);
-    } catch {
-      continue;
+    } catch (err) {
+      if (err && (err.code === "EACCES" || err.code === "EPERM")) {
+        continue;
+      }
+      throw err;
     }
     // Allow OS-level `/var` or `/tmp` top-level system symlinks on macOS (`preSegments[0]`),
     // while rejecting symlinks on deeper user/workspace directories.
@@ -294,9 +309,36 @@ export function loadAndVerifyReleaseManifest(
     throw new Error(`Malformed binary manifest schema in '${manifestPath}'`);
   }
 
-  const configuredPubKeyPem = String(
-    env.WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM || manifest.releasePublicKeyPem || "",
+  const envPubKeyPem = String(
+    env.WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM || "",
   ).trim();
+  const manifestPubKeyPem = String(manifest.releasePublicKeyPem || "").trim();
+  const isDefaultPluginManifest = resolve(manifestPath) === DEFAULT_MANIFEST_PATH;
+
+  // RT2-16: Pin the authoritative root Ed25519 verifying key for the default plugin manifest
+  // (or whenever WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM is explicitly supplied), preventing an
+  // attacker from self-signing a tampered manifest with an arbitrary embedded public key.
+  let configuredPubKeyPem = "";
+  if (envPubKeyPem.length > 0) {
+    if (manifestPubKeyPem.length > 0 && manifestPubKeyPem !== envPubKeyPem) {
+      throw new Error(
+        "Manifest releasePublicKeyPem does not match pinned WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM trust anchor (RT2-16)",
+      );
+    }
+    configuredPubKeyPem = envPubKeyPem;
+  } else if (isDefaultPluginManifest && PINNED_RELEASE_PUBLIC_KEY_PEM.length > 0) {
+    if (
+      manifestPubKeyPem.length > 0 &&
+      manifestPubKeyPem !== PINNED_RELEASE_PUBLIC_KEY_PEM
+    ) {
+      throw new Error(
+        "Manifest releasePublicKeyPem does not match hardcoded PINNED_RELEASE_PUBLIC_KEY_PEM root trust anchor (RT2-16)",
+      );
+    }
+    configuredPubKeyPem = PINNED_RELEASE_PUBLIC_KEY_PEM;
+  } else {
+    configuredPubKeyPem = manifestPubKeyPem;
+  }
   let signatureB64 = String(manifest.manifestSignatureBase64 || "").trim();
   const detachedSigPath = `${manifestPath}.sig`;
   if (!signatureB64) {
@@ -782,9 +824,25 @@ function runFallbackMcp() {
   });
 }
 
-function buildSanitizedChildEnv(parentEnv) {
-  const cleanEnv = { ...parentEnv };
-  delete cleanEnv.WEBMCP_GATE_BIN;
+const DYNAMIC_LINKER_ENV_RE = /^(?:LD_|DYLD_)/i;
+
+/**
+ * Scrubs dynamic-linker injection variables (`LD_*`, `DYLD_*`), `NODE_OPTIONS`, `IFS`, and
+ * retired `WEBMCP_GATE_BIN` before spawning the verified binary (`RT2-16`).
+ */
+export function buildSanitizedChildEnv(parentEnv) {
+  const cleanEnv = {};
+  for (const [key, value] of Object.entries(parentEnv || {})) {
+    if (
+      key === "WEBMCP_GATE_BIN" ||
+      key === "NODE_OPTIONS" ||
+      key === "IFS" ||
+      DYNAMIC_LINKER_ENV_RE.test(key)
+    ) {
+      continue;
+    }
+    cleanEnv[key] = value;
+  }
   cleanEnv.NoDefaultCurrentDirectoryInExePath = "1";
   return cleanEnv;
 }

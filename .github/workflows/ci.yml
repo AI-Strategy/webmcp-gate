@@ -27,46 +27,51 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust toolchain (rustfmt + clippy + wasm32 targets)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.1 + rustfmt + clippy + wasm32 targets)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
           targets: wasm32-wasip1, wasm32-unknown-unknown
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy across workspace & all targets (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run Clippy across minimal feature matrix (-D warnings)
+      - name: Run Clippy across workspace & all targets/features (--locked -D warnings)
         run: |
-          cargo clippy --no-default-features -p webmcp-gate --all-targets -- -D warnings
-          cargo clippy --no-default-features -p webmcp-gate --features "core-verify,negotiation" --all-targets -- -D warnings
-          cargo clippy --no-default-features -p webmcp-gate --features "core-verify,producer" --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-      - name: Run Rust unit, integration, E2E & security regression tests across workspace
+      - name: Run Clippy across minimal feature matrix (--locked -D warnings)
+        run: |
+          cargo clippy --no-default-features -p webmcp-gate --all-targets --locked -- -D warnings
+          cargo clippy --no-default-features -p webmcp-gate --features "core-verify,negotiation" --all-targets --locked -- -D warnings
+          cargo clippy --no-default-features -p webmcp-gate --features "core-verify,producer" --all-targets --locked -- -D warnings
+
+      - name: Run Rust unit, integration, E2E & security regression tests across workspace (--locked)
         env:
           WEBMCP_REQUIRE_DRIFT_CHECK: "1"
-        run: cargo test --workspace --all-targets
-
-      - name: Verify wasm32 edge verifier targets (wasip1 & unknown-unknown)
         run: |
-          cargo check -p webmcp-gate-wasm --target wasm32-wasip1
-          cargo check -p webmcp-gate-wasm --target wasm32-unknown-unknown
+          cargo test --workspace --all-targets --locked
+          cargo test --workspace --all-targets --all-features --locked
 
-      - name: Run offline Gemini + Chrome 160 WebMCP A2A negotiator demo
-        run: cargo run --example gemini_a2a_negotiator_demo
+      - name: Verify wasm32 edge verifier targets (wasip1 & unknown-unknown, --locked)
+        run: |
+          cargo check -p webmcp-gate-wasm --target wasm32-wasip1 --locked
+          cargo check -p webmcp-gate-wasm --target wasm32-unknown-unknown --locked
+
+      - name: Run offline Gemini + Chrome 160 WebMCP A2A negotiator demo (--locked)
+        run: cargo run --locked --example gemini_a2a_negotiator_demo
 
       - name: Verify zero-bloat crates.io package file list
         run: cargo package --list --allow-dirty
@@ -90,10 +95,10 @@ jobs:
             }
           '
 
-      - name: Build release binary & run deterministic CLI smoke gates
+      - name: Build release binary (--locked) & run deterministic CLI smoke gates
         shell: bash
         run: |
-          cargo build --release -p webmcp-gate
+          cargo build --release --locked -p webmcp-gate
           BIN="target/release/webmcp-gate"
           if [ "${{ runner.os }}" = "Windows" ]; then
             BIN="target/release/webmcp-gate.exe"
@@ -109,42 +114,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.1)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
 
-      - name: Generate Cargo.lock for supply-chain audit
-        run: cargo generate-lockfile
+      - name: Verify committed Cargo.lock is up to date (--locked)
+        run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Audit Cargo.lock against RustSec Advisory DB
-        uses: rustsec/audit-check@v2
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enforce deny.toml (advisories, yanked crates, licenses, sources)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Enforce config/deny.toml (advisories, bans, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          command: check advisories licenses sources
+          arguments: --all-features --locked --config config/deny.toml
+          command: check
+          command-arguments: advisories bans licenses sources
 
   code-coverage:
     name: Rust & Node.js Code Coverage Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust toolchain (llvm-tools-preview)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned 1.100.1 + llvm-tools-preview)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.100.1"
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@efc5cb137f63878147bcf72bd52e4c393936dd94 # cargo-llvm-cov
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Enforce workspace Rust line coverage floor (>= 80%)
+      - name: Enforce workspace Rust line coverage floor (>= 80%, --locked)
         run: |
-          cargo llvm-cov --workspace --all-features --ignore-filename-regex '(tests/|tests\.rs$|benches/|examples/)' --fail-under-lines 80 --summary-only
+          cargo llvm-cov --workspace --all-features --locked --ignore-filename-regex '(tests/|tests\.rs$|benches/|examples/)' --fail-under-lines 80 --summary-only

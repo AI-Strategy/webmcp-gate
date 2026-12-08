@@ -1,7 +1,6 @@
 /target
 /target_lanes
 /.sccache
-Cargo.lock
 *.log
 proofs/.lake/
 proofs/build/
