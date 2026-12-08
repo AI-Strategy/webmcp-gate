@@ -202,6 +202,30 @@ pub fn invoke_live_readonly_cdp_tool(
     validate_projected_tool(tool, policy)?;
     policy.validate_tool_invocation_allowed(tool)?;
 
+    // RT-08: Reject empty or malformed pinned schema_jcs_blake3 before opening any CDP connection.
+    let expected_digest =
+        crate::types::CanonicalHex64::parse(&tool.schema_jcs_blake3).map_err(|_| {
+            WebMcpGateError::ToolRugPullDetected {
+                origin: tool.origin.clone(),
+                tool_name: tool.name.clone(),
+                expected_digest: if tool.schema_jcs_blake3.is_empty() {
+                    "<missing_pinned_schema_jcs_blake3>".to_string()
+                } else {
+                    tool.schema_jcs_blake3.clone()
+                },
+                actual_digest: "<unpinned_invocation_rejected>".to_string(),
+            }
+        })?;
+    let local_computed = tool.compute_schema_jcs_blake3()?;
+    if local_computed != expected_digest.as_str() {
+        return Err(WebMcpGateError::ToolRugPullDetected {
+            origin: tool.origin.clone(),
+            tool_name: tool.name.clone(),
+            expected_digest: expected_digest.as_str().to_string(),
+            actual_digest: local_computed,
+        });
+    }
+
     let ep = resolve_active_page_cdp_endpoint(policy, Some(&tool.origin), DEFAULT_CDP_TIMEOUT)?;
     let mut client = LoopbackCdpClient::connect(&ep, DEFAULT_CDP_TIMEOUT)?;
     let exec =
@@ -214,11 +238,12 @@ pub fn invoke_live_readonly_cdp_tool(
     let raw_output = serde_json::to_string(&exec.result)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
+    // RT-08: Unconditionally enforce untrusted spotlighting (`true`) on live browser outputs.
     let sanitized = sanitize_and_scrub_tool_output_with_policy(
         &tool.origin,
         &tool.name,
         &raw_output,
-        tool.annotations.untrusted_content_hint,
+        true,
         SpotlightingMode::XmlDelimiter,
         policy,
     )?;
@@ -284,11 +309,12 @@ pub fn invoke_pinned_readonly_cdp_tool(
     let raw_output = serde_json::to_string(&projected_value)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
+    // RT-08: Unconditionally enforce untrusted spotlighting (`true`) on live browser outputs.
     let sanitized = sanitize_and_scrub_tool_output_with_policy(
         &pinned_tool.origin,
         &pinned_tool.name,
         &raw_output,
-        pinned_tool.annotations.untrusted_content_hint,
+        true,
         SpotlightingMode::XmlDelimiter,
         policy,
     )?;

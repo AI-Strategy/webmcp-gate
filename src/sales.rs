@@ -2747,7 +2747,7 @@ mod tests {
         sales_policy: SalesGatePolicy,
     }
 
-    fn setup_actors(allow_hnp: bool, hnp_ceiling: u64) -> TestActors {
+    fn setup_actors(allow_hnp: bool, hnp_ceiling: u64) -> Result<TestActors, WebMcpGateError> {
         let seed = [0x37_u8; 32];
         let buyer = Ed25519Identity::derive_scoped("webmcp-gate.ap2.test", "buyer-01", &seed);
         let merchant =
@@ -2773,31 +2773,27 @@ mod tests {
         };
         sales_policy.bind_buyer_identity(
             &buyer,
-            CompanyId::parse("tenant_acme_corp").expect("valid company_id"),
-            BTreeSet::from(
-                [PrincipalId::parse("buyer_sales_agent").expect("valid buyer_agent_id")],
-            ),
+            CompanyId::parse("tenant_acme_corp")?,
+            BTreeSet::from([PrincipalId::parse("buyer_sales_agent")?]),
         );
         sales_policy.bind_merchant_identity(
             &merchant,
-            PrincipalId::parse("merchant_cloud_01").expect("valid merchant_id"),
-            BTreeSet::from([
-                CanonicalOrigin::parse("https://seller.example.com").expect("valid origin")
-            ]),
+            PrincipalId::parse("merchant_cloud_01")?,
+            BTreeSet::from([CanonicalOrigin::parse("https://seller.example.com")?]),
         );
         sales_policy.bind_hitl_surface_identity(
             &hitl_surface,
-            BTreeSet::from([CompanyId::parse("tenant_acme_corp").expect("valid company_id")]),
+            BTreeSet::from([CompanyId::parse("tenant_acme_corp")?]),
         );
 
-        TestActors {
+        Ok(TestActors {
             buyer,
             merchant,
             hitl_surface,
             gate,
             webmcp_policy,
             sales_policy,
-        }
+        })
     }
 
     struct TripletSpec<'a> {
@@ -2917,7 +2913,7 @@ mod tests {
     #[test]
     fn hp_flow_pauses_without_ticket_and_settles_with_valid_hitl_ticket()
     -> Result<(), WebMcpGateError> {
-        let actors = setup_actors(false, 0);
+        let actors = setup_actors(false, 0)?;
         let mut ledger = IdempotencyLedger::new();
         let (intent, cart, payment, ticket) = build_signed_triplet(
             &actors,
@@ -3001,7 +2997,7 @@ mod tests {
     fn bounded_hnp_settles_autonomously_while_hnp_budget_overflow_escalates_to_pause_for_hitl()
     -> Result<(), WebMcpGateError> {
         // Policy allows autonomous HNP up to $250.00 (25_000 minor units).
-        let actors = setup_actors(true, 25_000);
+        let actors = setup_actors(true, 25_000)?;
         let mut ledger = IdempotencyLedger::new();
 
         // 1. Bounded HNP ($197.50 <= $250.00 ceiling) settles with hitl_ticket = None!
@@ -3114,7 +3110,7 @@ mod tests {
 
     #[test]
     fn rejects_cart_price_tampering_and_stale_state_version() -> Result<(), WebMcpGateError> {
-        let actors = setup_actors(true, 50_000);
+        let actors = setup_actors(true, 50_000)?;
         let mut ledger = IdempotencyLedger::new();
         let (intent, cart, payment, _) = build_signed_triplet(
             &actors,
@@ -3228,7 +3224,7 @@ mod tests {
         assert!(validate_tokenized_instrument_ref("tok_ap2_visa_9f8a7b6c").is_ok());
         assert!(validate_tokenized_instrument_ref("pm_usdc_base_a1b2c3d4").is_ok());
 
-        let mut actors = setup_actors(true, 50_000);
+        let mut actors = setup_actors(true, 50_000)?;
         actors
             .webmcp_policy
             .forbidden_callers
@@ -3335,7 +3331,7 @@ mod tests {
     #[test]
     fn enforces_idempotency_conflict_on_mutated_retry_and_spent_nonce()
     -> Result<(), WebMcpGateError> {
-        let actors = setup_actors(true, 50_000);
+        let actors = setup_actors(true, 50_000)?;
         let mut ledger = IdempotencyLedger::new();
 
         let (intent1, cart1, payment1, _) = build_signed_triplet(
@@ -3535,7 +3531,7 @@ mod tests {
     #[test]
     fn enforces_checked_overflow_merchant_category_expiry_ucp_lock_and_worm_receipt_chain()
     -> Result<(), WebMcpGateError> {
-        let actors = setup_actors(true, 50_000);
+        let actors = setup_actors(true, 50_000)?;
         let mut ledger = IdempotencyLedger::new();
         let (intent, cart, payment, ticket) = build_signed_triplet(
             &actors,
@@ -3748,7 +3744,7 @@ mod tests {
     #[test]
     fn rt02_rt04_rt24_rt30_enforces_principal_key_binding_kid_parity_single_spend_deal_and_typ()
     -> Result<(), WebMcpGateError> {
-        let actors = setup_actors(true, 50_000);
+        let actors = setup_actors(true, 50_000)?;
         let mut ledger = IdempotencyLedger::new();
         let (intent, mut cart, mut payment, _) = build_signed_triplet(
             &actors,

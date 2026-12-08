@@ -380,7 +380,7 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
     let sales_policy = build_sim_sales_policy(&ids, "industrial-seller", &seller_origin, false, 0)?;
     let mut ledger = IdempotencyLedger::new();
     let mut x402_replay_ledger = X402ReplayLedger::new();
-    let rep_ledger = ReputationLedger::new();
+    let rep_ledger = ReputationLedger::new().with_trusted_gate_identity(&ids.gate_signer)?;
     let rep_policy = ReputationTrustPolicy::default();
     let mut worm_log = CheckpointedMerkleWormLog::new(seller_origin.clone());
     let mut a2a_store = A2aTaskStore::new();
@@ -1664,7 +1664,7 @@ give_get_max_net_days_for_high_discount: 15\n";
 
     let buyer_id = "buyer-procurement-agent";
     let seller_id = "industrial-seller";
-    let mut rep_ledger = ReputationLedger::new();
+    let mut rep_ledger = ReputationLedger::new().with_trusted_gate_identity(&ids.gate_signer)?;
 
     rep_ledger.register_agent(AgentPrincipalBinding {
         agent_id: buyer_id.to_string(),
@@ -2392,23 +2392,25 @@ give_get_max_net_days_for_high_discount: 15\n";
         && seller_after_transfer.score
             == KyaVerificationTier::VerifiedEnterpriseKyb.base_prior_score();
 
-    // Rug-pulling Seller slashed (-45) & quarantined immediately -> BlockSeller.
+    // Rug-pulling Seller slashed via gate-signed SignedSecuritySlash & quarantined immediately (score = 0) -> BlockSeller.
     let evidence_hash = jcs_sha256_hex(&json!({
         "event": "ToolRugPullDetected",
         "seller": seller_id,
         "epoch": new_epoch,
     }))?;
-    rep_ledger.record_security_incident_slash(
+    rep_ledger.record_gate_signed_security_slash(
+        "slash-sim4-rug-pull-1",
         seller_id,
         ReputationTag::SecurityViolationRugPull,
         &evidence_hash,
         SIM_NOW_UNIX + 300,
+        &ids.gate_signer,
     )?;
     let seller_slashed = rep_ledger.compute_score_breakdown(seller_id);
     let seller_post_slash_decision =
         trust_policy.evaluate_seller_for_buyer(seller_id, true, &rep_ledger)?;
     let rug_pull_quarantined = seller_slashed.quarantined
-        && seller_slashed.score <= 15
+        && seller_slashed.score == 0
         && matches!(
             seller_post_slash_decision,
             SellerTrustDecision::BlockSeller { .. }
@@ -2419,7 +2421,7 @@ give_get_max_net_days_for_high_discount: 15\n";
         actor: "adversary->reputation-ledger".to_string(),
         action: "flag_3node_wash_ring_isolate_erc8004_epoch_and_quarantine_rug_pull".to_string(),
         passed: wash_ring_caught && epoch_isolated && rug_pull_quarantined,
-        detail: "Flagged 3-node circular wash-trading Sybil ring, isolated legacy trust on ERC-8004 owner epoch bump (100 -> 60), and slashed (-45) & quarantined rug-pulling Seller (score 15, BlockSeller).".to_string(),
+        detail: "Flagged 3-node circular wash-trading Sybil ring, isolated legacy trust on ERC-8004 owner epoch bump (100 -> 60), and gate-slashed & quarantined rug-pulling Seller (score 0, BlockSeller).".to_string(),
         evidence: json!({
             "washTradingRingBreakdown": ring_alpha_breakdown,
             "sellerAfterEpochTransfer": seller_after_transfer,

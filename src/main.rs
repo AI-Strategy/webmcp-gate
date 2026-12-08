@@ -455,6 +455,9 @@ impl McpSessionState {
 
         let negotiation_profiles = load_negotiation_profiles_from_env()?;
         let mut reputation_ledger = ReputationLedger::new();
+        for (kid, vk) in &trusted_gate_verifying_keys {
+            reputation_ledger.register_trusted_gate_key(kid.clone(), *vk)?;
+        }
         let mut trusted_counterparty_verifying_keys = BTreeMap::new();
 
         if let Some(os_kya) = std::env::var_os("WEBMCP_GATE_KYA_BINDINGS_JSON") {
@@ -2980,11 +2983,15 @@ mod tests {
         // 1. Verify MCP tool schemas purged `tool` from `webmcp_invoke_readonly_tool` (`RT-08`)
         //    and purged BATNA/governance fields from `webmcp_negotiate_brief`/`validate_move` (`RT-03`).
         let list = build_mcp_tools_list();
-        let tools = list["tools"].as_array().expect("tools array");
+        let tools = list["tools"]
+            .as_array()
+            .ok_or_else(|| WebMcpGateError::InvalidJson("missing tools array".to_string()))?;
         let readonly_schema = tools
             .iter()
             .find(|t| t["name"] == "webmcp_invoke_readonly_tool")
-            .expect("readonly tool");
+            .ok_or_else(|| {
+                WebMcpGateError::InvalidJson("missing webmcp_invoke_readonly_tool".to_string())
+            })?;
         assert!(
             readonly_schema["inputSchema"]["properties"]
                 .get("tool")
@@ -2992,7 +2999,7 @@ mod tests {
         );
         let req_fields: Vec<&str> = readonly_schema["inputSchema"]["required"]
             .as_array()
-            .expect("required array")
+            .ok_or_else(|| WebMcpGateError::InvalidJson("missing required array".to_string()))?
             .iter()
             .filter_map(Value::as_str)
             .collect();
@@ -3010,7 +3017,9 @@ mod tests {
             let schema = tools
                 .iter()
                 .find(|t| t["name"] == neg_tool)
-                .expect("neg tool");
+                .ok_or_else(|| {
+                    WebMcpGateError::InvalidJson(format!("missing {neg_tool} schema"))
+                })?;
             for purged in PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS {
                 assert!(
                     schema["inputSchema"]["properties"].get(*purged).is_none(),

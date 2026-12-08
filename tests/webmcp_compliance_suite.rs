@@ -331,23 +331,15 @@ fn native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense() -> Result<(
             .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
         drop(s1);
 
-        // Connection 2: WebSocket /devtools/page/page-1 for native WebMCP discovery
-        let (mut s2, _) = listener
-            .accept()
-            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-        let _ws_req = read_http_request_head(&mut s2)?;
-        s2.write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n",
-        )
-        .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-        let enable_cmd: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s2)?)
-            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
-        assert_eq!(
-            enable_cmd.get("method").and_then(Value::as_str),
-            Some("WebMCP.enable")
-        );
-        let enable_id = enable_cmd.get("id").and_then(Value::as_u64).unwrap_or(1);
-        // Push WebMCP.toolsAdded event containing both a clean read-only tool and a debugging tool.
+        let frame_tree_result = json!({
+            "frameTree": {
+                "frame": {
+                    "id": "frame-main",
+                    "url": "https://store.example.com/catalog",
+                    "securityOrigin": "https://store.example.com"
+                }
+            }
+        });
         let tools_event = json!({
             "method": "WebMCP.toolsAdded",
             "params": {
@@ -394,10 +386,39 @@ fn native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense() -> Result<(
                 ]
             }
         });
+
+        // Connection 2: WebSocket /devtools/page/page-1 for native WebMCP discovery
+        let (mut s2, _) = listener
+            .accept()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let _ws_req = read_http_request_head(&mut s2)?;
+        s2.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n",
+        )
+        .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let enable_cmd: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s2)?)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            enable_cmd.get("method").and_then(Value::as_str),
+            Some("WebMCP.enable")
+        );
+        let enable_id = enable_cmd.get("id").and_then(Value::as_u64).unwrap_or(1);
+        // Push WebMCP.toolsAdded event containing both a clean read-only tool and a debugging tool.
         write_server_ws_text_frame(&mut s2, &tools_event.to_string())?;
         write_server_ws_text_frame(
             &mut s2,
             &json!({ "id": enable_id, "result": {} }).to_string(),
+        )?;
+        let ft_cmd2: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s2)?)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            ft_cmd2.get("method").and_then(Value::as_str),
+            Some("Page.getFrameTree")
+        );
+        let ft_id2 = ft_cmd2.get("id").and_then(Value::as_u64).unwrap_or(2);
+        write_server_ws_text_frame(
+            &mut s2,
+            &json!({ "id": ft_id2, "result": frame_tree_result }).to_string(),
         )?;
         drop(s2);
 
@@ -410,7 +431,7 @@ fn native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense() -> Result<(
             .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
         drop(s3);
 
-        // Connection 4: WebSocket /devtools/page/page-1 for WebMCP.invokeTool
+        // Connection 4: WebSocket /devtools/page/page-1 for pre-invoke live re-verification (`RT-08`) + WebMCP.invokeTool
         let (mut s4, _) = listener
             .accept()
             .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
@@ -419,6 +440,30 @@ fn native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense() -> Result<(
             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n",
         )
         .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let enable_cmd4: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s4)?)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            enable_cmd4.get("method").and_then(Value::as_str),
+            Some("WebMCP.enable")
+        );
+        let enable_id4 = enable_cmd4.get("id").and_then(Value::as_u64).unwrap_or(1);
+        write_server_ws_text_frame(&mut s4, &tools_event.to_string())?;
+        write_server_ws_text_frame(
+            &mut s4,
+            &json!({ "id": enable_id4, "result": {} }).to_string(),
+        )?;
+        let ft_cmd4: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s4)?)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(
+            ft_cmd4.get("method").and_then(Value::as_str),
+            Some("Page.getFrameTree")
+        );
+        let ft_id4 = ft_cmd4.get("id").and_then(Value::as_u64).unwrap_or(2);
+        write_server_ws_text_frame(
+            &mut s4,
+            &json!({ "id": ft_id4, "result": frame_tree_result }).to_string(),
+        )?;
+
         let invoke_cmd: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s4)?)
             .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         assert_eq!(

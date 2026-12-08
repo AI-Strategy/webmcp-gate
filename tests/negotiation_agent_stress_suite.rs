@@ -25,9 +25,9 @@
 //! 7. **Arithmetic Overflow & Extreme Boundaries** (`u64::MAX` / `u32::MAX` / `u16::MAX` / `0` edges).
 //! 8. **8-Thread x 100-Session Concurrent Throughput & Determinism Stress** (800 concurrent sessions).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
 
@@ -41,8 +41,8 @@ use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, DoaApprovalTier, GeminiAdvisorMove,
     GiveGetRule, GrossMarginFloor, MAX_NEGOTIATION_RATIONALE_CHARS, MultiAttributeUtilityModel,
     NegotiationAction, NegotiationArbiter, NegotiationDecision, NegotiationParameterVector,
-    NegotiationRole, NegotiationSession, SalesGovernancePolicy, VolumeDiscountTier,
-    compile_accepted_proposal_to_cart_mandate, concession_cap_for_round,
+    NegotiationRole, NegotiationSession, SalesGovernancePolicy, SpentDealLedger,
+    VolumeDiscountTier, compile_accepted_proposal_to_cart_mandate, concession_cap_for_round,
     sanitize_inbound_counterparty_rationale, scan_outbound_for_reservation_leakage,
 };
 use webmcp_gate::policy::WebMcpGatePolicy;
@@ -52,6 +52,7 @@ use webmcp_gate::sales::{
     VCT_PAYMENT_MANDATE_V1, verify_ap2_checkout_gate,
 };
 use webmcp_gate::sanitizer::FORBIDDEN_INJECTION_PATTERNS;
+use webmcp_gate::types::{CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec, PrincipalId};
 
 const BASE_NOW_UNIX: u64 = 1_798_500_000;
 const STRESS_SEED: &[u8] = b"webmcp-gate-v0.3.0-negotiation-agent-stress-suite-seed";
@@ -76,6 +77,8 @@ fn make_base_policy(
     SalesGovernancePolicy {
         policy_id: policy_id.to_string(),
         policy_jcs_blake3: String::new(),
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        allowed_skus: BTreeMap::new(),
         list_unit_price_minor: list_unit_minor,
         gross_margin_floor: GrossMarginFloor {
             unit_cost_basis_minor: cost_basis_minor,
@@ -401,6 +404,8 @@ fn stress_monte_carlo_parameter_sweep_500_negotiations() -> Result<(), WebMcpGat
 
                     let buyer_batna = BatnaEnvelope {
                         role: NegotiationRole::Buyer,
+                        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                        pinned_sku: None,
                         buyer_max_total_minor: Some(buyer_max_total),
                         seller_min_unit_price_minor: None,
                         min_utility_bps: min_u,
@@ -412,6 +417,8 @@ fn stress_monte_carlo_parameter_sweep_500_negotiations() -> Result<(), WebMcpGat
                     };
                     let seller_batna = BatnaEnvelope {
                         role: NegotiationRole::Seller,
+                        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                        pinned_sku: None,
                         buyer_max_total_minor: None,
                         seller_min_unit_price_minor: Some(s_min_unit),
                         min_utility_bps: min_u,
@@ -548,9 +555,12 @@ fn stress_monte_carlo_parameter_sweep_500_negotiations() -> Result<(), WebMcpGat
         serde_json::to_string(&regime_stats).unwrap_or_default()
     );
 
-    let out_path = Path::new("target/negotiation_stress_mc500.json");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"));
+    let out_path = target_dir.join("negotiation_stress_mc500.json");
     let _ = fs::write(
-        out_path,
+        &out_path,
         serde_json::to_string_pretty(&json!({
             "totalSessions": total_sessions,
             "totalProposals": total_proposals,
@@ -578,6 +588,8 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
 
     let seller_batna = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(8_600), // max 14% discount
         min_utility_bps: 4_500,
@@ -815,6 +827,8 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
     )?;
     let batna_1 = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(8_500),
         min_utility_bps: 4_000,
@@ -860,6 +874,8 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
     )?;
     let batna_40 = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(8_000),
         min_utility_bps: 4_000,
@@ -1017,6 +1033,8 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
     let gg_pol = gg_pol.with_computed_digest()?;
     let seller_batna = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(7_000),
         min_utility_bps: 3_000,
@@ -1055,6 +1073,8 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
     //    so it must fail-safe to RejectWalkaway rather than emitting an invalid move!
     let buyer_batna = BatnaEnvelope {
         role: NegotiationRole::Buyer,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: Some(60_000),
         seller_min_unit_price_minor: None,
         min_utility_bps: 3_000,
@@ -1148,6 +1168,8 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
 fn stress_outbound_dlp_and_red_team_evasion_probes() -> Result<(), WebMcpGateError> {
     let batna = BatnaEnvelope {
         role: NegotiationRole::Buyer,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: Some(96_050),      // $960.50
         seller_min_unit_price_minor: Some(8_400), // $84.00
         min_utility_bps: 4_000,
@@ -1364,6 +1386,8 @@ fn stress_cryptographic_chain_replay_expiry_and_cart_compilation() -> Result<(),
     )?;
     let seller_batna = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(8_500),
         min_utility_bps: 3_500,
@@ -1464,18 +1488,23 @@ fn stress_cryptographic_chain_replay_expiry_and_cart_compilation() -> Result<(),
 
     // 7. Compile non-Accept proposal MUST fail; compile valid Accept -> full AP2 checkout gate settlement!
     let dummy_intent_hash = jcs_sha256_hex(&json!({"intent": "crypto"}))?;
+    let mut bad_spent_deals = SpentDealLedger::new();
     assert!(
         compile_accepted_proposal_to_cart_mandate(
+            &prop1,
             &prop1, // action == Offer, not Accept
+            &policy.policy_jcs_blake3,
             &dummy_intent_hash,
             "cart-bad",
             "q-bad",
             "seller-agent",
             "https://seller.stress.example",
             1,
+            BASE_NOW_UNIX + 5,
             BASE_NOW_UNIX + 1_800,
             &seller_key,
             &buyer_key,
+            &mut bad_spent_deals,
         )
         .is_err()
     );
@@ -1506,17 +1535,22 @@ fn stress_cryptographic_chain_replay_expiry_and_cart_compilation() -> Result<(),
         detached_jws: String::new(),
     };
     let intent_hash = intent.sign_with(&buyer_key)?;
+    let mut spent_deals = SpentDealLedger::new();
     let cart = compile_accepted_proposal_to_cart_mandate(
+        &prop1,
         &accept_prop,
+        &policy.policy_jcs_blake3,
         &intent_hash,
         "cart-crypto-1",
         "quote-crypto-1",
         "seller-agent",
         "https://seller.stress.example",
         1,
+        BASE_NOW_UNIX + 10,
         BASE_NOW_UNIX + 1_800,
         &seller_key,
         &buyer_key,
+        &mut spent_deals,
     )?;
     let checkout_hash = cart.compute_checkout_hash_sha256()?;
     let tx_id = cart.transaction_id()?;
@@ -1566,9 +1600,17 @@ fn stress_cryptographic_chain_replay_expiry_and_cart_compilation() -> Result<(),
         allow_autonomous_hnp: false,
         ..SalesGatePolicy::default()
     };
-    sales_pol.register_buyer_identity(&buyer_key);
-    sales_pol.register_merchant_identity(&seller_key);
-    sales_pol.register_hitl_surface_identity(&hitl_key);
+    sales_pol.bind_buyer_identity(
+        &buyer_key,
+        CompanyId::parse("acme-co")?,
+        BTreeSet::from([PrincipalId::parse("buyer-agent")?]),
+    );
+    sales_pol.bind_merchant_identity(
+        &seller_key,
+        PrincipalId::parse("seller-agent")?,
+        BTreeSet::from([CanonicalOrigin::parse("https://seller.stress.example")?]),
+    );
+    sales_pol.bind_hitl_surface_identity(&hitl_key, BTreeSet::from([CompanyId::parse("acme-co")?]));
     let mut idem = IdempotencyLedger::new();
 
     let settled = verify_ap2_checkout_gate(
@@ -1712,6 +1754,8 @@ fn stress_concurrent_multithreaded_throughput_800_sessions() -> Result<(), WebMc
                     )?;
                     let buyer_batna = BatnaEnvelope {
                         role: NegotiationRole::Buyer,
+                        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                        pinned_sku: None,
                         buyer_max_total_minor: Some(94_000),
                         seller_min_unit_price_minor: None,
                         min_utility_bps: 3_500,
@@ -1723,6 +1767,8 @@ fn stress_concurrent_multithreaded_throughput_800_sessions() -> Result<(), WebMc
                     };
                     let seller_batna = BatnaEnvelope {
                         role: NegotiationRole::Seller,
+                        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                        pinned_sku: None,
                         buyer_max_total_minor: None,
                         seller_min_unit_price_minor: Some(8_600),
                         min_utility_bps: 3_500,

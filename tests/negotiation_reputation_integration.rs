@@ -7,15 +7,16 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use webmcp_gate::a2a::TaskState;
-use webmcp_gate::attestation::{Ed25519Identity, SignedAuditReceipt};
+use webmcp_gate::attestation::{Ed25519Identity, SignedAuditReceipt, base64url_encode};
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::jcs::jcs_sha256_hex;
 use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, DoaApprovalTier, GeminiAdvisorMove,
     GiveGetRule, MultiAttributeUtilityModel, NegotiationAction, NegotiationArbiter,
     NegotiationDecision, NegotiationParameterVector, NegotiationRole, NegotiationSession,
-    SalesGovernancePolicy, SemanticRiskAssessment, SemanticRiskClassifier, VolumeDiscountTier,
-    compile_accepted_proposal_to_cart_mandate, scan_outbound_for_reservation_leakage,
+    PinnedSkuCatalogEntry, SalesGovernancePolicy, SemanticRiskAssessment, SemanticRiskClassifier,
+    SpentDealLedger, VolumeDiscountTier, compile_accepted_proposal_to_cart_mandate,
+    scan_outbound_for_reservation_leakage,
 };
 use webmcp_gate::policy::WebMcpGatePolicy;
 use webmcp_gate::reputation::{
@@ -29,6 +30,9 @@ use webmcp_gate::sales::{
     VCT_INTENT_MANDATE_V1, VCT_PAYMENT_MANDATE_V1, verify_ap2_checkout_gate,
 };
 use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_simulation};
+use webmcp_gate::types::{
+    CanonicalHex64, CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec, PrincipalId,
+};
 use webmcp_gate::yaml_safe::parse_governance_yaml_rules;
 
 const NOW_UNIX: u64 = 1_798_000_000;
@@ -53,32 +57,54 @@ fn make_verified_receipt(
         "amountMinor": amount_minor,
         "currency": currency,
     }))?;
-    let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
-        "integration_settlement",
+    let canonical_tx_id = base64url_encode(&CanonicalHex64::parse(&checkout_hash)?.to_bytes());
+    let intent_hash = jcs_sha256_hex(&json!({ "intent": tx_id }))?;
+    let payment_hash = jcs_sha256_hex(&json!({ "payment": tx_id }))?;
+    let merchant_origin = "https://seller.integration.example";
+    let buyer_company = format!("{buyer_id}-co");
+    let idem_key = format!("idem-{tx_id}");
+    let audit_payload = SalesSettlementReceipt::build_canonical_audit_payload(
+        &canonical_tx_id,
+        &intent_hash,
+        &checkout_hash,
+        &payment_hash,
+        None,
+        merchant_id,
+        merchant_origin,
         buyer_id,
-        "https://seller.integration.example",
+        &buyer_company,
+        1,
+        amount_minor,
+        currency,
+        SalesPaymentRail::AchWireB2b,
+        &idem_key,
+    );
+    let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
+        "invoke_gated_sales_tool",
+        buyer_id,
+        merchant_origin,
         Some("complete_checkout"),
         false,
         true,
-        &json!({ "txId": tx_id, "checkoutHashSha256": checkout_hash }),
+        &audit_payload,
         None,
         gate_signer,
     )?;
     Ok(SalesSettlementReceipt {
-        transaction_id: tx_id.to_string(),
-        intent_hash_sha256: jcs_sha256_hex(&json!({ "intent": tx_id }))?,
+        transaction_id: canonical_tx_id,
+        intent_hash_sha256: intent_hash,
         checkout_hash_sha256: checkout_hash,
-        payment_hash_sha256: jcs_sha256_hex(&json!({ "payment": tx_id }))?,
+        payment_hash_sha256: payment_hash,
         hitl_ticket_hash_sha256: None,
         merchant_id: merchant_id.to_string(),
-        merchant_origin: "https://seller.integration.example".to_string(),
+        merchant_origin: merchant_origin.to_string(),
         buyer_agent_id: buyer_id.to_string(),
-        buyer_company_id: format!("{buyer_id}-co"),
+        buyer_company_id: buyer_company,
         state_version: 1,
         total_amount_minor: amount_minor,
         currency: currency.to_string(),
         payment_rail: SalesPaymentRail::AchWireB2b,
-        idempotency_key: format!("idem-{tx_id}"),
+        idempotency_key: idem_key,
         human_present: false,
         audit_receipt,
     })
@@ -162,15 +188,27 @@ give_get_max_net_days_for_high_discount: 20\n";
         required_max_net_days: Some(25),
         required_min_warranty_months: None,
     });
+    gov_policy.allowed_skus.insert(
+        "SKU-NODE-1".to_string(),
+        PinnedSkuCatalogEntry {
+            sku: "SKU-NODE-1".to_string(),
+            item_name: "Rack Node".to_string(),
+            category: "hardware".to_string(),
+            list_unit_price_minor: 10_000,
+        },
+    );
     let gov_policy = gov_policy.with_computed_digest()?;
 
     let buyer_key = derive_id("neg-int", "buyer");
     let seller_key = derive_id("neg-int", "seller");
     let hitl_key = derive_id("neg-int", "hitl");
     let gate_key = derive_id("neg-int", "gate");
+    let usd_spec = CurrencySpec::from_code(CurrencyCode::USD);
 
     let buyer_batna = BatnaEnvelope {
         role: NegotiationRole::Buyer,
+        currency_spec: usd_spec,
+        pinned_sku: Some("SKU-NODE-1".to_string()),
         buyer_max_total_minor: Some(96_000),
         seller_min_unit_price_minor: None,
         min_utility_bps: 4_000,
@@ -182,6 +220,8 @@ give_get_max_net_days_for_high_discount: 20\n";
     };
     let seller_batna = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: usd_spec,
+        pinned_sku: Some("SKU-NODE-1".to_string()),
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(8_000),
         min_utility_bps: 4_000,
@@ -283,8 +323,10 @@ give_get_max_net_days_for_high_discount: 20\n";
     ));
 
     // 4. Multi-round Gemini-style negotiation converging to Accept.
-    let mut b_sess = NegotiationSession::new("neg-int-001", "buyer-agent", 600);
-    let mut s_sess = NegotiationSession::new("neg-int-001", "seller-agent", 600);
+    let mut b_sess = NegotiationSession::new("neg-int-001", "buyer-agent", 600)
+        .with_pinned_contract("SKU-NODE-1", usd_spec);
+    let mut s_sess = NegotiationSession::new("neg-int-001", "seller-agent", 600)
+        .with_pinned_contract("SKU-NODE-1", usd_spec);
     let b_open = NegotiationParameterVector::compute_checked(
         "SKU-NODE-1",
         "Rack Node",
@@ -313,6 +355,7 @@ give_get_max_net_days_for_high_discount: 20\n";
     )?;
 
     let mut latest = None;
+    let mut parent_before_accept = None;
     let mut accepted = None;
     for turn in 0..6u32 {
         let now = NOW_UNIX + u64::from(turn) * 15;
@@ -327,6 +370,7 @@ give_get_max_net_days_for_high_discount: 20\n";
                 b_sess.record_proposal(&p, true)?;
                 s_sess.record_proposal(&p, false)?;
                 if p.action == NegotiationAction::Accept {
+                    parent_before_accept = latest.take();
                     accepted = Some(p);
                     break;
                 }
@@ -344,6 +388,7 @@ give_get_max_net_days_for_high_discount: 20\n";
                 s_sess.record_proposal(&p, true)?;
                 b_sess.record_proposal(&p, false)?;
                 if p.action == NegotiationAction::Accept {
+                    parent_before_accept = latest.take();
                     accepted = Some(p);
                     break;
                 }
@@ -351,6 +396,11 @@ give_get_max_net_days_for_high_discount: 20\n";
             }
         }
     }
+    let parent_prop = parent_before_accept.ok_or_else(|| WebMcpGateError::NegotiationDeadlock {
+        negotiation_id: "neg-int-001".to_string(),
+        round: b_sess.current_round,
+        reason: "expected parent offer before Accept".to_string(),
+    })?;
     let accepted_prop = accepted.ok_or_else(|| WebMcpGateError::NegotiationDeadlock {
         negotiation_id: "neg-int-001".to_string(),
         round: b_sess.current_round,
@@ -376,17 +426,22 @@ give_get_max_net_days_for_high_discount: 20\n";
         detached_jws: String::new(),
     };
     let intent_hash = intent.sign_with(&buyer_key)?;
+    let mut spent_deals = SpentDealLedger::new();
     let cart = compile_accepted_proposal_to_cart_mandate(
+        &parent_prop,
         &accepted_prop,
+        &gov_policy.policy_jcs_blake3,
         &intent_hash,
         "cart-int-001",
         "quote-int-001",
         "seller-agent",
         seller_origin,
         1,
+        NOW_UNIX + 90,
         NOW_UNIX + 1_800,
         &seller_key,
         &buyer_key,
+        &mut spent_deals,
     )?;
     let checkout_hash = cart.compute_checkout_hash_sha256()?;
     let tx_id = cart.transaction_id()?;
@@ -438,9 +493,18 @@ give_get_max_net_days_for_high_discount: 20\n";
         hnp_spend_ceiling_minor: 500_000,
         ..SalesGatePolicy::default()
     };
-    sales_policy.register_buyer_identity(&buyer_key);
-    sales_policy.register_merchant_identity(&seller_key);
-    sales_policy.register_hitl_surface_identity(&hitl_key);
+    sales_policy.bind_buyer_identity(
+        &buyer_key,
+        CompanyId::parse("acme-co")?,
+        BTreeSet::from([PrincipalId::parse("buyer-agent")?]),
+    );
+    sales_policy.bind_merchant_identity(
+        &seller_key,
+        PrincipalId::parse("seller-agent")?,
+        BTreeSet::from([CanonicalOrigin::parse(seller_origin)?]),
+    );
+    sales_policy
+        .bind_hitl_surface_identity(&hitl_key, BTreeSet::from([CompanyId::parse("acme-co")?]));
     let mut idem = IdempotencyLedger::new();
 
     let settled = verify_ap2_checkout_gate(
@@ -473,7 +537,7 @@ give_get_max_net_days_for_high_discount: 20\n";
     };
 
     // 6. Register Buyer & Seller in ReputationLedger and record receipt-backed attestation.
-    let mut ledger = ReputationLedger::new();
+    let mut ledger = ReputationLedger::new().with_trusted_gate_identity(&gate_key)?;
     ledger.register_agent(AgentPrincipalBinding {
         agent_id: "buyer-agent".to_string(),
         verifying_key_hex: hex::encode(buyer_key.verifying_key_bytes()),
@@ -535,7 +599,7 @@ fn reputation_anti_sybil_wash_trading_epoch_isolation_quarantine_and_revocation(
 -> Result<(), WebMcpGateError> {
     let gate = derive_id("rep-adv", "gate");
     let trust_policy = ReputationTrustPolicy::default();
-    let mut ledger = ReputationLedger::new();
+    let mut ledger = ReputationLedger::new().with_trusted_gate_identity(&gate)?;
 
     // Verify exact pairwise anti-Sybil diminishing weights (100/50/25/10/0).
     assert_eq!(pairwise_sybil_weight_pct(1), 100);
@@ -674,12 +738,15 @@ fn reputation_anti_sybil_wash_trading_epoch_isolation_quarantine_and_revocation(
     ));
 
     // 3. Rug-pull slash persists across ERC-8004 ownership transfer (cannot launder quarantine!),
-    //    and kill-switch revocation immediately fails closed with AgentKeyRevoked.
-    ledger.record_security_incident_slash(
+    //    forces score == 0 (`RT-29` unconditional slash zero dominance), and kill-switch revocation
+    //    immediately fails closed with AgentKeyRevoked.
+    ledger.record_gate_signed_security_slash(
+        "slash-target-seller-1",
         "target-seller",
         ReputationTag::SecurityViolationRugPull,
         &jcs_sha256_hex(&json!({ "rugPull": "target-seller" }))?,
         NOW_UNIX + 90,
+        &gate,
     )?;
     let rotated = derive_id("rep-adv", "target-seller-new-owner");
     let epoch2 = ledger.transfer_principal_owner(
@@ -690,7 +757,7 @@ fn reputation_anti_sybil_wash_trading_epoch_isolation_quarantine_and_revocation(
     assert_eq!(epoch2, 2);
     let post_transfer = ledger.compute_score_breakdown("target-seller");
     assert!(post_transfer.quarantined);
-    assert_eq!(post_transfer.score, 5); // 50 prior - 45 rug pull = 5, legacy +18 isolated!
+    assert_eq!(post_transfer.score, 0);
     assert!(matches!(
         trust_policy.evaluate_seller_for_buyer("target-seller", false, &ledger)?,
         SellerTrustDecision::BlockSeller { .. }

@@ -1,25 +1,32 @@
 //! End-to-end integration tests for Google A2A v1.0, UCP/AP2 cryptographic mandates,
 //! WORM Ed25519 receipt chains, `x402` v1/v2 settlement, and all 3 reusable commerce simulations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
 use webmcp_gate::a2a::{
-    A2aTaskStore, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE, EXT_UCP_REFERENCE_2026, EXT_X402_V2,
-    TaskState, build_seller_sales_agent_card, handle_a2a_jsonrpc, negotiate_a2a_extensions,
+    A2aExecutionContext, A2aTaskStore, AuthenticatedCaller, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE,
+    EXT_UCP_REFERENCE_2026, EXT_X402_V2, TaskState, VerifiedA2aAuthProof,
+    build_seller_sales_agent_card, handle_a2a_jsonrpc, handle_a2a_jsonrpc_with_context,
+    negotiate_a2a_extensions,
 };
-use webmcp_gate::attestation::{Ed25519Identity, verify_worm_receipt_chain};
+use webmcp_gate::attestation::{
+    CheckpointedMerkleWormLog, Ed25519Identity, verify_worm_receipt_chain,
+};
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::canonical_a2a_seller_tool_surface;
 use webmcp_gate::policy::WebMcpGatePolicy;
+use webmcp_gate::reputation::{ReputationLedger, ReputationTrustPolicy};
 use webmcp_gate::sales::{
     Ap2CheckoutGateInput, CartMandate, HitlApprovalTicket, IdempotencyLedger, IntentMandate,
     PaymentMandate, SalesGateOutcome, SalesGatePolicy, SalesLineItem, SalesPaymentRail,
     VCT_CART_MANDATE_V1, VCT_INTENT_MANDATE_V1, VCT_PAYMENT_MANDATE_V1, X402Challenge,
-    X402PaymentProof, X402ProtocolVersion, X402SettlementReceipt, verify_ap2_checkout_gate,
+    X402PaymentProof, X402ProtocolVersion, X402ReplayLedger, X402SettlementReceipt,
+    verify_ap2_checkout_gate,
 };
 use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_simulation};
+use webmcp_gate::types::{CanonicalOrigin, CompanyId, PrincipalId};
 
 const NOW_UNIX: u64 = 1_795_000_000;
 
@@ -79,7 +86,160 @@ fn all_three_reusable_commerce_simulations_pass_individually_and_together()
 #[test]
 fn a2a_v1_jsonrpc_hitl_pause_resume_completed_and_terminal_immutability()
 -> Result<(), WebMcpGateError> {
+    let (buyer, merchant, hitl_surface, gate_signer) = derive_test_keys("a2a-hitl-rpc");
+    let seller_origin = "https://seller.integration.example";
+    let seller_endpoint = "https://seller.integration.example/a2a/v1/rpc";
+    let seller_tools = canonical_a2a_seller_tool_surface(seller_origin);
+    let card = build_seller_sales_agent_card(
+        "Integration Seller",
+        seller_origin,
+        seller_endpoint,
+        true,
+        false,
+        &seller_tools,
+    );
+    let ext_header = format!("{EXT_UCP_REFERENCE_2026}, {EXT_UCP_AP2_MANDATE}, {EXT_AP2_A2A_V1}");
+    let webmcp_policy = WebMcpGatePolicy {
+        cdp_endpoint_url: "ws://127.0.0.1:9222/devtools/page/1".to_string(),
+        allowed_https_domains: BTreeSet::from(["seller.integration.example".to_string()]),
+        enable_ap2_gated_sales: true,
+        read_only_only_mvp: false,
+        ..WebMcpGatePolicy::default()
+    };
+    let mut sales_policy = SalesGatePolicy {
+        enable_ap2_gated_sales: true,
+        require_security_locked_ucp: true,
+        allow_autonomous_hnp: false,
+        hnp_spend_ceiling_minor: 0,
+        ..SalesGatePolicy::default()
+    };
+    sales_policy.bind_buyer_identity(
+        &buyer,
+        CompanyId::parse("acme-co")?,
+        BTreeSet::from([PrincipalId::parse("buyer-agent")?]),
+    );
+    sales_policy.bind_merchant_identity(
+        &merchant,
+        PrincipalId::parse("integration-merchant")?,
+        BTreeSet::from([CanonicalOrigin::parse(seller_origin)?]),
+    );
+    sales_policy.bind_hitl_surface_identity(
+        &hitl_surface,
+        BTreeSet::from([CompanyId::parse("acme-co")?]),
+    );
+
+    let mut intent = IntentMandate {
+        vct: VCT_INTENT_MANDATE_V1.to_string(),
+        mandate_id: "intent-a2a-hitl-1".to_string(),
+        buyer_agent_id: "buyer-agent".to_string(),
+        buyer_company_id: "acme-co".to_string(),
+        allowed_merchants: BTreeSet::from(["integration-merchant".to_string()]),
+        max_amount_minor: 50_000,
+        currency: "USD".to_string(),
+        allowed_categories: BTreeSet::from(["hardware".to_string()]),
+        human_present: true,
+        issued_at_unix: NOW_UNIX - 30,
+        expires_at_unix: NOW_UNIX + 3_600,
+        nonce: "nonce-a2a-hitl-1".to_string(),
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    let intent_hash = intent.sign_with(&buyer)?;
+
+    let mut cart = CartMandate {
+        vct: VCT_CART_MANDATE_V1.to_string(),
+        cart_id: "cart-a2a-hitl-1".to_string(),
+        quote_id: "quote-a2a-hitl-1".to_string(),
+        intent_hash_sha256: intent_hash.clone(),
+        merchant_id: "integration-merchant".to_string(),
+        merchant_origin: seller_origin.to_string(),
+        state_version: 1,
+        line_items: vec![SalesLineItem {
+            sku: "SKU-A2A-1".to_string(),
+            name: "Edge Gateway".to_string(),
+            category: "hardware".to_string(),
+            quantity: 1,
+            unit_price_minor: 15_000,
+            subtotal_minor: 15_000,
+        }],
+        discount_minor: 0,
+        tax_minor: 0,
+        total_amount_minor: 15_000,
+        currency: "USD".to_string(),
+        expires_at_unix: NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
+        merchant_kid: String::new(),
+        merchant_authorization_jws: String::new(),
+        buyer_kid: String::new(),
+        buyer_confirmation_jws: String::new(),
+    };
+    let checkout_hash = cart.sign_dual(&merchant, &buyer)?;
+
+    let mut payment = PaymentMandate {
+        vct: VCT_PAYMENT_MANDATE_V1.to_string(),
+        mandate_id: "pay-a2a-hitl-1".to_string(),
+        transaction_id: cart.transaction_id()?,
+        checkout_hash_sha256: checkout_hash.clone(),
+        intent_hash_sha256: intent_hash,
+        payee_merchant_id: "integration-merchant".to_string(),
+        payment_amount_minor: 15_000,
+        currency: "USD".to_string(),
+        payment_rail: SalesPaymentRail::CardNetworkAp2,
+        payment_instrument_ref: "tok_ap2_acme_card_01".to_string(),
+        human_present: true,
+        hitl_ticket_hash: None,
+        idempotency_key: "idem-a2a-hitl-1".to_string(),
+        issued_at_unix: NOW_UNIX - 10,
+        expires_at_unix: NOW_UNIX + 1_800,
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    payment.sign_with(&buyer)?;
+
     let mut store = A2aTaskStore::new();
+    let mut idem_ledger = IdempotencyLedger::new();
+    let mut x402_ledger = X402ReplayLedger::new();
+    let rep_ledger = ReputationLedger::new().with_trusted_gate_identity(&gate_signer)?;
+    let rep_policy = ReputationTrustPolicy::default();
+    let mut worm_log = CheckpointedMerkleWormLog::new(seller_origin);
+    let projected_map: BTreeMap<_, _> = seller_tools
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    let auth_caller = AuthenticatedCaller {
+        caller_id: PrincipalId::parse("buyer-agent")?,
+        company_id: CompanyId::parse("acme-co")?,
+        auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+            signer_kid: buyer.kid().to_string(),
+        },
+    };
+
+    // 0. RT-01 negative check: context-free forged `hitlApproved: true` MUST fail closed (`rejected`).
+    let mut forged_store = A2aTaskStore::new();
+    let forged_resp = handle_a2a_jsonrpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "parts": [{
+                        "kind": "data",
+                        "data": { "action": "sales.checkout.complete", "hitlApproved": true }
+                    }]
+                }
+            }
+        }),
+        &mut forged_store,
+    );
+    assert_eq!(
+        forged_resp
+            .pointer("/result/status/state")
+            .and_then(Value::as_str),
+        Some("rejected")
+    );
 
     // 1. Consequential checkout pauses deterministically at input-required with challenge artifact.
     let send_req = json!({
@@ -87,22 +247,39 @@ fn a2a_v1_jsonrpc_hitl_pause_resume_completed_and_terminal_immutability()
         "id": 101,
         "method": "message/send",
         "params": {
+            "metadata": { "action": "complete_checkout" },
             "message": {
                 "role": "user",
                 "parts": [{
                     "kind": "data",
                     "data": {
-                        "action": "sales.checkout.complete",
-                        "merchantOrigin": "https://seller.integration.example",
-                        "checkoutHashSha256": "a".repeat(64),
-                        "stateVersion": 1,
-                        "humanPresent": true
+                        "intentMandate": intent,
+                        "cartMandate": cart,
+                        "paymentMandate": payment,
+                        "expectedStateVersion": 1
                     }
                 }]
             }
         }
     });
-    let pause_resp = handle_a2a_jsonrpc(&send_req, &mut store);
+    let pause_resp = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(&ext_header),
+            caller: Some(auth_caller.clone()),
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem_ledger,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep_ledger,
+            reputation_policy: &rep_policy,
+            worm_log: &mut worm_log,
+            gate_signer: &gate_signer,
+            projected_tools: &projected_map,
+            now_unix: NOW_UNIX,
+        };
+        handle_a2a_jsonrpc_with_context(&send_req, &mut store, &mut ctx)
+    };
     assert_eq!(
         pause_resp
             .pointer("/result/status/state")
@@ -123,15 +300,33 @@ fn a2a_v1_jsonrpc_hitl_pause_resume_completed_and_terminal_immutability()
     assert!(!context_id.is_empty());
 
     // 2. tasks/get reports paused state and challenge artifact.
-    let get_resp = handle_a2a_jsonrpc(
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 102,
-            "method": "tasks/get",
-            "params": { "id": task_id }
-        }),
-        &mut store,
-    );
+    let get_resp = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(&ext_header),
+            caller: Some(auth_caller.clone()),
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem_ledger,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep_ledger,
+            reputation_policy: &rep_policy,
+            worm_log: &mut worm_log,
+            gate_signer: &gate_signer,
+            projected_tools: &projected_map,
+            now_unix: NOW_UNIX,
+        };
+        handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tasks/get",
+                "params": { "id": task_id }
+            }),
+            &mut store,
+            &mut ctx,
+        )
+    };
     assert_eq!(
         get_resp
             .pointer("/result/status/state")
@@ -144,48 +339,104 @@ fn a2a_v1_jsonrpc_hitl_pause_resume_completed_and_terminal_immutability()
         .map_or(0, Vec::len);
     assert!(artifacts >= 1);
 
-    // 3. Resume with matching taskId + contextId + hitlApprovalTicket -> completed.
-    let resume_resp = handle_a2a_jsonrpc(
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 103,
-            "method": "message/send",
-            "params": {
-                "taskId": task_id,
-                "message": {
-                    "role": "user",
+    // 3. Resume with matching taskId + contextId + Ed25519-signed HitlApprovalTicket -> completed.
+    let mut hitl_ticket = HitlApprovalTicket {
+        ticket_id: "hitl-1".to_string(),
+        checkout_hash_sha256: checkout_hash,
+        state_version: 1,
+        merchant_origin: seller_origin.to_string(),
+        tool_name: "complete_checkout".to_string(),
+        approver_id: "cfo@acme-co.example".to_string(),
+        issued_at_unix: NOW_UNIX - 5,
+        expires_at_unix: NOW_UNIX + 300,
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    let ticket_hash = hitl_ticket.sign_with(&hitl_surface)?;
+    payment.hitl_ticket_hash = Some(ticket_hash);
+    payment.sign_with(&buyer)?;
+
+    let resume_resp = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(&ext_header),
+            caller: Some(auth_caller.clone()),
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem_ledger,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep_ledger,
+            reputation_policy: &rep_policy,
+            worm_log: &mut worm_log,
+            gate_signer: &gate_signer,
+            projected_tools: &projected_map,
+            now_unix: NOW_UNIX,
+        };
+        handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "message/send",
+                "params": {
                     "taskId": task_id,
-                    "contextId": context_id,
-                    "parts": [{
-                        "kind": "data",
-                        "data": {
-                            "action": "sales.checkout.complete",
-                            "hitlApprovalTicket": { "ticketId": "hitl-1" },
-                            "paymentMandate": { "mandateId": "pm-1" }
-                        }
-                    }]
+                    "metadata": { "action": "complete_checkout" },
+                    "message": {
+                        "role": "user",
+                        "taskId": task_id,
+                        "contextId": context_id,
+                        "parts": [{
+                            "kind": "data",
+                            "data": {
+                                "intentMandate": intent,
+                                "cartMandate": cart,
+                                "paymentMandate": payment,
+                                "hitlApprovalTicket": hitl_ticket,
+                                "expectedStateVersion": 1
+                            }
+                        }]
+                    }
                 }
-            }
-        }),
-        &mut store,
-    );
+            }),
+            &mut store,
+            &mut ctx,
+        )
+    };
     assert_eq!(
         resume_resp
             .pointer("/result/status/state")
             .and_then(Value::as_str),
         Some("completed")
     );
+    assert_eq!(worm_log.len(), 1);
 
     // 4. Terminal immutability: cancel or second message on completed task fails closed.
-    let cancel_after_done = handle_a2a_jsonrpc(
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 104,
-            "method": "tasks/cancel",
-            "params": { "id": task_id }
-        }),
-        &mut store,
-    );
+    let cancel_after_done = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(&ext_header),
+            caller: Some(auth_caller),
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem_ledger,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep_ledger,
+            reputation_policy: &rep_policy,
+            worm_log: &mut worm_log,
+            gate_signer: &gate_signer,
+            projected_tools: &projected_map,
+            now_unix: NOW_UNIX,
+        };
+        handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tasks/cancel",
+                "params": { "id": task_id }
+            }),
+            &mut store,
+            &mut ctx,
+        )
+    };
     assert!(cancel_after_done.get("error").is_some());
     Ok(())
 }
@@ -247,9 +498,20 @@ fn worm_ed25519_receipt_chain_verifies_multi_settlement_and_rejects_tamper()
         hnp_spend_ceiling_minor: 50_000,
         ..SalesGatePolicy::default()
     };
-    sales_policy.register_buyer_identity(&buyer);
-    sales_policy.register_merchant_identity(&merchant);
-    sales_policy.register_hitl_surface_identity(&hitl_surface);
+    sales_policy.bind_buyer_identity(
+        &buyer,
+        CompanyId::parse("acme-co")?,
+        BTreeSet::from([PrincipalId::parse("buyer-agent")?]),
+    );
+    sales_policy.bind_merchant_identity(
+        &merchant,
+        PrincipalId::parse("worm-merchant")?,
+        BTreeSet::from([CanonicalOrigin::parse(origin)?]),
+    );
+    sales_policy.bind_hitl_surface_identity(
+        &hitl_surface,
+        BTreeSet::from([CompanyId::parse("acme-co")?]),
+    );
     let mut ledger = IdempotencyLedger::new();
 
     let mut receipts = Vec::new();
@@ -295,6 +557,8 @@ fn worm_ed25519_receipt_chain_verifies_multi_settlement_and_rejects_tamper()
             total_amount_minor: idx * 2_500,
             currency: "USD".to_string(),
             expires_at_unix: NOW_UNIX + 1_800,
+            accepted_proposal_hash_sha256: None,
+            negotiated_terms: None,
             merchant_kid: String::new(),
             merchant_authorization_jws: String::new(),
             buyer_kid: String::new(),
@@ -443,9 +707,20 @@ fn rejects_raw_pan_tampered_cart_wrong_hitl_origin_and_spoofing() -> Result<(), 
         hnp_spend_ceiling_minor: 0,
         ..SalesGatePolicy::default()
     };
-    sales_policy.register_buyer_identity(&buyer);
-    sales_policy.register_merchant_identity(&merchant);
-    sales_policy.register_hitl_surface_identity(&hitl_surface);
+    sales_policy.bind_buyer_identity(
+        &buyer,
+        CompanyId::parse("acme-co")?,
+        BTreeSet::from([PrincipalId::parse("buyer-agent")?]),
+    );
+    sales_policy.bind_merchant_identity(
+        &merchant,
+        PrincipalId::parse("strict-merchant")?,
+        BTreeSet::from([CanonicalOrigin::parse(origin)?]),
+    );
+    sales_policy.bind_hitl_surface_identity(
+        &hitl_surface,
+        BTreeSet::from([CompanyId::parse("acme-co")?]),
+    );
     let mut ledger = IdempotencyLedger::new();
 
     let mut intent = IntentMandate {
@@ -487,6 +762,8 @@ fn rejects_raw_pan_tampered_cart_wrong_hitl_origin_and_spoofing() -> Result<(), 
         total_amount_minor: 10_000,
         currency: "USD".to_string(),
         expires_at_unix: NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
         merchant_kid: String::new(),
         merchant_authorization_jws: String::new(),
         buyer_kid: String::new(),

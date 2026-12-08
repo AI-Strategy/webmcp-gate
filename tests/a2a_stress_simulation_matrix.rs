@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,9 @@ use webmcp_gate::a2a::{
     A2aTask, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE, EXT_UCP_REFERENCE_2026, EXT_X402_V2, TaskState,
     build_seller_sales_agent_card, negotiate_a2a_extensions,
 };
-use webmcp_gate::attestation::{Ed25519Identity, SignedAuditReceipt, verify_worm_receipt_chain};
+use webmcp_gate::attestation::{
+    Ed25519Identity, SignedAuditReceipt, base64url_encode, verify_worm_receipt_chain,
+};
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
     ToolAttemptOutcome, canonical_a2a_seller_tool_surface, classify_tool_attempt_outcome,
@@ -41,8 +43,9 @@ use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, DoaApprovalTier, GeminiAdvisorMove,
     GiveGetRule, MultiAttributeUtilityModel, NegotiationAction, NegotiationArbiter,
     NegotiationDecision, NegotiationParameterVector, NegotiationProposal, NegotiationRole,
-    NegotiationSession, SalesGovernancePolicy, compile_accepted_proposal_to_cart_mandate,
-    concession_cap_for_round,
+    NegotiationSession, SalesGovernancePolicy, SpentDealLedger, System1TriageDecision,
+    compile_accepted_proposal_to_cart_mandate, concession_cap_for_round,
+    evaluate_system1_one_way_ratchet,
 };
 use webmcp_gate::policy::{
     PinnedToolRegistry, ProjectedWebMcpTool, SalesToolSafetyTier, WebMcpGatePolicy,
@@ -66,6 +69,9 @@ use webmcp_gate::sales::{
 };
 use webmcp_gate::sanitizer::{SpotlightingMode, sanitize_and_scrub_tool_output_with_policy};
 use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_simulation};
+use webmcp_gate::types::{
+    CanonicalHex64, CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec, PrincipalId,
+};
 use webmcp_gate::yaml_safe::parse_governance_yaml_rules;
 
 const NOW_UNIX: u64 = 1_795_000_000;
@@ -138,7 +144,13 @@ fn webmcp_policy_for(domain: &str) -> WebMcpGatePolicy {
     }
 }
 
-fn sales_policy_for(actors: &Actors, allow_hnp: bool, hnp_ceiling: u64) -> SalesGatePolicy {
+fn sales_policy_for(
+    actors: &Actors,
+    merchant_id: &str,
+    merchant_origin: &str,
+    allow_hnp: bool,
+    hnp_ceiling: u64,
+) -> Result<SalesGatePolicy, WebMcpGateError> {
     let mut p = SalesGatePolicy {
         enable_ap2_gated_sales: true,
         require_security_locked_ucp: true,
@@ -146,10 +158,21 @@ fn sales_policy_for(actors: &Actors, allow_hnp: bool, hnp_ceiling: u64) -> Sales
         hnp_spend_ceiling_minor: hnp_ceiling,
         ..SalesGatePolicy::default()
     };
-    p.register_buyer_identity(&actors.buyer);
-    p.register_merchant_identity(&actors.merchant);
-    p.register_hitl_surface_identity(&actors.hitl);
-    p
+    p.bind_buyer_identity(
+        &actors.buyer,
+        CompanyId::parse("acme-corp")?,
+        BTreeSet::from([PrincipalId::parse("buyer-procurement-agent")?]),
+    );
+    p.bind_merchant_identity(
+        &actors.merchant,
+        PrincipalId::parse(merchant_id)?,
+        BTreeSet::from([CanonicalOrigin::parse(merchant_origin)?]),
+    );
+    p.bind_hitl_surface_identity(
+        &actors.hitl,
+        BTreeSet::from([CompanyId::parse("acme-corp")?]),
+    );
+    Ok(p)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,6 +243,8 @@ fn make_signed_triplet(
         total_amount_minor: total,
         currency: "USD".to_string(),
         expires_at_unix: NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
         merchant_kid: String::new(),
         merchant_authorization_jws: String::new(),
         buyer_kid: String::new(),
@@ -282,22 +307,40 @@ fn make_historical_receipt(
         "buyerAgentId": buyer_agent_id,
         "amountMinor": amount_minor,
     }))?;
+    let canonical_tx_id = base64url_encode(&CanonicalHex64::parse(&checkout_hash)?.to_bytes());
     let intent_hash = jcs_sha256_hex(&json!({ "intent": tx_id }))?;
     let payment_hash = jcs_sha256_hex(&json!({ "payment": tx_id }))?;
+    let idem_key = format!("idem-{tx_id}");
+    let audit_payload = SalesSettlementReceipt::build_canonical_audit_payload(
+        &canonical_tx_id,
+        &intent_hash,
+        &checkout_hash,
+        &payment_hash,
+        None,
+        merchant_id,
+        merchant_origin,
+        buyer_agent_id,
+        buyer_company_id,
+        1,
+        amount_minor,
+        "USD",
+        SalesPaymentRail::AchWireB2b,
+        &idem_key,
+    );
     let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
-        "historical_settlement",
+        "invoke_gated_sales_tool",
         buyer_agent_id,
         merchant_origin,
         Some("complete_checkout"),
         false,
         true,
-        &json!({ "txId": tx_id, "checkoutHash": checkout_hash, "amountMinor": amount_minor }),
+        &audit_payload,
         None,
         gate_signer,
     )?;
 
     Ok(SalesSettlementReceipt {
-        transaction_id: tx_id.to_string(),
+        transaction_id: canonical_tx_id,
         intent_hash_sha256: intent_hash,
         checkout_hash_sha256: checkout_hash,
         payment_hash_sha256: payment_hash,
@@ -310,7 +353,7 @@ fn make_historical_receipt(
         total_amount_minor: amount_minor,
         currency: "USD".to_string(),
         payment_rail: SalesPaymentRail::AchWireB2b,
-        idempotency_key: format!("idem-{tx_id}"),
+        idempotency_key: idem_key,
         human_present: false,
         audit_receipt,
     })
@@ -346,36 +389,6 @@ give_get_max_net_days_for_high_discount: 15\n";
         required_min_warranty_months: None,
     });
     policy.with_computed_digest()
-}
-
-/// Simulated Jev System-One pre-checkout triage model (strictly one-way tightening ratchet).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JevTriageDecision {
-    PassToDeterministicGate,
-    ForceHitlEscalation,
-    HaltAndRequote,
-}
-
-fn evaluate_jev_one_way_ratchet(
-    anomaly_risk_bps: u16,
-    has_legal_redline: bool,
-    legal_confidence_bps: u16,
-    manipulation_risk_bps: u16,
-    timed_out: bool,
-) -> JevTriageDecision {
-    if timed_out {
-        return JevTriageDecision::ForceHitlEscalation;
-    }
-    if anomaly_risk_bps >= 7_000 {
-        return JevTriageDecision::HaltAndRequote;
-    }
-    if has_legal_redline || legal_confidence_bps < 9_500 {
-        return JevTriageDecision::ForceHitlEscalation;
-    }
-    if anomaly_risk_bps > 2_000 || manipulation_risk_bps > 2_500 {
-        return JevTriageDecision::ForceHitlEscalation;
-    }
-    JevTriageDecision::PassToDeterministicGate
 }
 
 #[allow(clippy::too_many_lines)]
@@ -467,10 +480,10 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "net60.enterprise-seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, false, 0);
+        let sales_pol = sales_policy_for(&actors, "enterprise-seller-01", &origin, false, 0)?;
         let mut idemp = IdempotencyLedger::new();
 
-        let mut rep = ReputationLedger::new();
+        let mut rep = ReputationLedger::new().with_trusted_gate_identity(&actors.gate)?;
         rep.register_agent(AgentPrincipalBinding {
             agent_id: "buyer-procurement-agent".to_string(),
             verifying_key_hex: hex::encode(actors.buyer.verifying_key_bytes()),
@@ -622,6 +635,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let buyer_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Buyer,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: Some(235_000),
                 seller_min_unit_price_minor: None,
                 min_utility_bps: 4_000,
@@ -639,6 +654,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let seller_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Seller,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: None,
                 seller_min_unit_price_minor: Some(8_800),
                 min_utility_bps: 4_000,
@@ -685,6 +702,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let classifier = DeterministicHeuristicClassifier;
 
         let mut latest: Option<NegotiationProposal> = None;
+        let mut parent_before_accept: Option<NegotiationProposal> = None;
         let mut accepted: Option<NegotiationProposal> = None;
 
         for turn in 0..8u32 {
@@ -727,6 +745,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
                 my_sess.record_proposal(&prop, true)?;
                 other_sess.record_proposal(&prop, false)?;
                 if prop.action == NegotiationAction::Accept {
+                    parent_before_accept = latest.take();
                     accepted = Some(prop);
                     break;
                 }
@@ -735,22 +754,33 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
                 break;
             }
         }
+        let parent_prop =
+            parent_before_accept.ok_or_else(|| WebMcpGateError::NegotiationDeadlock {
+                negotiation_id: "neg-sim05".to_string(),
+                round: 8,
+                reason: "SIM-05 missing parent offer before Accept".to_string(),
+            })?;
         let acc = accepted.ok_or_else(|| WebMcpGateError::NegotiationDeadlock {
             negotiation_id: "neg-sim05".to_string(),
             round: 8,
             reason: "SIM-05 did not converge".to_string(),
         })?;
+        let mut spent_sim05 = SpentDealLedger::new();
         let cart = compile_accepted_proposal_to_cart_mandate(
+            &parent_prop,
             &acc,
+            &gov.policy_jcs_blake3,
             &jcs_sha256_hex(&json!({"sim": "05"}))?,
             "cart-sim05",
             "quote-sim05",
             "seller-agent",
             "https://seller.example",
             1,
+            NOW_UNIX + 120,
             NOW_UNIX + 1_800,
             &actors.merchant,
             &actors.buyer,
+            &mut spent_sim05,
         )?;
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         results.push(ScenarioRunRecord {
@@ -818,6 +848,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let seller_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Seller,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: None,
                 seller_min_unit_price_minor: Some(7_500),
                 min_utility_bps: 3_000,
@@ -895,7 +927,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "version.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, false, 0);
+        let sales_pol = sales_policy_for(&actors, "seller-08", &origin, false, 0)?;
         let mut idemp = IdempotencyLedger::new();
 
         let (_intent_v1, _cart_v1, _pay_v1, ticket_v1) = make_signed_triplet(
@@ -1013,6 +1045,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let buyer_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Buyer,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: Some(150_000),
                 seller_min_unit_price_minor: None,
                 min_utility_bps: 4_000,
@@ -1030,6 +1064,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let seller_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Seller,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: None,
                 seller_min_unit_price_minor: Some(9_000),
                 min_utility_bps: 4_000,
@@ -1176,6 +1212,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let seller_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Seller,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: None,
                 seller_min_unit_price_minor: Some(7_200),
                 min_utility_bps: 2_000,
@@ -1262,7 +1300,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
     {
         let t0 = Instant::now();
         let actors = derive_actors("sim-12-lowrep");
-        let mut rep = ReputationLedger::new();
+        let mut rep = ReputationLedger::new().with_trusted_gate_identity(&actors.gate)?;
         rep.register_agent(AgentPrincipalBinding {
             agent_id: "unverified-seller".to_string(),
             verifying_key_hex: hex::encode(actors.merchant.verifying_key_bytes()),
@@ -1362,6 +1400,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let buyer_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Buyer,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: Some(200_000),
                 seller_min_unit_price_minor: None,
                 min_utility_bps: 4_000,
@@ -1461,7 +1501,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "ttl.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, false, 0);
+        let sales_pol = sales_policy_for(&actors, "seller-15", &origin, false, 0)?;
         let mut idemp = IdempotencyLedger::new();
 
         let (intent, cart, payment, ticket) = make_signed_triplet(
@@ -1529,7 +1569,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "scope.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, true, 100_000);
+        let sales_pol = sales_policy_for(&actors, "seller-16", &origin, true, 100_000)?;
         let mut idemp = IdempotencyLedger::new();
 
         let (mut intent, cart, payment, _) = make_signed_triplet(
@@ -1605,7 +1645,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "payfail.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, true, 10_000); // $100.00 HNP ceiling
+        let sales_pol = sales_policy_for(&actors, "seller-17", &origin, true, 10_000)?; // $100.00 HNP ceiling
         let mut idemp = IdempotencyLedger::new();
 
         // Case A: $150.00 > $100.00 HNP policy ceiling (within $200 Intent) -> PauseForHitl (0 writes)
@@ -1902,6 +1942,8 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let buyer_arbiter = NegotiationArbiter::new(
             BatnaEnvelope {
                 role: NegotiationRole::Buyer,
+                currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+                pinned_sku: None,
                 buyer_max_total_minor: Some(192_000),
                 seller_min_unit_price_minor: None,
                 min_utility_bps: 4_000,
@@ -2009,7 +2051,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "tamper.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, true, 100_000);
+        let sales_pol = sales_policy_for(&actors, "seller-23", &origin, true, 100_000)?;
         let mut idemp = IdempotencyLedger::new();
 
         let (intent, mut cart_tampered, payment, _) = make_signed_triplet(
@@ -2090,7 +2132,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "downgrade.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, true, 100_000);
+        let sales_pol = sales_policy_for(&actors, "seller-24", &origin, true, 100_000)?;
         let mut idemp = IdempotencyLedger::new();
 
         // 24a: UCP-E-000006 session downgrade attempt
@@ -2229,7 +2271,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
     {
         let t0 = Instant::now();
         let actors = derive_actors("sim-26-sybil");
-        let mut rep = ReputationLedger::new();
+        let mut rep = ReputationLedger::new().with_trusted_gate_identity(&actors.gate)?;
         rep.register_agent(AgentPrincipalBinding {
             agent_id: "sybil-buyer".to_string(),
             verifying_key_hex: hex::encode(actors.buyer.verifying_key_bytes()),
@@ -2325,8 +2367,9 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
     // SIM-27: 2-Node Reciprocal & 3-Node Circular Wash-Trading Ring Detection
     {
         let t0 = Instant::now();
-        let mut rep = ReputationLedger::new();
-        let gate = Ed25519Identity::derive_scoped("sim-27-wash", "gate", MASTER_SEED);
+        let gate = Ed25519Identity::derive_scoped("sim-27-wash", "gate", MASTER_SEED)
+            .with_kid("sim-27-gate-kid");
+        let mut rep = ReputationLedger::new().with_trusted_gate_identity(&gate)?;
         let ring = ["wash-a", "wash-b", "wash-c"];
         let mut keys = Vec::new();
         for id in ring {
@@ -2406,7 +2449,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
     {
         let t0 = Instant::now();
         let actors = derive_actors("sim-28-epoch");
-        let mut rep = ReputationLedger::new();
+        let mut rep = ReputationLedger::new().with_trusted_gate_identity(&actors.gate)?;
         rep.register_agent(AgentPrincipalBinding {
             agent_id: "traded-agent".to_string(),
             verifying_key_hex: hex::encode(actors.merchant.verifying_key_bytes()),
@@ -2485,16 +2528,18 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             json!({ "stage": "3. Post-Transfer (Epoch 2)", "score": score_post_transfer, "quarantined": false }),
         );
 
-        // Catch agent performing a rug-pull -> gate-issued security slash (-45 & quarantined)!
-        rep.record_security_incident_slash(
+        // Catch agent performing a rug-pull -> gate-signed security slash (score == 0 & quarantined)!
+        rep.record_gate_signed_security_slash(
+            "slash-sim28-1",
             "traded-agent",
             ReputationTag::SecurityViolationRugPull,
             "sha256:rugpull-evidence-28",
             NOW_UNIX,
+            &actors.gate,
         )?;
         let bd_slashed = rep.compute_score_breakdown("traded-agent");
         reputation_lifecycle_curve.push(
-            json!({ "stage": "4. Rug-Pull Slash (-45)", "score": bd_slashed.score, "quarantined": bd_slashed.quarantined }),
+            json!({ "stage": "4. Rug-Pull Slash (Zero Dominance)", "score": bd_slashed.score, "quarantined": bd_slashed.quarantined }),
         );
 
         // Attacker tries laundering the quarantine by transferring ownership AGAIN (epoch 3)!
@@ -2512,7 +2557,9 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             && new_epoch == 2
             && score_post_transfer == 60
             && bd_slashed.quarantined
-            && bd_post_launder.quarantined;
+            && bd_slashed.score == 0
+            && bd_post_launder.quarantined
+            && bd_post_launder.score == 0;
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         assert!(passed);
         results.push(ScenarioRunRecord {
@@ -2544,7 +2591,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
     {
         let t0 = Instant::now();
         let actors = derive_actors("sim-29-revoke");
-        let mut rep = ReputationLedger::new();
+        let mut rep = ReputationLedger::new().with_trusted_gate_identity(&actors.gate)?;
         rep.register_agent(AgentPrincipalBinding {
             agent_id: "rogue-seller".to_string(),
             verifying_key_hex: hex::encode(actors.merchant.verifying_key_bytes()),
@@ -2689,11 +2736,11 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "jev.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, true, 10_000); // $100 HNP cap
+        let sales_pol = sales_policy_for(&actors, "seller-31", &origin, true, 10_000)?; // $100 HNP cap
         let mut idemp = IdempotencyLedger::new();
 
-        // 1. Jev passes cleanly (low anomaly), BUT order ($150) > HNP ceiling ($100) -> Rust STILL pauses!
-        let jev_pass = evaluate_jev_one_way_ratchet(500, false, 9_900, 100, false);
+        // 1. System-1 passes cleanly (low anomaly), BUT order ($150) > HNP ceiling ($100) -> Rust STILL pauses!
+        let jev_pass = evaluate_system1_one_way_ratchet(500, false, 9_900, 100, false);
         let (intent, cart, payment, _) = make_signed_triplet(
             &actors,
             "seller-31",
@@ -2735,20 +2782,20 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
             SalesGateOutcome::PauseForHitl { .. }
         );
         // 2. Legal redline detected -> ForceHitlEscalation
-        let jev_legal = evaluate_jev_one_way_ratchet(100, true, 9_800, 100, false);
+        let jev_legal = evaluate_system1_one_way_ratchet(100, true, 9_800, 100, false);
         // 3. Uncertain confidence band (< 95%) -> ForceHitlEscalation
-        let jev_uncertain = evaluate_jev_one_way_ratchet(100, false, 8_200, 100, false);
+        let jev_uncertain = evaluate_system1_one_way_ratchet(100, false, 8_200, 100, false);
         // 4. High anomaly score (>= 0.70) -> HaltAndRequote
-        let jev_anomaly = evaluate_jev_one_way_ratchet(7_800, false, 9_900, 100, false);
-        // 5. Jev 250ms timeout -> fail-closed ForceHitlEscalation
-        let jev_timeout = evaluate_jev_one_way_ratchet(0, false, 10_000, 0, true);
+        let jev_anomaly = evaluate_system1_one_way_ratchet(7_800, false, 9_900, 100, false);
+        // 5. System-1 250ms timeout -> fail-closed ForceHitlEscalation
+        let jev_timeout = evaluate_system1_one_way_ratchet(0, false, 10_000, 0, true);
 
-        let passed = jev_pass == JevTriageDecision::PassToDeterministicGate
+        let passed = jev_pass == System1TriageDecision::PassToDeterministicGate
             && rust_still_pauses
-            && jev_legal == JevTriageDecision::ForceHitlEscalation
-            && jev_uncertain == JevTriageDecision::ForceHitlEscalation
-            && jev_anomaly == JevTriageDecision::HaltAndRequote
-            && jev_timeout == JevTriageDecision::ForceHitlEscalation
+            && jev_legal == System1TriageDecision::ForceHitlEscalation
+            && jev_uncertain == System1TriageDecision::ForceHitlEscalation
+            && jev_anomaly == System1TriageDecision::HaltAndRequote
+            && jev_timeout == System1TriageDecision::ForceHitlEscalation
             && idemp.is_empty();
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         assert!(passed);
@@ -2776,7 +2823,7 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         let domain = "worm.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
-        let sales_pol = sales_policy_for(&actors, true, 50_000);
+        let sales_pol = sales_policy_for(&actors, "seller-32", &origin, true, 50_000)?;
         let mut idemp = IdempotencyLedger::new();
         let mut receipts: Vec<SignedAuditReceipt> = Vec::new();
         let mut prev_hash: Option<String> = None;
@@ -2879,13 +2926,16 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         matrix_digest_blake3: matrix_digest_blake3.clone(),
     };
 
-    let out_path = Path::new("target/a2a_simulation_matrix_results.json");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"));
+    let out_path = target_dir.join("a2a_simulation_matrix_results.json");
     if let Some(parent) = out_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let json_bytes = serde_json::to_vec_pretty(&bundle)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("serialize matrix bundle: {e}")))?;
-    fs::write(out_path, json_bytes)
+    fs::write(&out_path, json_bytes)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("write {}: {e}", out_path.display())))?;
 
     println!(
