@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "webmcp-gate.binary-manifest.v1",
+  "packageVersion": "0.4.0",
+  "hashAlgorithm": "sha256",
+  "signatureAlgorithm": "ed25519",
+  "releasePublicKeyPem": "",
+  "manifestSignatureBase64": "",
+  "targets": {
+    "win32-x64": {
+      "binary": "webmcp-gate.exe",
+      "sha256": null,
+      "sizeBytes": null
+    },
+    "win32-arm64": {
+      "binary": "webmcp-gate.exe",
+      "sha256": null,
+      "sizeBytes": null
+    },
+    "linux-x64": {
+      "binary": "webmcp-gate",
+      "sha256": null,
+      "sizeBytes": null
+    },
+    "linux-arm64": {
+      "binary": "webmcp-gate",
+      "sha256": null,
+      "sizeBytes": null
+    },
+    "darwin-arm64": {
+      "binary": "webmcp-gate",
+      "sha256": null,
+      "sizeBytes": null
+    },
+    "darwin-x64": {
+      "binary": "webmcp-gate",
+      "sha256": null,
+      "sizeBytes": null
+    }
+  }
+}

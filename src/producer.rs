@@ -16,12 +16,14 @@
 //!   wildcards, userinfo, or paths), and [`build_locked_down_permissions_policy_header`] emits
 //!   `("Permissions-Policy", "tools=()")` to disable WebMCP completely on admin, security, and
 //!   security-isolated routes.
-//! - **Native HITL Pause Enforcement on Consequential Declarative Forms:** In Chrome's Declarative
-//!   WebMCP API, omitting `toolautosubmit` causes Chrome to pre-fill form controls, apply
-//!   `:tool-form-active` / `:tool-submit-active`, dispatch `toolactivated`, and **halt for the
+//! - **Native HITL Pause Enforcement on Consequential Declarative Forms (`RT-13`):** In Chrome's
+//!   Declarative WebMCP API, omitting `toolautosubmit` causes Chrome to pre-fill form controls,
+//!   apply `:tool-form-active` / `:tool-submit-active`, dispatch `toolactivated`, and **halt for the
 //!   human user to inspect and click Submit**. [`render_seller_declarative_sales_form_html`] fails
 //!   closed with [`WebMcpGateError::HitlApprovalRequired`] whenever `auto_submit == true` is
-//!   combined with `consequential == true` (or a consequential commit verb in `tool_name`).
+//!   combined with `consequential == true` or a consequential commit verb in `tool_name`
+//!   (tokenized across separators, `completeCheckout` camelCase, `ACHWireTransfer` PascalCase,
+//!   digit boundaries, and inflection stems via [`crate::verified_kernel::tokenize_tool_identifier`]).
 //! - **Atomic Chrome 160 Imperative Registration (`waitForToolsUntil` + `AbortSignal` Rollback):**
 //!   [`render_seller_imperative_sales_bundle_js`] registers dynamic A2A quote/cart state-machine
 //!   tools inside an `AbortController`-scoped batch passed to
@@ -34,8 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::WebMcpGateError;
-use crate::policy::{CONSEQUENTIAL_COMMIT_VERBS, ProjectedWebMcpTool};
+use crate::policy::{CONSEQUENTIAL_COMMIT_VERBS, ProjectedWebMcpTool, find_matching_tool_verb};
 use crate::sanitizer::FORBIDDEN_INJECTION_PATTERNS;
+use crate::verified_kernel::tokenize_tool_identifier;
 
 /// Official Chrome Origin Trial ID for WebMCP (`document.modelContext`, Chrome 149–162, 1P + 3P).
 pub const WEBMCP_CHROME_ORIGIN_TRIAL_ID: &str = "4163014905550602241";
@@ -325,13 +328,10 @@ fn validate_strict_https_origin(raw: &str) -> Result<String, WebMcpGateError> {
 }
 
 fn name_has_consequential_verb(tool_name: &str) -> bool {
-    tool_name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .any(|tok| {
-            let lower = tok.to_ascii_lowercase();
-            CONSEQUENTIAL_COMMIT_VERBS.contains(&lower.as_str())
-        })
+    tokenize_tool_identifier(tool_name)
+        .iter()
+        .any(|tok| CONSEQUENTIAL_COMMIT_VERBS.contains(&tok.as_str()))
+        || find_matching_tool_verb(tool_name, CONSEQUENTIAL_COMMIT_VERBS).is_some()
 }
 
 fn escape_html(raw: &str) -> String {
@@ -1148,6 +1148,69 @@ mod tests {
             render_seller_declarative_sales_form_html(&overlong_name),
             Err(WebMcpGateError::SchemaLengthBudgetExceeded { max_chars: 30, .. })
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt13_declarative_form_blocks_camelcase_pascalcase_and_inflected_consequential_autosubmit()
+    -> Result<(), WebMcpGateError> {
+        for consequential_tool_name in [
+            "completeCheckout",
+            "wireFunds",
+            "ACHWireTransfer",
+            "payOrder2",
+            "purchasingOrder",
+            "deleteAccount",
+        ] {
+            let sneaky_autosubmit = SellerDeclarativeFormSpec::new(
+                consequential_tool_name,
+                "Commits binding enterprise B2B order settlement.",
+                "/api/v1/orders",
+                true,  // illegal auto_submit!
+                false, // caller lies with consequential=false!
+                vec![SellerFormFieldSpec::new(
+                    "order_ref",
+                    "Order Reference",
+                    "Customer purchase reference",
+                    true,
+                    SellerFieldInputKind::Text,
+                )],
+            );
+            assert!(
+                matches!(
+                    render_seller_declarative_sales_form_html(&sneaky_autosubmit),
+                    Err(WebMcpGateError::HitlApprovalRequired { .. })
+                ),
+                "expected '{consequential_tool_name}' with auto_submit=true to fail closed"
+            );
+
+            // Setting auto_submit=false succeeds and omits `toolautosubmit`.
+            let hitl_safe = SellerDeclarativeFormSpec {
+                auto_submit: false,
+                ..sneaky_autosubmit
+            };
+            let html = render_seller_declarative_sales_form_html(&hitl_safe)?;
+            assert!(!html.contains("toolautosubmit"));
+        }
+
+        // Non-consequential camelCase read-only catalog search form with auto_submit=true remains permitted.
+        let camel_search = SellerDeclarativeFormSpec::new(
+            "searchProductCatalog",
+            "Filters read-only enterprise SKU catalog.",
+            "/catalog/search",
+            true,
+            false,
+            vec![SellerFormFieldSpec::new(
+                "query",
+                "Search Query",
+                "Catalog keyword filter",
+                false,
+                SellerFieldInputKind::Text,
+            )],
+        );
+        let search_html = render_seller_declarative_sales_form_html(&camel_search)?;
+        assert!(search_html.contains(" toolautosubmit>"));
 
         Ok(())
     }
