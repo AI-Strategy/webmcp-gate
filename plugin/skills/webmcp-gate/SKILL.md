@@ -21,13 +21,13 @@ allowed-tools:
   - webmcp_negotiate_validate_move
   - webmcp_reputation_evaluate
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
   extension: "io.modelcontextprotocol/skills"
   surface: "w3c-webmcp-document-model-context"
   commerce_profile: "A2A-1.0-DPoP-UCP-E-000006-AP2v0.2-x402v2-ERC8004"
 ---
 
-# WebMCP Gate Zero-Trust, Verified Kernel, Negotiation & Reputation Playbook (`v0.4.0`)
+# WebMCP Gate Zero-Trust, Verified Kernel, Negotiation & Reputation Playbook (`v0.5.0`)
 
 Operate W3C WebMCP `document.modelContext` pages (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, `@w3c/webmcp-polyfill`) over loopback CDP and execute deterministic Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales, server-sealed Behavioral-DP multi-round B2B negotiations, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation checks mediated by a **252-theorem Lean 4 Verified Security Kernel** (`verified_kernel::capabilities::*`).
 

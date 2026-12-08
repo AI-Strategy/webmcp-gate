@@ -1,4 +1,4 @@
-# `webmcp-gate` (`v0.4.0`) — Zero-Trust Chrome WebMCP Bridge, Verified Security Kernel, Progressive MCP Skills Server, Google A2A v1.0 / UCP / AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
+# `webmcp-gate` (`v0.5.0`) — Zero-Trust W3C WebMCP Bridge, Verified Security Kernel, Progressive MCP Skills Server, Google A2A v1.0 / UCP / AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
 
 [![Formal Assurance](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml)
 [![Cross-Platform CI](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml)

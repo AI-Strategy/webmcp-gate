@@ -6,8 +6,9 @@ Security fixes and formal-verification updates are maintained on the latest mino
 
 | Version | Supported | Notes |
 | :--- | :---: | :--- |
-| **`0.4.x`** | Yes | Verified Security Kernel (`252` zero-`sorry` Lean 4 theorems, `49/49` red-team findings closed, `12/12` SOTA controls). |
-| `< 0.4.0` | No | Upgrade to `v0.4.0` or later for complete-mediation capability witnesses, isolated-world WebMCP isolation, server-sealed Behavioral-DP negotiation, and descriptor-pinned binary launching. |
+| **`0.5.x`** | Yes | Current release line (`webmcp-gate serve`, `webmcp-gate-middleware`, `webmcp-gate-wasm`, W3C WebMCP multi-browser parity, 16 universal-caller-gated MCP tools, 252-theorem Lean 4 Verified Security Kernel). |
+| **`0.4.x`** | Security Fixes | Verified Security Kernel (`252` zero-`sorry` Lean 4 theorems, `49/49` red-team findings closed, `12/12` SOTA controls). |
+| `< 0.4.0` | No | Upgrade to `v0.5.0` (or `v0.4.x`) for complete-mediation capability witnesses, isolated-world WebMCP isolation, server-sealed Behavioral-DP negotiation, and descriptor-pinned binary launching. |
 
 ---
 
