@@ -699,14 +699,37 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
     };
     osc_sess.record_proposal(&sp1, true)?;
 
-    // Round 2 decayed cap = 400 * 0.8 = 320 bps. Attempting +321 bps jump MUST fail closed!
+    // Chained Buyer Round-2 response (`RT-25` strict Buyer <-> Seller alternation).
+    let osc_b2_params = NegotiationParameterVector::compute_checked(
+        "SKU-ADV", "Node", "hw", 10, 10_000, 1_200, 15, 14, 12, "USD", 0,
+    )?;
+    let mut osc_b2 = webmcp_gate::negotiation::NegotiationProposal {
+        negotiation_id: "adv-osc".to_string(),
+        proposal_id: "adv-osc-r2".to_string(),
+        parent_proposal_hash: osc_sess.last_proposal_hash.clone(),
+        round: 2,
+        proposer_agent_id: "buyer".to_string(),
+        proposer_role: NegotiationRole::Buyer,
+        action: NegotiationAction::CounterOffer,
+        parameters: osc_b2_params,
+        sanitized_rationale: "Countering at 12% volume discount.".to_string(),
+        expires_at_unix: BASE_NOW_UNIX + 600,
+        governance_policy_hash: policy.policy_jcs_blake3.clone(),
+        signer_kid: String::new(),
+        detached_jws: String::new(),
+    };
+    osc_b2.sign_with(&buyer_key)?;
+    osc_sess.record_proposal(&osc_b2, false)?;
+
+    // Seller's next turn is Round 3: decayed cap = floor(floor(400 * 0.8) * 0.8) = 256 bps.
+    // Attempting +257 bps jump (300 -> 557) MUST fail closed!
     let jump_params = NegotiationParameterVector::compute_checked(
-        "SKU-ADV", "Node", "hw", 10, 10_000, 621, 15, 14, 12, "USD", 0,
+        "SKU-ADV", "Node", "hw", 10, 10_000, 557, 15, 14, 12, "USD", 0,
     )?;
     let bad_jump = GeminiAdvisorMove {
         action: NegotiationAction::CounterOffer,
         proposed_parameters: jump_params,
-        rationale: "Jumping 321 bps in round 2.".to_string(),
+        rationale: "Jumping 257 bps in round 3.".to_string(),
     };
     assert!(matches!(
         seller_arbiter.validate_and_sign_advisor_move(
@@ -719,14 +742,14 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
         Err(WebMcpGateError::NegotiationPolicyViolation { .. })
     ));
 
-    // Exact boundary +320 bps MUST succeed!
+    // Exact boundary +256 bps (300 -> 556) MUST succeed!
     let exact_cap_params = NegotiationParameterVector::compute_checked(
-        "SKU-ADV", "Node", "hw", 10, 10_000, 620, 15, 14, 12, "USD", 0,
+        "SKU-ADV", "Node", "hw", 10, 10_000, 556, 15, 14, 12, "USD", 0,
     )?;
     let ok_jump = GeminiAdvisorMove {
         action: NegotiationAction::CounterOffer,
         proposed_parameters: exact_cap_params,
-        rationale: "Stepping exactly 320 bps in round 2.".to_string(),
+        rationale: "Stepping exactly 256 bps in round 3.".to_string(),
     };
     assert!(matches!(
         seller_arbiter.validate_and_sign_advisor_move(
@@ -868,7 +891,7 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
         NegotiationDecision::WalkawayBatna { round: 1, .. }
     ));
 
-    // 40-round marathon chain integrity
+    // 40-round alternating Buyer <-> Seller marathon chain integrity (`RT-25`)
     let policy_40 = make_base_policy(
         "pol-r40", 10_000, 6_000, 2_000, 2_000, 2_500, 3_000, 1_000_000, 5_000_000, 40,
     )?;
@@ -885,48 +908,114 @@ fn stress_adversarial_counterparty_tactics() -> Result<(), WebMcpGateError> {
         concession_decay_bps: 1_500,
         confidential_markers: vec![],
     };
+    let buyer_batna_40 = BatnaEnvelope {
+        role: NegotiationRole::Buyer,
+        currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+        pinned_sku: None,
+        buyer_max_total_minor: Some(95_000),
+        seller_min_unit_price_minor: None,
+        min_utility_bps: 4_000,
+        max_rounds: 40,
+        min_concession_step_bps: 0,
+        max_concession_per_round_bps: 500,
+        concession_decay_bps: 1_500,
+        confidential_markers: vec![],
+    };
     let arb_40 = NegotiationArbiter::new(
         batna_40,
+        policy_40.clone(),
+        MultiAttributeUtilityModel::default(),
+        8_000,
+        10_000,
+    )?;
+    let buyer_arb_40 = NegotiationArbiter::new(
+        buyer_batna_40,
         policy_40,
         MultiAttributeUtilityModel::default(),
         8_000,
         10_000,
     )?;
     let mut sess_40 = NegotiationSession::new("adv-r40", "seller-agent", 600);
-    let mut cur_disc = 100u16;
+    let mut b_sess_40 = NegotiationSession::new("adv-r40", "buyer-agent", 600);
+    let mut seller_disc = 100u16;
+    let mut buyer_disc = 1_900u16;
     for r in 1..=40u32 {
         let cap = concession_cap_for_round(500, 1_500, r)?;
-        if r > 1 {
-            cur_disc = (cur_disc + cap.min(10)).min(2_000);
+        let is_seller_turn = r % 2 == 1;
+        if is_seller_turn {
+            if r > 1 {
+                seller_disc = (seller_disc + cap.min(10)).min(2_000);
+            }
+            let params = NegotiationParameterVector::compute_checked(
+                "SKU-ADV",
+                "Node",
+                "hw",
+                10,
+                10_000,
+                seller_disc,
+                15,
+                14,
+                12,
+                "USD",
+                0,
+            )?;
+            let mv = GeminiAdvisorMove {
+                action: if r == 1 {
+                    NegotiationAction::Offer
+                } else {
+                    NegotiationAction::CounterOffer
+                },
+                proposed_parameters: params,
+                rationale: format!("Marathon round {r} seller offer."),
+            };
+            let NegotiationDecision::SignedProposal(p) = arb_40.validate_and_sign_advisor_move(
+                &sess_40,
+                &mv,
+                &seller_key,
+                BASE_NOW_UNIX + u64::from(r) * 10,
+                None,
+            )?
+            else {
+                return Err(WebMcpGateError::EvalFailure(format!(
+                    "expected seller marathon proposal at round {r}"
+                )));
+            };
+            assert_eq!(p.round, r);
+            assert_eq!(p.parent_proposal_hash, sess_40.last_proposal_hash);
+            p.verify_signature(&seller_key.verifying_key_bytes())?;
+            sess_40.record_proposal(&p, true)?;
+            b_sess_40.record_proposal(&p, false)?;
+        } else {
+            if r > 2 {
+                buyer_disc = buyer_disc.saturating_sub(cap.min(10)).max(600);
+            }
+            let params = NegotiationParameterVector::compute_checked(
+                "SKU-ADV", "Node", "hw", 10, 10_000, buyer_disc, 15, 14, 12, "USD", 0,
+            )?;
+            let mv = GeminiAdvisorMove {
+                action: NegotiationAction::CounterOffer,
+                proposed_parameters: params,
+                rationale: format!("Marathon round {r} buyer counter-offer."),
+            };
+            let NegotiationDecision::SignedProposal(p) = buyer_arb_40
+                .validate_and_sign_advisor_move(
+                    &b_sess_40,
+                    &mv,
+                    &buyer_key,
+                    BASE_NOW_UNIX + u64::from(r) * 10,
+                    None,
+                )?
+            else {
+                return Err(WebMcpGateError::EvalFailure(format!(
+                    "expected buyer marathon proposal at round {r}"
+                )));
+            };
+            assert_eq!(p.round, r);
+            assert_eq!(p.parent_proposal_hash, sess_40.last_proposal_hash);
+            p.verify_signature(&buyer_key.verifying_key_bytes())?;
+            b_sess_40.record_proposal(&p, true)?;
+            sess_40.record_proposal(&p, false)?;
         }
-        let params = NegotiationParameterVector::compute_checked(
-            "SKU-ADV", "Node", "hw", 10, 10_000, cur_disc, 15, 14, 12, "USD", 0,
-        )?;
-        let mv = GeminiAdvisorMove {
-            action: if r == 1 {
-                NegotiationAction::Offer
-            } else {
-                NegotiationAction::CounterOffer
-            },
-            proposed_parameters: params,
-            rationale: format!("Marathon round {r} offer."),
-        };
-        let NegotiationDecision::SignedProposal(p) = arb_40.validate_and_sign_advisor_move(
-            &sess_40,
-            &mv,
-            &seller_key,
-            BASE_NOW_UNIX + u64::from(r) * 10,
-            None,
-        )?
-        else {
-            return Err(WebMcpGateError::EvalFailure(format!(
-                "expected marathon proposal at round {r}"
-            )));
-        };
-        assert_eq!(p.round, r);
-        assert_eq!(p.parent_proposal_hash, sess_40.last_proposal_hash);
-        p.verify_signature(&seller_key.verifying_key_bytes())?;
-        sess_40.record_proposal(&p, true)?;
     }
     assert_eq!(sess_40.current_round, 40);
     assert_eq!(concession_cap_for_round(500, 1_500, 40)?, 0);
@@ -1110,7 +1199,7 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
     )?;
     assert!(matches!(b_dec, NegotiationDecision::WalkawayBatna { .. }));
 
-    // 4. Exhaustive 1,000-case GrossMarginFloor ceiling soundness sweep (Lean 4 Theorem 1).
+    // 4. Exhaustive GrossMarginFloor true GAAP ceiling soundness sweep (Lean 4 Theorem 1, `RT-23`).
     let costs = [
         1u64,
         2,
@@ -1118,6 +1207,7 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
         7,
         13,
         99,
+        100,
         101,
         999,
         1_001,
@@ -1127,11 +1217,10 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
         999_999,
         123_456_789,
         999_999_999_999,
-        1_000_000_000_003,
-        5_000_000_000_000_000,
-        u64::MAX / 4,
+        500_000_000_000_000,
+        u64::MAX / 10_000,
     ];
-    let margins: [u16; 10] = [0, 1, 7, 333, 1_250, 2_500, 3_333, 5_000, 9_999, 10_000];
+    let margins: [u16; 10] = [0, 1, 7, 333, 1_250, 2_500, 3_333, 5_000, 8_000, 9_999];
     let mut margin_checks = 0u32;
     for &c in &costs {
         for &m in &margins {
@@ -1140,19 +1229,39 @@ fn stress_governance_doa_volume_tiers_and_give_get_edge_cases() -> Result<(), We
                 min_margin_bps: m,
             };
             let min_p = gmf.min_allowed_net_unit_price_minor()?;
-            let lhs = u128::from(min_p) * 10_000;
-            let rhs = u128::from(c) * (10_000 + u128::from(m));
-            assert!(lhs >= rhs, "Theorem 1 violated for cost={c}, margin={m}");
+            let lhs = u128::from(min_p) * u128::from(10_000 - m);
+            let rhs = u128::from(c) * 10_000;
+            assert!(
+                lhs >= rhs,
+                "GAAP Theorem 1 violated for cost={c}, margin={m}"
+            );
             if min_p > 0 {
                 assert!(
-                    u128::from(min_p - 1) * 10_000 < rhs,
-                    "ceiling not tight for cost={c}, margin={m}"
+                    u128::from(min_p - 1) * u128::from(10_000 - m) < rhs,
+                    "GAAP ceiling not tight for cost={c}, margin={m}"
                 );
             }
             assert!(gmf.realized_margin_bps(min_p)? >= m);
             margin_checks += 1;
         }
     }
+    // `min_margin_bps >= 10_000` rejected fail-closed; `cost == 0, margin > 0` requires `min_p == 1` (`RT-23`).
+    assert!(
+        GrossMarginFloor {
+            unit_cost_basis_minor: 100,
+            min_margin_bps: 10_000,
+        }
+        .min_allowed_net_unit_price_minor()
+        .is_err()
+    );
+    assert_eq!(
+        GrossMarginFloor {
+            unit_cost_basis_minor: 0,
+            min_margin_bps: 2_500,
+        }
+        .min_allowed_net_unit_price_minor()?,
+        1
+    );
 
     println!(
         "GOVERNANCE_EDGE_CASES: overlap_strictest=ok gap_rejected=ok gg_hitl_escalation=ok buyer_gg_failsafe_walkaway=ok margin_theorem1_checks={margin_checks}"
