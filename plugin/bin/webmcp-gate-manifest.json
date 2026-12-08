@@ -1,6 +1,6 @@
 {
   "schemaVersion": "webmcp-gate.binary-manifest.v1",
-  "packageVersion": "0.5.0",
+  "packageVersion": "0.5.1",
   "hashAlgorithm": "sha256",
   "signatureAlgorithm": "ed25519",
   "releasePublicKeyPem": "",

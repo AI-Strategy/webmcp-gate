@@ -1,0 +1,8 @@
+# `webmcp-gate` Release Notes
+
+This directory contains detailed release notes for published GitHub releases of **`webmcp-gate`**. For a compact chronological ledger of all versions (`v0.1.0` through `v0.5.1`), see [`CHANGELOG.md`](../../CHANGELOG.md).
+
+| Version | Date | Highlights | Release Notes |
+| :--- | :--- | :--- | :--- |
+| **`v0.5.1`** | `2026-12-08` | 4-layer audit remediation, parser fuzzing, Unix CDP timeout fix, supply-chain CI gate, fast parallel Kani CBMC defaults, Node 24 Actions | [`v0.5.1.md`](./v0.5.1.md) |
+| **`v0.5.0`** | `2026-12-08` | Loopback `webmcp-gate serve` HTTP/A2A/SSE/MCP mode, `webmcp-gate-middleware` & `webmcp-gate-wasm` crates, W3C WebMCP multi-browser parity (16 MCP tools), `gemini-decision-1` adapter | [`v0.5.0.md`](./v0.5.0.md) |

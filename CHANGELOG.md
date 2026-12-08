@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.5.1] — 2026-12-08
+
+### Security & Fixes
+- **4-Layer Security Audit Remediation & Parser Fuzzing:** Modularized `a2a`, `negotiation`, `reputation`, `sales`, and `sanitizer` subsystems, added `tests/audit_security_regressions.rs` and `tests/parser_proptest_fuzz.rs`, and added `deny.toml` + `cargo audit` / `cargo deny` supply-chain CI gating.
+- **Cross-Platform Unix CDP Timeout Fix:** Normalized `io::ErrorKind::WouldBlock | TimedOut` (`EAGAIN` / `"Resource temporarily unavailable"`) in `refill_preread_until`, `read_exact_stream_until`, and `wait_for_cdp_tool_response` so Linux and macOS reliably dispatch `WebMCP.cancelInvocation` on tool timeout.
+- **Fast Formal-Assurance CI Defaults:** Made `kani_principal_and_origin_canonical_idempotence` 100% allocation-free via shared byte predicates/folders in `src/types.rs`, sharded Kani CBMC harnesses across a parallel matrix with `--solver cadical`, added `concurrency: cancel-in-progress` and docs `paths-ignore`, and upgraded GitHub Actions to Node 24-native versions (`checkout@v5`, `setup-node@v5`, `setup-python@v6`).
+- **Release Binary Signing Support:** Added `scripts/sign_release_manifest.mjs` and fixed gitignored `Cargo.lock` handling in `.github/workflows/release.yml`.
+
+---
+
 ## [0.5.0] — 2026-12-08
 
 ### Added
