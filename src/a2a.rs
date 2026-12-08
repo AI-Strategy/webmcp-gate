@@ -30,6 +30,24 @@
 //!   `A2aPart::Data` overrides, classifies actions fail-closed through the verified kernel safety
 //!   lattice, and requires an [`AdmittedAp2Settlement`] + [`AdmittedA2aCompletion`] kernel witness
 //!   before entering `TaskState::Completed`.
+//! - **Wave 3 Task/Pause Bounds, `x402` Header Parity & SSRF/Header Guards (`v0.4.0` — `RT-35`, `RT-36`, `RT-38`):**
+//!   - `RT-35`: [`A2aTaskStore`] enforces [`MAX_A2A_TASKS`] (`4,096`, with true monotonic-sequence
+//!     LRU eviction of terminal tasks and fail-closed [`WebMcpGateError::CapacityExceeded`] when
+//!     all slots are non-terminal), [`MAX_A2A_TASK_HISTORY`] (`64` messages/task),
+//!     [`MAX_A2A_TASK_ARTIFACTS`] (`32` artifacts/task), [`MAX_A2A_PAUSE_CYCLES`] (`8`
+//!     `InputRequired`/`AuthRequired` pauses/task, preventing infinite pause-resume loops), and
+//!     zero-clone `historyLength` view slicing on `tasks/get`.
+//!   - `RT-36`: Inline A2A `x402` authentication enforces `paymentSignature` <-> `V2` and
+//!     `xPayment` <-> `V1` header/field parity and routes proofs through
+//!     [`X402PaymentProof::verify_against_challenge_with_ledger`].
+//!   - `RT-38`: [`validate_external_https_url`] blocks non-HTTPS schemes, userinfo, backslashes,
+//!     control/whitespace chars, single-label internal hosts, pure-integer/octal/hex/shorthand IPv4,
+//!     and all loopback, RFC 1918, link-local/IMDS (`169.254.0.0/16`, `fe80::/10`), CGNAT
+//!     (`100.64.0.0/10`), ULA (`fc00::/7`), unspecified, multicast, and `::ffff:...` IPv6-mapped
+//!     IPv4 literals across [`AgentCard::validate`], [`A2aPart::File`], and metadata; [`A2aMessage`]
+//!     enforces strict `user`/`agent` [`A2aRole`]s; [`A2aPart`] rejects unknown fields and multi-arm
+//!     oneof polyglots; and [`negotiate_a2a_extensions`] rejects raw C0/C1 control characters
+//!     (`\r`, `\n`) *before* `.trim()`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,11 +70,12 @@ use crate::sales::{
     Ap2CheckoutGateInput, Ap2CheckoutSecurityContext, CartMandate, HitlApprovalTicket,
     IdempotencyLedger, IntentMandate, PaymentMandate, SalesGateOutcome, SalesGatePolicy,
     SdJwtDisclosure, X402Challenge, X402PaymentProof, X402ProtocolVersion, X402ReplayLedger,
-    verify_ap2_checkout_gate_extended,
+    reject_confused_deputy_metadata, verify_ap2_checkout_gate_extended,
 };
 use crate::types::{
     BoundedLruMap, CanonicalHex64, CanonicalOrigin, CompanyId, PrincipalId, ProvenanceRecord,
 };
+use crate::unicode_guard::{has_invisible_bidi_or_control, is_any_control_char};
 use crate::verified_kernel::{
     KernelA2aTaskLifecycle, KernelSafetyTier, KernelToolSourceKind,
     classify_tool_safety_tier_kernel, decide_a2a_completion,
@@ -97,9 +116,20 @@ pub const EXT_X402_V2: &str = "https://x402.org/a2a/v2";
 /// Backward-compatible `x402/v1` M2M negotiation extension identifier.
 pub const EXT_X402_V1: &str = "x402/v1";
 
-fn default_protocol_version_v1() -> String {
-    A2A_PROTOCOL_VERSION_V1.to_string()
-}
+/// Maximum tasks retained simultaneously in [`A2aTaskStore`] (`RT-35`).
+pub const MAX_A2A_TASKS: usize = 4_096;
+
+/// Maximum conversational history messages retained on a single [`A2aTask`] (`RT-35`).
+pub const MAX_A2A_TASK_HISTORY: usize = 64;
+
+/// Maximum artifacts retained on a single [`A2aTask`] (`RT-35`).
+pub const MAX_A2A_TASK_ARTIFACTS: usize = 32;
+
+/// Maximum `InputRequired` / `AuthRequired` pause cycles allowed on a single [`A2aTask`] (`RT-35`).
+pub const MAX_A2A_PAUSE_CYCLES: usize = 8;
+
+/// Maximum state transition records allowed on a single [`A2aTask`] (`RT-35`).
+pub const MAX_A2A_STATE_TRANSITIONS: usize = 64;
 
 /// Transport protocol binding advertised inside an [`AgentInterface`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +179,7 @@ pub struct AgentInterface {
     pub url: String,
     #[serde(alias = "protocol_binding")]
     pub protocol_binding: ProtocolBinding,
-    #[serde(default = "default_protocol_version_v1", alias = "protocol_version")]
+    #[serde(alias = "protocol_version")]
     pub protocol_version: String,
 }
 
@@ -319,15 +349,14 @@ impl AgentCard {
         if !self.supported_interfaces.is_empty() {
             return self.supported_interfaces.clone();
         }
-        if let Some(legacy_url) = &self.url {
-            let trimmed = legacy_url.trim();
-            if !trimmed.is_empty() {
-                return vec![AgentInterface {
-                    url: trimmed.to_string(),
-                    protocol_binding: ProtocolBinding::JsonRpc,
-                    protocol_version: A2A_PROTOCOL_VERSION_V1.to_string(),
-                }];
-            }
+        if let Some(legacy_url) = &self.url
+            && !legacy_url.is_empty()
+        {
+            return vec![AgentInterface {
+                url: legacy_url.clone(),
+                protocol_binding: ProtocolBinding::JsonRpc,
+                protocol_version: A2A_PROTOCOL_VERSION_V1.to_string(),
+            }];
         }
         Vec::new()
     }
@@ -335,15 +364,18 @@ impl AgentCard {
     /// Validates that the card satisfies mandatory Google A2A v1.0 structural invariants
     /// and strict external HTTPS URL hygiene (`RT-38`).
     pub fn validate(&self) -> Result<(), WebMcpGateError> {
-        if self.name.trim().is_empty() {
+        if self.name.trim().is_empty() || self.name.chars().any(is_any_control_char) {
             return Err(WebMcpGateError::A2aProtocolError(
-                "AgentCard 'name' must not be empty".to_string(),
+                "AgentCard 'name' must be non-empty without control characters".to_string(),
             ));
         }
-        if self.version.trim().is_empty() {
+        if self.version.trim().is_empty() || self.version.chars().any(is_any_control_char) {
             return Err(WebMcpGateError::A2aProtocolError(
-                "AgentCard 'version' must not be empty".to_string(),
+                "AgentCard 'version' must be non-empty without control characters".to_string(),
             ));
+        }
+        if let Some(legacy_url) = &self.url {
+            validate_external_https_url(legacy_url)?;
         }
         let interfaces = self.effective_interfaces();
         if interfaces.is_empty() {
@@ -358,9 +390,16 @@ impl AgentCard {
                     "AgentInterface 'url' must not be empty".to_string(),
                 ));
             }
-            if iface.protocol_version.trim().is_empty() {
+            if iface.protocol_version.is_empty()
+                || iface.protocol_version != iface.protocol_version.trim()
+                || iface
+                    .protocol_version
+                    .chars()
+                    .any(|c| is_any_control_char(c) || c.is_ascii_whitespace())
+            {
                 return Err(WebMcpGateError::A2aProtocolError(
-                    "AgentInterface 'protocolVersion' must not be empty".to_string(),
+                    "AgentInterface 'protocolVersion' must be non-empty without whitespace or control characters"
+                        .to_string(),
                 ));
             }
             validate_external_https_url(&iface.url)?;
@@ -369,20 +408,64 @@ impl AgentCard {
             validate_external_https_url(doc_url)?;
         }
         if let Some(provider) = &self.provider {
-            if provider.organization.trim().is_empty() {
+            if provider.organization.trim().is_empty()
+                || provider.organization.chars().any(is_any_control_char)
+            {
                 return Err(WebMcpGateError::A2aProtocolError(
-                    "AgentProvider 'organization' must not be empty".to_string(),
+                    "AgentProvider 'organization' must be non-empty without control characters"
+                        .to_string(),
                 ));
             }
             validate_external_https_url(&provider.url)?;
         }
-        for scheme in self.security_schemes.values() {
-            if let SecurityScheme::OpenIdConnect {
-                open_id_connect_url,
-                ..
-            } = scheme
+        for ext in &self.capabilities.extensions {
+            if ext.uri.is_empty()
+                || ext.uri != ext.uri.trim()
+                || !ext.uri.is_ascii()
+                || has_invisible_bidi_or_control(&ext.uri)
+                || ext
+                    .uri
+                    .chars()
+                    .any(|c| is_any_control_char(c) || c.is_ascii_whitespace())
             {
-                validate_external_https_url(open_id_connect_url)?;
+                return Err(WebMcpGateError::A2aProtocolError(
+                    "AgentExtension 'uri' must be non-empty trimmed ASCII without whitespace or control characters"
+                        .to_string(),
+                ));
+            }
+            if let Some(ref params) = ext.params {
+                reject_confused_deputy_metadata(params)?;
+            }
+        }
+        for scheme in self.security_schemes.values() {
+            match scheme {
+                SecurityScheme::OpenIdConnect {
+                    open_id_connect_url,
+                    ..
+                } => {
+                    validate_external_https_url(open_id_connect_url)?;
+                }
+                SecurityScheme::Oauth2 { flows, .. } => {
+                    if let Some(flows_obj) = flows.as_object() {
+                        for flow_val in flows_obj.values() {
+                            if let Some(flow_map) = flow_val.as_object() {
+                                for url_key in [
+                                    "authorizationUrl",
+                                    "authorization_url",
+                                    "tokenUrl",
+                                    "token_url",
+                                    "refreshUrl",
+                                    "refresh_url",
+                                ] {
+                                    if let Some(u) = flow_map.get(url_key).and_then(Value::as_str) {
+                                        validate_external_https_url(u)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if self.default_input_modes.is_empty() || self.default_output_modes.is_empty() {
@@ -516,20 +599,24 @@ pub fn verify_agent_card_signature(
     }))
 }
 
-/// Validates that `url` is a strict external `https://` URL free of control characters, userinfo,
-/// loopback/private/link-local/CGNAT IP literals, and `.local` / `.internal` / `localhost` hosts (`RT-38`).
+/// Validates that `url` is a strict external `https://` URL free of control/backslash characters,
+/// userinfo (`@`), single-label internal hostnames, integer/octal/hex IPv4 encodings, IPv6-mapped
+/// IPv4 (`::ffff:...`), loopback, private, link-local/cloud-metadata, CGNAT, unspecified, and
+/// multicast literals (`RT-38`).
 pub fn validate_external_https_url(url: &str) -> Result<(), WebMcpGateError> {
-    if url.is_empty() || url != url.trim() || !url.is_ascii() {
+    if url.is_empty() || url != url.trim() || !url.is_ascii() || url.len() > 2_048 {
         return Err(WebMcpGateError::A2aProtocolError(
-            "A2A external URL must be non-empty trimmed ASCII".to_string(),
+            "A2A external URL must be 1..=2048 trimmed ASCII characters".to_string(),
         ));
     }
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    if url.contains('\\')
+        || has_invisible_bidi_or_control(url)
+        || url
+            .chars()
+            .any(|c| is_any_control_char(c) || c.is_ascii_whitespace())
     {
         return Err(WebMcpGateError::A2aProtocolError(
-            "A2A external URL contains whitespace or control characters".to_string(),
+            "A2A external URL contains whitespace, backslash, or control characters".to_string(),
         ));
     }
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -561,50 +648,86 @@ pub fn validate_external_https_url(url: &str) -> Result<(), WebMcpGateError> {
     Ok(())
 }
 
+fn is_numeric_or_hex_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && (label.bytes().all(|b| b.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .or_else(|| label.strip_prefix("0X"))
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
 fn is_disallowed_internal_or_private_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    if h == "localhost"
+    if h.is_empty()
+        || h == "localhost"
         || h.ends_with(".localhost")
         || h.ends_with(".local")
         || h.ends_with(".internal")
-        || h.bytes().all(|b| b.is_ascii_digit())
+        || h.ends_with(".localdomain")
+        || h.ends_with(".home.arpa")
     {
         return true;
     }
     if let Some(v6_inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if let Ok(ip6) = v6_inner.parse::<std::net::Ipv6Addr>() {
-            let seg0 = ip6.segments()[0];
-            if ip6.is_loopback()
-                || ip6.is_unspecified()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-                || ip6.to_ipv4_mapped().is_some_and(is_private_or_special_ipv4)
-            {
-                return true;
-            }
-        } else {
+        if v6_inner.contains('.') || v6_inner.contains('%') {
             return true;
         }
+        let Ok(ip6) = v6_inner.parse::<std::net::Ipv6Addr>() else {
+            return true;
+        };
+        let segs = ip6.segments();
+        let seg0 = segs[0];
+        return ip6.is_loopback()
+            || ip6.is_unspecified()
+            || ip6.is_multicast()
+            || (seg0 & 0xfe00) == 0xfc00
+            || (seg0 & 0xffc0) == 0xfe80
+            || (seg0 & 0xffc0) == 0xfec0
+            || ip6.to_ipv4_mapped().is_some()
+            || segs[..6] == [0, 0, 0, 0, 0, 0]
+            || (seg0 == 0x0064 && segs[1] == 0xff9b);
     }
-    if let Ok(ip4) = h.parse::<std::net::Ipv4Addr>()
-        && is_private_or_special_ipv4(ip4)
-    {
+    // Reject stray IPv6 brackets and all single-label hostnames without a dot (blocks `intranet`,
+    // `metadata`, pure-integer IPv4 `2130706433`, pure-hex `0x7f000001`, pure-octal `017700000001`).
+    if h.contains('[') || h.contains(']') || !h.contains('.') {
         return true;
     }
-    // Reject octal/hex dotted IPv4 forms (e.g. `0177.0.0.1`, `0x7f.0.0.1`)
     let labels: Vec<&str> = h.split('.').collect();
-    labels.len() == 4
-        && labels.iter().all(|l| {
-            !l.is_empty()
-                && (l.bytes().all(|b| b.is_ascii_digit())
-                    || l.strip_prefix("0x").is_some_and(|hex| {
-                        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                    }))
-        })
+    if labels.iter().any(|l| l.is_empty()) {
+        return true;
+    }
+    // Any host whose TLD or full label chain is numeric or `0x`-hex MUST be a canonical 4-octet
+    // decimal IPv4 literal without leading-zero octal ambiguity (`0177.0.0.1`) or short-form
+    // (`127.1`, `127.0.1`), and MUST resolve to a public routable unicast IPv4 address.
+    if labels
+        .last()
+        .copied()
+        .is_some_and(is_numeric_or_hex_host_label)
+        || labels.iter().copied().all(is_numeric_or_hex_host_label)
+    {
+        if labels.len() != 4 {
+            return true;
+        }
+        if labels
+            .iter()
+            .any(|l| !l.bytes().all(|b| b.is_ascii_digit()) || (l.len() > 1 && l.starts_with('0')))
+        {
+            return true;
+        }
+        let Ok(ip4) = h.parse::<std::net::Ipv4Addr>() else {
+            return true;
+        };
+        return is_private_or_special_ipv4(ip4);
+    }
+    if let Ok(ip4) = h.parse::<std::net::Ipv4Addr>() {
+        return is_private_or_special_ipv4(ip4);
+    }
+    false
 }
 
 const fn is_private_or_special_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -612,7 +735,10 @@ const fn is_private_or_special_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_multicast()
         || a == 0
+        || a >= 240
         || (a == 100 && (64 <= b && b <= 127))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
 }
 
 /// Returns `true` if `uri` identifies any canonical UCP/AP2 Mandate extension or capability.
@@ -714,15 +840,25 @@ pub fn negotiate_a2a_extensions(
     let mut requested_set = BTreeSet::new();
 
     if let Some(raw_header) = header_val {
-        if raw_header.chars().any(char::is_control) {
+        // Inspect raw `X-A2A-Extensions` BEFORE `.trim()` or `.split(',')` (`RT-38`).
+        if !raw_header.is_ascii()
+            || has_invisible_bidi_or_control(raw_header)
+            || raw_header.chars().any(is_any_control_char)
+        {
             return Err(WebMcpGateError::A2aProtocolError(
-                "X-A2A-Extensions header contains forbidden control characters".to_string(),
+                "X-A2A-Extensions header contains forbidden control, invisible, or non-ASCII characters"
+                    .to_string(),
             ));
         }
         for raw_token in raw_header.split(',') {
             let trimmed = raw_token.trim().trim_matches('"');
             if trimmed.is_empty() {
                 continue;
+            }
+            if trimmed.chars().any(|c| c.is_ascii_whitespace()) {
+                return Err(WebMcpGateError::A2aProtocolError(format!(
+                    "X-A2A-Extensions URI token '{trimmed}' contains interior whitespace"
+                )));
             }
             if requested_set.insert(trimmed.to_string()) {
                 requested_extensions.push(trimmed.to_string());
@@ -732,6 +868,15 @@ pub fn negotiate_a2a_extensions(
 
     let mut supported_uris = BTreeSet::new();
     for ext in &card.capabilities.extensions {
+        if !ext.uri.is_ascii()
+            || has_invisible_bidi_or_control(&ext.uri)
+            || ext.uri.chars().any(is_any_control_char)
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "AgentCard capability extension URI contains forbidden control characters"
+                    .to_string(),
+            ));
+        }
         let uri = ext.uri.trim();
         supported_uris.insert(uri.to_string());
         if ext.required && !requested_set.contains(uri) {
@@ -1218,6 +1363,108 @@ pub enum A2aPart {
     },
 }
 
+impl A2aPart {
+    /// Validates external HTTPS file URIs on [`A2aPart::File`] (`RT-38`).
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if let Self::File {
+            uri: Some(u),
+            name,
+            mime_type,
+            ..
+        } = self
+        {
+            validate_external_https_url(u)?;
+            if let Some(n) = name
+                && (has_invisible_bidi_or_control(n) || n.chars().any(is_any_control_char))
+            {
+                return Err(WebMcpGateError::A2aProtocolError(
+                    "A2aPart::File 'name' contains forbidden control characters".to_string(),
+                ));
+            }
+            if let Some(m) = mime_type
+                && (has_invisible_bidi_or_control(m) || m.chars().any(is_any_control_char))
+            {
+                return Err(WebMcpGateError::A2aProtocolError(
+                    "A2aPart::File 'mimeType' contains forbidden control characters".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ensure_only_allowed_part_keys<E: serde::de::Error>(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    ctx_label: &str,
+) -> Result<(), E> {
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(E::custom(format!(
+                "{ctx_label} contains unknown or polyglot field '{k}' (RT-38)"
+            )));
+        }
+    }
+    if let Some(meta) = obj.get("metadata")
+        && !meta.is_null()
+    {
+        reject_confused_deputy_metadata(meta).map_err(E::custom)?;
+    }
+    Ok(())
+}
+
+fn parse_a2a_file_part_fields<E: serde::de::Error>(
+    source: &serde_json::Map<String, Value>,
+) -> Result<A2aPart, E> {
+    let name = match source.get("name") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| E::custom("A2aPart(file) 'name' must be a string"))?
+                .to_string(),
+        ),
+    };
+    let mime_val = source.get("mimeType").or_else(|| source.get("mime_type"));
+    let mime_type = match mime_val {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| E::custom("A2aPart(file) 'mimeType' must be a string"))?
+                .to_string(),
+        ),
+    };
+    let uri = match source.get("uri") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| E::custom("A2aPart(file) 'uri' must be a string"))?;
+            validate_external_https_url(s).map_err(E::custom)?;
+            Some(s.to_string())
+        }
+    };
+    let b64_val = source
+        .get("bytesB64")
+        .or_else(|| source.get("bytes_b64"))
+        .or_else(|| source.get("bytes"));
+    let bytes_b64 = match b64_val {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| E::custom("A2aPart(file) 'bytesB64' must be a string"))?
+                .to_string(),
+        ),
+    };
+    let part = A2aPart::File {
+        name,
+        mime_type,
+        uri,
+        bytes_b64,
+    };
+    part.validate().map_err(E::custom)?;
+    Ok(part)
+}
+
 impl<'de> Deserialize<'de> for A2aPart {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let val = Value::deserialize(deserializer)?;
@@ -1225,13 +1472,39 @@ impl<'de> Deserialize<'de> for A2aPart {
             return Err(D::Error::custom("A2aPart must be a JSON object"));
         };
 
-        let kind = obj
-            .get("kind")
-            .or_else(|| obj.get("type"))
-            .and_then(Value::as_str);
+        let kind = match (obj.get("kind"), obj.get("type")) {
+            (Some(k), None) => Some(
+                k.as_str()
+                    .ok_or_else(|| D::Error::custom("A2aPart 'kind' must be a string"))?,
+            ),
+            (None, Some(t)) => Some(
+                t.as_str()
+                    .ok_or_else(|| D::Error::custom("A2aPart 'type' must be a string"))?,
+            ),
+            (Some(k), Some(t)) => {
+                let ks = k
+                    .as_str()
+                    .ok_or_else(|| D::Error::custom("A2aPart 'kind' must be a string"))?;
+                let ts = t
+                    .as_str()
+                    .ok_or_else(|| D::Error::custom("A2aPart 'type' must be a string"))?;
+                if ks != ts {
+                    return Err(D::Error::custom(
+                        "A2aPart conflicting 'kind' and 'type' discriminators",
+                    ));
+                }
+                Some(ks)
+            }
+            (None, None) => None,
+        };
 
         match kind {
             Some("text") => {
+                ensure_only_allowed_part_keys(
+                    obj,
+                    &["kind", "type", "text", "metadata"],
+                    "A2aPart(text)",
+                )?;
                 let text = obj
                     .get("text")
                     .and_then(Value::as_str)
@@ -1241,93 +1514,141 @@ impl<'de> Deserialize<'de> for A2aPart {
                 })
             }
             Some("data") => {
+                ensure_only_allowed_part_keys(
+                    obj,
+                    &["kind", "type", "data", "mimeType", "mime_type", "metadata"],
+                    "A2aPart(data)",
+                )?;
                 let data = obj
                     .get("data")
                     .cloned()
                     .ok_or_else(|| D::Error::custom("A2aPart(data) missing field 'data'"))?;
-                let mime_type = obj
-                    .get("mimeType")
-                    .or_else(|| obj.get("mime_type"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let mime_type = match obj.get("mimeType").or_else(|| obj.get("mime_type")) {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                D::Error::custom("A2aPart(data) 'mimeType' must be a string")
+                            })?
+                            .to_string(),
+                    ),
+                };
                 Ok(Self::Data { data, mime_type })
             }
             Some("file") => {
-                let source = obj.get("file").and_then(Value::as_object).unwrap_or(obj);
-                let name = source
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let mime_type = source
-                    .get("mimeType")
-                    .or_else(|| source.get("mime_type"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let uri = source
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                if let Some(ref u) = uri {
-                    validate_external_https_url(u).map_err(D::Error::custom)?;
+                if let Some(nested_val) = obj.get("file") {
+                    ensure_only_allowed_part_keys(
+                        obj,
+                        &["kind", "type", "file", "metadata"],
+                        "A2aPart(file)",
+                    )?;
+                    let file_obj = nested_val.as_object().ok_or_else(|| {
+                        D::Error::custom("A2aPart(file) nested 'file' must be a JSON object")
+                    })?;
+                    ensure_only_allowed_part_keys(
+                        file_obj,
+                        &[
+                            "name",
+                            "mimeType",
+                            "mime_type",
+                            "uri",
+                            "bytesB64",
+                            "bytes_b64",
+                            "bytes",
+                        ],
+                        "A2aPart(file.file)",
+                    )?;
+                    parse_a2a_file_part_fields(file_obj)
+                } else {
+                    ensure_only_allowed_part_keys(
+                        obj,
+                        &[
+                            "kind",
+                            "type",
+                            "name",
+                            "mimeType",
+                            "mime_type",
+                            "uri",
+                            "bytesB64",
+                            "bytes_b64",
+                            "bytes",
+                            "metadata",
+                        ],
+                        "A2aPart(file)",
+                    )?;
+                    parse_a2a_file_part_fields(obj)
                 }
-                let bytes_b64 = source
-                    .get("bytesB64")
-                    .or_else(|| source.get("bytes_b64"))
-                    .or_else(|| source.get("bytes"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                Ok(Self::File {
-                    name,
-                    mime_type,
-                    uri,
-                    bytes_b64,
-                })
             }
             Some(other) => Err(D::Error::custom(format!("unknown A2aPart kind '{other}'"))),
             None => {
-                // Google A2A v1.0 ProtoJSON oneof fallback (`{"text": "..."}` / `{"data": {...}}` / `{"file": {...}}`)
-                if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                // Google A2A v1.0 ProtoJSON oneof (`{"text": "..."}` | `{"data": {...}}` | `{"file": {...}}`)
+                let arm_count = usize::from(obj.contains_key("text"))
+                    + usize::from(obj.contains_key("data"))
+                    + usize::from(obj.contains_key("file"));
+                if arm_count > 1 {
+                    return Err(D::Error::custom(
+                        "A2aPart ProtoJSON oneof cannot specify multiple arms ('text'/'data'/'file') simultaneously (RT-38)",
+                    ));
+                }
+                if obj.contains_key("text") {
+                    ensure_only_allowed_part_keys(
+                        obj,
+                        &["text", "metadata"],
+                        "A2aPart(oneof text)",
+                    )?;
+                    let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                        D::Error::custom("A2aPart(oneof text) 'text' must be a string")
+                    })?;
                     return Ok(Self::Text {
                         text: text.to_string(),
                     });
                 }
                 if let Some(data) = obj.get("data") {
-                    let mime_type = obj
-                        .get("mimeType")
-                        .or_else(|| obj.get("mime_type"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                    ensure_only_allowed_part_keys(
+                        obj,
+                        &["data", "mimeType", "mime_type", "metadata"],
+                        "A2aPart(oneof data)",
+                    )?;
+                    let mime_type = match obj.get("mimeType").or_else(|| obj.get("mime_type")) {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_str()
+                                .ok_or_else(|| {
+                                    D::Error::custom(
+                                        "A2aPart(oneof data) 'mimeType' must be a string",
+                                    )
+                                })?
+                                .to_string(),
+                        ),
+                    };
                     return Ok(Self::Data {
                         data: data.clone(),
                         mime_type,
                     });
                 }
-                if let Some(file_obj) = obj.get("file").and_then(Value::as_object) {
-                    let uri = file_obj
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    if let Some(ref u) = uri {
-                        validate_external_https_url(u).map_err(D::Error::custom)?;
-                    }
-                    return Ok(Self::File {
-                        name: file_obj
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        mime_type: file_obj
-                            .get("mimeType")
-                            .or_else(|| file_obj.get("mime_type"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        uri,
-                        bytes_b64: file_obj
-                            .get("bytesB64")
-                            .or_else(|| file_obj.get("bytes_b64"))
-                            .or_else(|| file_obj.get("bytes"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    });
+                if let Some(file_val) = obj.get("file") {
+                    ensure_only_allowed_part_keys(
+                        obj,
+                        &["file", "metadata"],
+                        "A2aPart(oneof file)",
+                    )?;
+                    let file_obj = file_val.as_object().ok_or_else(|| {
+                        D::Error::custom("A2aPart(oneof file) 'file' must be a JSON object")
+                    })?;
+                    ensure_only_allowed_part_keys(
+                        file_obj,
+                        &[
+                            "name",
+                            "mimeType",
+                            "mime_type",
+                            "uri",
+                            "bytesB64",
+                            "bytes_b64",
+                            "bytes",
+                        ],
+                        "A2aPart(oneof file.file)",
+                    )?;
+                    return parse_a2a_file_part_fields(file_obj);
                 }
                 Err(D::Error::custom(
                     "A2aPart object must specify 'kind' ('text' | 'data' | 'file') or ProtoJSON oneof field",
@@ -1337,20 +1658,122 @@ impl<'de> Deserialize<'de> for A2aPart {
     }
 }
 
+fn normalize_a2a_message_role(raw: &str) -> Result<&'static str, WebMcpGateError> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || has_invisible_bidi_or_control(raw)
+        || raw.chars().any(is_any_control_char)
+    {
+        return Err(WebMcpGateError::A2aProtocolError(
+            "A2aMessage 'role' must be trimmed printable 'user' or 'agent' without control characters (RT-38)"
+                .to_string(),
+        ));
+    }
+    match raw {
+        "user" | "ROLE_USER" => Ok("user"),
+        "agent" | "ROLE_AGENT" => Ok("agent"),
+        other => Err(WebMcpGateError::A2aProtocolError(format!(
+            "invalid A2aMessage role '{other}': expected strict 'user' or 'agent' (RT-38)"
+        ))),
+    }
+}
+
 /// Conversational or structured M2M message exchanged inside an [`A2aTask`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A2aMessage {
-    #[serde(default, alias = "message_id")]
+    #[serde(default)]
     pub message_id: String,
     pub role: String,
     pub parts: Vec<A2aPart>,
-    #[serde(default, alias = "task_id", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default, alias = "context_id", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+}
+
+impl A2aMessage {
+    /// Validates strict `user` / `agent` role membership, non-empty parts, external HTTPS file URIs,
+    /// ID control-character hygiene, and confused-deputy metadata guards (`RT-38`).
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        let _ = normalize_a2a_message_role(&self.role)?;
+        if self.parts.is_empty() {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aMessage requires at least one part in 'parts'".to_string(),
+            ));
+        }
+        if self.message_id.len() > 256
+            || has_invisible_bidi_or_control(&self.message_id)
+            || self.message_id.chars().any(is_any_control_char)
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aMessage 'messageId' exceeds 256 bytes or contains control characters"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref tid) = self.task_id
+            && (tid.len() > 256
+                || has_invisible_bidi_or_control(tid)
+                || tid.chars().any(is_any_control_char))
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aMessage 'taskId' exceeds 256 bytes or contains control characters".to_string(),
+            ));
+        }
+        if let Some(ref cid) = self.context_id
+            && (cid.len() > 256
+                || has_invisible_bidi_or_control(cid)
+                || cid.chars().any(is_any_control_char))
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aMessage 'contextId' exceeds 256 bytes or contains control characters"
+                    .to_string(),
+            ));
+        }
+        for part in &self.parts {
+            part.validate()?;
+        }
+        if let Some(ref meta) = self.metadata {
+            reject_confused_deputy_metadata(meta)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for A2aMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawA2aMessage {
+            #[serde(default, alias = "message_id")]
+            message_id: String,
+            role: String,
+            parts: Vec<A2aPart>,
+            #[serde(default, alias = "task_id")]
+            task_id: Option<String>,
+            #[serde(default, alias = "context_id")]
+            context_id: Option<String>,
+            #[serde(default)]
+            metadata: Option<Value>,
+        }
+
+        let raw = RawA2aMessage::deserialize(deserializer)?;
+        let canonical_role = normalize_a2a_message_role(&raw.role)
+            .map_err(D::Error::custom)?
+            .to_string();
+        let msg = Self {
+            message_id: raw.message_id,
+            role: canonical_role,
+            parts: raw.parts,
+            task_id: raw.task_id,
+            context_id: raw.context_id,
+            metadata: raw.metadata,
+        };
+        msg.validate().map_err(D::Error::custom)?;
+        Ok(msg)
+    }
 }
 
 /// Structured artifact emitted by an [`A2aTask`] (quotes, HITL challenges, auth challenges, receipts).
@@ -1368,6 +1791,31 @@ pub struct A2aArtifact {
     pub metadata: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
+}
+
+impl A2aArtifact {
+    /// Validates non-empty `artifact_id`, part file URLs, extension URIs, and metadata (`RT-38`).
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if self.artifact_id.trim().is_empty()
+            || self.artifact_id.len() > 256
+            || has_invisible_bidi_or_control(&self.artifact_id)
+            || self.artifact_id.chars().any(is_any_control_char)
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aArtifact 'artifactId' must be 1..=256 non-control characters".to_string(),
+            ));
+        }
+        for part in &self.parts {
+            part.validate()?;
+        }
+        if let Some(ref meta) = self.metadata {
+            reject_confused_deputy_metadata(meta)?;
+        }
+        for ext in &self.extensions {
+            validate_external_https_url(ext)?;
+        }
+        Ok(())
+    }
 }
 
 /// Constructs a canonical `ap2.hitl_challenge` [`A2aArtifact`] pinning `checkout_hash_sha256`,
@@ -1594,37 +2042,12 @@ impl<'de> Deserialize<'de> for A2aTask {
         }
 
         let raw = RawA2aTask::deserialize(deserializer)?;
-        if raw.id.trim().is_empty() || raw.context_id.trim().is_empty() {
-            return Err(D::Error::custom(
-                "A2aTask 'id' and 'contextId' must be non-empty",
-            ));
-        }
-        if raw.owner_company_id.is_some() != raw.owner_caller_id.is_some() {
-            return Err(D::Error::custom(
-                "invalid A2aTask snapshot: ownerCompanyId and ownerCallerId must both be present or both absent (RT-16)",
-            ));
-        }
         let has_ap2_artifact = raw.artifacts.iter().any(|art| {
             art.extensions
                 .iter()
                 .any(|u| is_ap2_mandate_extension_uri(u))
         });
-        if (raw.ap2_mandate_active || has_ap2_artifact) && !raw.security_locked {
-            return Err(D::Error::custom(
-                "invalid A2aTask snapshot: ap2MandateActive requires securityLocked=true (UCP-E-000006, RT-17)",
-            ));
-        }
-        if raw.history.len() > MAX_A2A_TASK_HISTORY {
-            return Err(D::Error::custom(format!(
-                "A2aTask history length {} exceeds limit {MAX_A2A_TASK_HISTORY}",
-                raw.history.len()
-            )));
-        }
-        for taint in &raw.mid_chain_failure_taints {
-            taint.validate().map_err(D::Error::custom)?;
-        }
-
-        Ok(Self {
+        let task = Self {
             id: raw.id,
             context_id: raw.context_id,
             status: raw.status,
@@ -1637,7 +2060,10 @@ impl<'de> Deserialize<'de> for A2aTask {
             security_locked: raw.security_locked,
             ap2_mandate_active: raw.ap2_mandate_active || has_ap2_artifact,
             mid_chain_failure_taints: raw.mid_chain_failure_taints,
-        })
+        };
+        task.validate_snapshot_invariants()
+            .map_err(D::Error::custom)?;
+        Ok(task)
     }
 }
 
@@ -1743,14 +2169,146 @@ impl A2aTask {
             .collect()
     }
 
-    /// Transitions the task to `next_state`, rejecting illegal or post-terminal transitions
-    /// fail-closed with [`WebMcpGateError::A2aProtocolError`].
+    /// Counts how many times this task has entered a paused state (`InputRequired` or
+    /// `AuthRequired`) across its lifecycle (`RT-35`).
+    #[must_use]
+    pub fn pause_cycle_count(&self) -> usize {
+        let recorded = self
+            .state_transitions
+            .iter()
+            .filter(|t| t.to.is_paused())
+            .count();
+        if recorded == 0 && self.status.state.is_paused() {
+            1
+        } else {
+            recorded
+        }
+    }
+
+    /// Appends a validated [`A2aArtifact`] onto this task, enforcing [`MAX_A2A_TASK_ARTIFACTS`]
+    /// (`32`) fail-closed (`RT-35`, `RT-38`).
+    pub fn push_artifact(&mut self, artifact: A2aArtifact) -> Result<(), WebMcpGateError> {
+        artifact.validate()?;
+        if self.artifacts.len() >= MAX_A2A_TASK_ARTIFACTS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.artifacts".to_string(),
+                limit: MAX_A2A_TASK_ARTIFACTS,
+            });
+        }
+        self.artifacts.push(artifact);
+        Ok(())
+    }
+
+    /// Validates task structural, capacity (`MAX_A2A_TASK_HISTORY`, `MAX_A2A_TASK_ARTIFACTS`,
+    /// `MAX_A2A_PAUSE_CYCLES`, `MAX_A2A_STATE_TRANSITIONS`), owner-pairing (`RT-16`), UCP security-lock
+    /// (`RT-17`), and confused-deputy metadata (`RT-38`) invariants.
+    pub fn validate_snapshot_invariants(&self) -> Result<(), WebMcpGateError> {
+        if self.id.trim().is_empty()
+            || self.context_id.trim().is_empty()
+            || self.id.len() > 256
+            || self.context_id.len() > 256
+            || has_invisible_bidi_or_control(&self.id)
+            || has_invisible_bidi_or_control(&self.context_id)
+            || self.id.chars().any(is_any_control_char)
+            || self.context_id.chars().any(is_any_control_char)
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aTask 'id' and 'contextId' must be 1..=256 non-control characters".to_string(),
+            ));
+        }
+        if self.owner_company_id.is_some() != self.owner_caller_id.is_some() {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "invalid A2aTask snapshot: ownerCompanyId and ownerCallerId must both be present or both absent (RT-16)"
+                    .to_string(),
+            ));
+        }
+        let has_ap2_artifact = self.artifacts.iter().any(|art| {
+            art.extensions
+                .iter()
+                .any(|u| is_ap2_mandate_extension_uri(u))
+        });
+        if (self.ap2_mandate_active || has_ap2_artifact) && !self.security_locked {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "invalid A2aTask snapshot: ap2MandateActive requires securityLocked=true (UCP-E-000006, RT-17)"
+                    .to_string(),
+            ));
+        }
+        if self.history.len() > MAX_A2A_TASK_HISTORY {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.history".to_string(),
+                limit: MAX_A2A_TASK_HISTORY,
+            });
+        }
+        if self.artifacts.len() > MAX_A2A_TASK_ARTIFACTS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.artifacts".to_string(),
+                limit: MAX_A2A_TASK_ARTIFACTS,
+            });
+        }
+        if self.state_transitions.len() > MAX_A2A_STATE_TRANSITIONS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.state_transitions".to_string(),
+                limit: MAX_A2A_STATE_TRANSITIONS,
+            });
+        }
+        if self.pause_cycle_count() > MAX_A2A_PAUSE_CYCLES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.pause_cycles".to_string(),
+                limit: MAX_A2A_PAUSE_CYCLES,
+            });
+        }
+        for (idx, tr) in self.state_transitions.iter().enumerate() {
+            if !tr.from.can_transition_to(tr.to) {
+                return Err(WebMcpGateError::A2aProtocolError(format!(
+                    "invalid A2aTask state_transitions[{idx}]: '{}' -> '{}'",
+                    tr.from.as_kebab_str(),
+                    tr.to.as_kebab_str()
+                )));
+            }
+            if let Some(next_tr) = self.state_transitions.get(idx + 1)
+                && tr.to != next_tr.from
+            {
+                return Err(WebMcpGateError::A2aProtocolError(
+                    "discontinuous A2aTask state_transitions chain".to_string(),
+                ));
+            }
+        }
+        if let Some(last_tr) = self.state_transitions.last()
+            && last_tr.to != self.status.state
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aTask final state_transitions target does not match status.state".to_string(),
+            ));
+        }
+        if let Some(ref status_msg) = self.status.message {
+            status_msg.validate()?;
+        }
+        for msg in &self.history {
+            msg.validate()?;
+        }
+        for art in &self.artifacts {
+            art.validate()?;
+        }
+        if let Some(ref meta) = self.metadata {
+            reject_confused_deputy_metadata(meta)?;
+        }
+        for taint in &self.mid_chain_failure_taints {
+            taint.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Transitions the task to `next_state`, rejecting illegal, post-terminal, or bounded
+    /// pause-loop (`> 8` pauses, `RT-35`) transitions fail-closed.
     pub fn transition_to(
         &mut self,
         next_state: TaskState,
         status_message: Option<A2aMessage>,
         reason: Option<String>,
     ) -> Result<(), WebMcpGateError> {
+        if let Some(ref msg) = status_message {
+            msg.validate()?;
+        }
         let current = self.status.state;
         if !current.can_transition_to(next_state) {
             return Err(WebMcpGateError::A2aProtocolError(format!(
@@ -1759,6 +2317,18 @@ impl A2aTask {
                 current.as_kebab_str(),
                 next_state.as_kebab_str()
             )));
+        }
+        if next_state.is_paused() && self.pause_cycle_count() >= MAX_A2A_PAUSE_CYCLES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.pause_cycles".to_string(),
+                limit: MAX_A2A_PAUSE_CYCLES,
+            });
+        }
+        if self.state_transitions.len() >= MAX_A2A_STATE_TRANSITIONS {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.state_transitions".to_string(),
+                limit: MAX_A2A_STATE_TRANSITIONS,
+            });
         }
         self.state_transitions.push(TaskStateTransition {
             from: current,
@@ -1769,10 +2339,25 @@ impl A2aTask {
         self.status.message = status_message;
         Ok(())
     }
+
+    fn force_reject_terminal(&mut self, reason: String) {
+        if self.status.state.is_terminal() {
+            return;
+        }
+        let current = self.status.state;
+        if self.state_transitions.len() < MAX_A2A_STATE_TRANSITIONS
+            && current.can_transition_to(TaskState::Rejected)
+        {
+            self.state_transitions.push(TaskStateTransition {
+                from: current,
+                to: TaskState::Rejected,
+                reason: Some(reason),
+            });
+        }
+        self.status.state = TaskState::Rejected;
+    }
 }
 
-const MAX_A2A_STORE_TASKS: usize = 4_096;
-const MAX_A2A_TASK_HISTORY: usize = 128;
 const MAX_A2A_CONTEXT_LOCKS: usize = 4_096;
 const MAX_A2A_X402_CHALLENGES: usize = 4_096;
 const MAX_A2A_DPOP_JTIS: usize = 8_192;
@@ -1898,6 +2483,9 @@ fn mint_csprng_hex128(prefix: &str, fallback_seq: u64) -> String {
 #[derive(Debug, Clone)]
 pub struct A2aTaskStore {
     tasks: BTreeMap<String, A2aTask>,
+    task_touch_seq: BTreeMap<String, u64>,
+    touch_clock: u64,
+    max_tasks: usize,
     task_owners: BTreeMap<String, (CompanyId, PrincipalId)>,
     task_security_locks: BTreeMap<String, bool>,
     context_security_locks: BoundedLruMap<String, bool>,
@@ -1915,11 +2503,14 @@ impl Default for A2aTaskStore {
 }
 
 impl A2aTaskStore {
-    /// Creates an empty [`A2aTaskStore`].
+    /// Creates an empty [`A2aTaskStore`] bounded to [`MAX_A2A_TASKS`] (`4_096`).
     #[must_use]
     pub fn new() -> Self {
         Self {
             tasks: BTreeMap::new(),
+            task_touch_seq: BTreeMap::new(),
+            touch_clock: 0,
+            max_tasks: MAX_A2A_TASKS,
             task_owners: BTreeMap::new(),
             task_security_locks: BTreeMap::new(),
             context_security_locks: BoundedLruMap::new(MAX_A2A_CONTEXT_LOCKS, A2A_STATE_TTL_SECS),
@@ -1928,6 +2519,28 @@ impl A2aTaskStore {
             dpop_jti_cache: BoundedLruMap::new(MAX_A2A_DPOP_JTIS, A2A_STATE_TTL_SECS),
             next_seq: 0,
             require_bearer_or_x402_auth: false,
+        }
+    }
+
+    /// Configures an explicit maximum task capacity (`1..=MAX_A2A_TASKS`) with terminal-task LRU
+    /// eviction (`RT-35`).
+    #[must_use]
+    pub fn with_max_tasks(mut self, max_tasks: usize) -> Self {
+        self.max_tasks = max_tasks.clamp(1, MAX_A2A_TASKS);
+        self
+    }
+
+    /// Configured maximum task capacity for this store (`RT-35`).
+    #[must_use]
+    pub const fn max_tasks(&self) -> usize {
+        self.max_tasks
+    }
+
+    fn touch_task(&mut self, task_id: &str) {
+        if self.tasks.contains_key(task_id) {
+            self.touch_clock = self.touch_clock.saturating_add(1);
+            self.task_touch_seq
+                .insert(task_id.to_string(), self.touch_clock);
         }
     }
 
@@ -1958,8 +2571,9 @@ impl A2aTaskStore {
         self.tasks.get(task_id)
     }
 
-    /// Looks up a mutable task reference by `task_id`.
+    /// Looks up a mutable task reference by `task_id` and updates its LRU touch sequence.
     pub fn get_task_mut(&mut self, task_id: &str) -> Option<&mut A2aTask> {
+        self.touch_task(task_id);
         self.tasks.get_mut(task_id)
     }
 
@@ -2098,41 +2712,30 @@ impl A2aTaskStore {
                 task.id
             )));
         }
-        if task.owner_company_id.is_some() != task.owner_caller_id.is_some() {
-            return Err(WebMcpGateError::A2aProtocolError(
-                "A2aTask must bind both owner_company_id and owner_caller_id together (RT-16)"
-                    .to_string(),
-            ));
-        }
-        let has_ap2_artifact = task.artifacts.iter().any(|art| {
-            art.extensions
-                .iter()
-                .any(|u| is_ap2_mandate_extension_uri(u))
-        });
-        if (task.ap2_mandate_active || has_ap2_artifact) && !task.security_locked {
-            return Err(WebMcpGateError::A2aProtocolError(
-                "A2aTask with ap2_mandate_active requires security_locked=true (UCP-E-000006, RT-17)"
-                    .to_string(),
-            ));
-        }
-        for taint in &task.mid_chain_failure_taints {
-            taint.validate()?;
-        }
-        if self.tasks.len() >= MAX_A2A_STORE_TASKS {
-            // Evict oldest terminal task if possible; otherwise reject fail-closed (`RT-35`).
+        task.validate_snapshot_invariants()?;
+        if self.tasks.len() >= self.max_tasks {
+            // Evict least-recently-used terminal task if possible; otherwise reject fail-closed (`RT-35`).
             if let Some(evict_id) = self
                 .tasks
                 .iter()
-                .find(|(_, t)| t.status.state.is_terminal())
+                .filter(|(_, t)| t.status.state.is_terminal())
+                .min_by_key(|(k, _)| {
+                    (
+                        self.task_touch_seq.get(*k).copied().unwrap_or(0),
+                        (*k).clone(),
+                    )
+                })
                 .map(|(k, _)| k.clone())
             {
                 self.tasks.remove(&evict_id);
+                self.task_touch_seq.remove(&evict_id);
                 self.task_owners.remove(&evict_id);
                 self.task_security_locks.remove(&evict_id);
+                self.issued_x402_challenges.remove(&evict_id);
             } else {
                 return Err(WebMcpGateError::CapacityExceeded {
                     container: "A2aTaskStore".to_string(),
-                    limit: MAX_A2A_STORE_TASKS,
+                    limit: self.max_tasks,
                 });
             }
         }
@@ -2161,12 +2764,20 @@ impl A2aTaskStore {
                 );
             }
         }
-        self.tasks.insert(task.id.clone(), task);
+        let task_id = task.id.clone();
+        self.tasks.insert(task_id.clone(), task);
+        self.touch_task(&task_id);
         Ok(())
     }
 
     /// Cancels an active non-terminal task, rejecting unknown or already-terminal tasks.
     pub fn cancel_task(&mut self, task_id: &str) -> Result<&A2aTask, WebMcpGateError> {
+        if !self.tasks.contains_key(task_id) {
+            return Err(WebMcpGateError::A2aProtocolError(format!(
+                "task '{task_id}' not found"
+            )));
+        }
+        self.touch_task(task_id);
         let Some(task) = self.tasks.get_mut(task_id) else {
             return Err(WebMcpGateError::A2aProtocolError(format!(
                 "task '{task_id}' not found"
@@ -2177,6 +2788,7 @@ impl A2aTaskStore {
             None,
             Some("canceled via tasks/cancel".to_string()),
         )?;
+        self.issued_x402_challenges.remove(&task_id.to_string());
         Ok(task)
     }
 
@@ -2391,6 +3003,7 @@ fn has_any_present_key(obj: &Value, keys: &[&str]) -> bool {
 }
 
 fn append_bounded_history(task: &mut A2aTask, message: A2aMessage) -> Result<(), WebMcpGateError> {
+    message.validate()?;
     if task.history.len() >= MAX_A2A_TASK_HISTORY {
         return Err(WebMcpGateError::CapacityExceeded {
             container: "A2aTask.history".to_string(),
@@ -2554,11 +3167,22 @@ fn verify_inline_or_context_caller_auth(
             return Ok(Some(existing_caller.clone()));
         }
 
+        let has_v2_hdr_key =
+            !matches!(directives.get("paymentSignature"), None | Some(Value::Null));
+        let has_v1_hdr_key = !matches!(directives.get("xPayment"), None | Some(Value::Null));
+        if has_v2_hdr_key && has_v1_hdr_key {
+            return Err(WebMcpGateError::SalesMandateError(
+                "conflicting x402 fields: cannot supply both 'paymentSignature' (v2) and 'xPayment' (v1) simultaneously (RT-36)"
+                    .to_string(),
+            ));
+        }
+
         let raw_proof_val = directives
             .get("x402PaymentProof")
             .or_else(|| directives.get("x402_payment_proof"))
             .or_else(|| directives.get("paymentSignature"))
-            .or_else(|| directives.get("xPayment"));
+            .or_else(|| directives.get("xPayment"))
+            .filter(|v| !v.is_null());
 
         let Some(proof_val) = raw_proof_val else {
             if has_any_present_key(
@@ -2573,17 +3197,36 @@ fn verify_inline_or_context_caller_auth(
             return Ok(None);
         };
 
+        let required_field_version = if has_v2_hdr_key {
+            Some(X402ProtocolVersion::V2)
+        } else if has_v1_hdr_key {
+            Some(X402ProtocolVersion::V1)
+        } else {
+            None
+        };
+
         let proof: X402PaymentProof = if let Some(b64_hdr) = proof_val.as_str() {
-            let hdr_name = if directives.get("xPayment").is_some() {
-                "X-PAYMENT"
-            } else {
-                "PAYMENT-SIGNATURE"
+            let hdr_name = match required_field_version {
+                Some(X402ProtocolVersion::V1) => "X-PAYMENT",
+                _ => "PAYMENT-SIGNATURE",
             };
             X402PaymentProof::decode_header(hdr_name, b64_hdr)?
         } else {
-            serde_json::from_value(proof_val.clone()).map_err(|e| {
-                WebMcpGateError::SalesMandateError(format!("invalid X402PaymentProof payload: {e}"))
-            })?
+            let parsed: X402PaymentProof =
+                serde_json::from_value(proof_val.clone()).map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid X402PaymentProof payload: {e}"
+                    ))
+                })?;
+            if let Some(expected_ver) = required_field_version
+                && parsed.version != expected_ver
+            {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "x402 field/version mismatch: field requires {:?}, proof declared {:?} (RT-36)",
+                    expected_ver, parsed.version
+                )));
+            }
+            parsed
         };
 
         let challenge = store
@@ -2616,11 +3259,11 @@ fn verify_inline_or_context_caller_auth(
                     .to_string(),
             ));
         }
-        let proof_hash = ctx.x402_replay_ledger.verify_and_record_proof(
-            &proof,
+        let proof_hash = proof.verify_against_challenge_with_ledger(
             &challenge,
             &key_rec.verifying_key,
             ctx.now_unix,
+            ctx.x402_replay_ledger,
         )?;
         store.issued_x402_challenges.remove(&task.id);
 
@@ -2858,6 +3501,12 @@ fn apply_working_step_with_context(
                 Some("resumed auth-required task without verified cryptographic proof".to_string()),
             );
         }
+        if task.pause_cycle_count() >= MAX_A2A_PAUSE_CYCLES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.pause_cycles".to_string(),
+                limit: MAX_A2A_PAUSE_CYCLES,
+            });
+        }
         let endpoint_url = ctx
             .agent_card
             .effective_interfaces()
@@ -2895,7 +3544,7 @@ fn apply_working_step_with_context(
             challenge_payload,
             "Verified cryptographic DPoP or x402 payment signature required before proceeding",
         );
-        task.artifacts.push(challenge_art);
+        task.push_artifact(challenge_art)?;
         return task.transition_to(
             TaskState::AuthRequired,
             None,
@@ -2956,9 +3605,15 @@ fn apply_working_step_with_context(
                 action_name,
                 "Signed AP2 Intent/Cart/Payment mandates and Trusted-Surface HitlApprovalTicket required",
             );
+            if task.pause_cycle_count() >= MAX_A2A_PAUSE_CYCLES {
+                return Err(WebMcpGateError::CapacityExceeded {
+                    container: "A2aTask.pause_cycles".to_string(),
+                    limit: MAX_A2A_PAUSE_CYCLES,
+                });
+            }
             task.latch_security_lock(true);
             store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
-            task.artifacts.push(challenge_art);
+            task.push_artifact(challenge_art)?;
             return task.transition_to(
                 TaskState::InputRequired,
                 None,
@@ -3135,9 +3790,15 @@ fn apply_working_step_with_context(
                         ),
                     );
                 }
+                if task.pause_cycle_count() >= MAX_A2A_PAUSE_CYCLES {
+                    return Err(WebMcpGateError::CapacityExceeded {
+                        container: "A2aTask.pause_cycles".to_string(),
+                        limit: MAX_A2A_PAUSE_CYCLES,
+                    });
+                }
                 task.latch_security_lock(true);
                 store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
-                task.artifacts.push(challenge_artifact);
+                task.push_artifact(challenge_artifact)?;
                 return task.transition_to(
                     TaskState::InputRequired,
                     None,
@@ -3184,7 +3845,7 @@ fn apply_working_step_with_context(
 
                 let art_id = format!("{}-result-{}", task.id, task.artifacts.len() + 1);
                 let hitl_verified = settlement_receipt.hitl_ticket_hash_sha256.is_some();
-                task.artifacts.push(A2aArtifact {
+                task.push_artifact(A2aArtifact {
                     artifact_id: art_id,
                     name: Some("a2a.task_result".to_string()),
                     description: Some(
@@ -3204,7 +3865,7 @@ fn apply_working_step_with_context(
                     }],
                     metadata: None,
                     extensions: negotiated.active_extensions.clone(),
-                });
+                })?;
                 return task.transition_to(
                     TaskState::Completed,
                     None,
@@ -3255,7 +3916,7 @@ fn apply_working_step_with_context(
     };
 
     let art_id = format!("{}-result-{}", task.id, task.artifacts.len() + 1);
-    task.artifacts.push(A2aArtifact {
+    task.push_artifact(A2aArtifact {
         artifact_id: art_id,
         name: Some("a2a.task_result".to_string()),
         description: Some("Completed non-consequential A2A sales task execution".to_string()),
@@ -3271,7 +3932,7 @@ fn apply_working_step_with_context(
         }],
         metadata: None,
         extensions: negotiated.active_extensions.clone(),
-    });
+    })?;
     task.transition_to(
         TaskState::Completed,
         None,
@@ -3387,6 +4048,12 @@ fn apply_working_step_without_context(
                 "alg": "EdDSA",
             })
         };
+        if task.pause_cycle_count() >= MAX_A2A_PAUSE_CYCLES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.pause_cycles".to_string(),
+                limit: MAX_A2A_PAUSE_CYCLES,
+            });
+        }
         let art_id = format!("{}-auth-{}", task.id, task.artifacts.len() + 1);
         let challenge_art = build_auth_challenge_artifact(
             &art_id,
@@ -3394,7 +4061,7 @@ fn apply_working_step_without_context(
             challenge_payload,
             "Authentication or x402 payment signature required before proceeding",
         );
-        task.artifacts.push(challenge_art);
+        task.push_artifact(challenge_art)?;
         return task.transition_to(
             TaskState::AuthRequired,
             None,
@@ -3453,6 +4120,12 @@ fn apply_working_step_without_context(
         let checkout_hash = str_field(directives, &["checkoutHashSha256", "checkout_hash_sha256"])
             .unwrap_or(&computed_hash);
 
+        if task.pause_cycle_count() >= MAX_A2A_PAUSE_CYCLES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "A2aTask.pause_cycles".to_string(),
+                limit: MAX_A2A_PAUSE_CYCLES,
+            });
+        }
         let art_id = format!("{}-hitl-{}", task.id, task.artifacts.len() + 1);
         let challenge_art = build_hitl_challenge_artifact(
             &art_id,
@@ -3463,7 +4136,7 @@ fn apply_working_step_without_context(
             "Explicit HITL approval ticket and AP2 PaymentMandate required for consequential sales action",
         );
         task.latch_security_lock(true);
-        task.artifacts.push(challenge_art);
+        task.push_artifact(challenge_art)?;
         return task.transition_to(
             TaskState::InputRequired,
             None,
@@ -3472,7 +4145,7 @@ fn apply_working_step_without_context(
     }
 
     let art_id = format!("{}-result-{}", task.id, task.artifacts.len() + 1);
-    task.artifacts.push(A2aArtifact {
+    task.push_artifact(A2aArtifact {
         artifact_id: art_id,
         name: Some("a2a.task_result".to_string()),
         description: Some("Completed non-consequential A2A discovery task".to_string()),
@@ -3487,7 +4160,7 @@ fn apply_working_step_without_context(
         }],
         metadata: None,
         extensions: Vec::new(),
-    });
+    })?;
     task.transition_to(
         TaskState::Completed,
         None,
@@ -3495,8 +4168,65 @@ fn apply_working_step_without_context(
     )
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct A2aTaskView<'a> {
+    id: &'a str,
+    context_id: &'a str,
+    status: &'a TaskStatus,
+    #[serde(skip_serializing_if = "<[A2aArtifact]>::is_empty")]
+    artifacts: &'a [A2aArtifact],
+    #[serde(skip_serializing_if = "<[A2aMessage]>::is_empty")]
+    history: &'a [A2aMessage],
+    #[serde(skip_serializing_if = "<[TaskStateTransition]>::is_empty")]
+    state_transitions: &'a [TaskStateTransition],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: &'a Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_company_id: &'a Option<CompanyId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_caller_id: &'a Option<PrincipalId>,
+    security_locked: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ap2_mandate_active: bool,
+    #[serde(skip_serializing_if = "<[MidChainFailureTaint]>::is_empty")]
+    mid_chain_failure_taints: &'a [MidChainFailureTaint],
+}
+
+fn serialize_task_view_jsonrpc(id: Value, found: &A2aTask, params: &Value) -> Value {
+    let history_slice: &[A2aMessage] = if let Some(history_len_u64) = params
+        .get("historyLength")
+        .or_else(|| params.get("history_length"))
+        .and_then(Value::as_u64)
+    {
+        let keep = usize::try_from(history_len_u64).unwrap_or(found.history.len());
+        if keep < found.history.len() {
+            &found.history[found.history.len() - keep..]
+        } else {
+            &found.history
+        }
+    } else {
+        &found.history
+    };
+    let view = A2aTaskView {
+        id: &found.id,
+        context_id: &found.context_id,
+        status: &found.status,
+        artifacts: &found.artifacts,
+        history: history_slice,
+        state_transitions: &found.state_transitions,
+        metadata: &found.metadata,
+        owner_company_id: &found.owner_company_id,
+        owner_caller_id: &found.owner_caller_id,
+        security_locked: found.security_locked,
+        ap2_mandate_active: found.ap2_mandate_active,
+        mid_chain_failure_taints: &found.mid_chain_failure_taints,
+    };
+    jsonrpc_ok(id, &view)
+}
+
 /// Processes a Google A2A v1.0 JSON-RPC 2.0 request against `store` with full cryptographic
-/// [`A2aExecutionContext`] verification (`RT-01`, `RT-02`, `RT-16`, `RT-17`).
+/// [`A2aExecutionContext`] verification (`RT-01`, `RT-02`, `RT-16`, `RT-17`, `RT-35`..`RT-38`).
 pub fn handle_a2a_jsonrpc_with_context(
     req: &Value,
     store: &mut A2aTaskStore,
@@ -3522,6 +4252,16 @@ pub fn handle_a2a_jsonrpc_with_context(
 
     match method {
         "message/send" | "SendMessage" => {
+            if let Some(meta) = params.get("metadata")
+                && !meta.is_null()
+                && let Err(e) = reject_confused_deputy_metadata(meta)
+            {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("invalid params.metadata: {e}"),
+                );
+            }
             let Some(msg_val) = params.get("message") else {
                 return jsonrpc_err(
                     id,
@@ -3637,7 +4377,9 @@ pub fn handle_a2a_jsonrpc_with_context(
                     message.task_id = Some(task.id.clone());
                     message.context_id = Some(task.context_id.clone());
                     if let Err(e) = append_bounded_history(task, message) {
-                        return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                        let msg = e.to_string();
+                        task.force_reject_terminal(msg.clone());
+                        return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
                     }
                     if task.status.state != TaskState::Working
                         && let Err(e) = task.transition_to(
@@ -3646,7 +4388,9 @@ pub fn handle_a2a_jsonrpc_with_context(
                             Some("resumed task via message/send".to_string()),
                         )
                     {
-                        return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                        let msg = e.to_string();
+                        task.force_reject_terminal(msg.clone());
+                        return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
                     }
                     (was_ir, was_ar, task.id.clone(), task.context_id.clone())
                 };
@@ -3677,8 +4421,12 @@ pub fn handle_a2a_jsonrpc_with_context(
                     was_auth_required,
                     pre_dpop,
                 );
+                if let Err(ref e) = step_res {
+                    task_owned.force_reject_terminal(e.to_string());
+                }
                 let snapshot = task_owned.clone();
-                store.tasks.insert(task_id_cl, task_owned);
+                store.tasks.insert(task_id_cl.clone(), task_owned);
+                store.touch_task(&task_id_cl);
                 if let Err(e) = step_res {
                     return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
                 }
@@ -3689,18 +4437,11 @@ pub fn handle_a2a_jsonrpc_with_context(
                 if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
                     return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
                 }
-                if negotiated.security_locked || previously_locked {
-                    store.latch_security_lock(&context_id, &task_id, ctx.now_unix);
-                }
 
                 message.task_id = Some(task_id.clone());
                 message.context_id = Some(context_id.clone());
 
                 let mut task = if let Some(ref caller) = ctx.caller {
-                    store.task_owners.insert(
-                        task_id.clone(),
-                        (caller.company_id.clone(), caller.caller_id.clone()),
-                    );
                     A2aTask::new_submitted_for_owner(
                         task_id,
                         context_id,
@@ -3781,6 +4522,16 @@ pub fn handle_a2a_jsonrpc_with_context(
                     &format!("A2A task '{task_id}' not found"),
                 );
             }
+            if let Some(meta) = params.get("metadata")
+                && !meta.is_null()
+                && let Err(e) = reject_confused_deputy_metadata(meta)
+            {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("invalid params.metadata: {e}"),
+                );
+            }
             let Some(found_ctx_id) = store.get_task(task_id).map(|t| t.context_id.clone()) else {
                 return jsonrpc_err(
                     id,
@@ -3796,6 +4547,7 @@ pub fn handle_a2a_jsonrpc_with_context(
             if negotiated.security_locked {
                 store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
             }
+            store.touch_task(task_id);
             let Some(found) = store.get_task(task_id) else {
                 return jsonrpc_err(
                     id,
@@ -3803,20 +4555,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                     &format!("A2A task '{task_id}' not found"),
                 );
             };
-
-            let mut task_view = found.clone();
-            if let Some(history_len_u64) = params
-                .get("historyLength")
-                .or_else(|| params.get("history_length"))
-                .and_then(Value::as_u64)
-            {
-                let keep = usize::try_from(history_len_u64).unwrap_or(task_view.history.len());
-                if keep < task_view.history.len() {
-                    let start = task_view.history.len() - keep;
-                    task_view.history = task_view.history.split_off(start);
-                }
-            }
-            jsonrpc_ok(id, &task_view)
+            serialize_task_view_jsonrpc(id, found, params)
         }
         "tasks/cancel" | "CancelTask" => {
             let Some(task_id) = params
@@ -3855,6 +4594,16 @@ pub fn handle_a2a_jsonrpc_with_context(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
                     &format!("A2A task '{task_id}' not found"),
+                );
+            }
+            if let Some(meta) = params.get("metadata")
+                && !meta.is_null()
+                && let Err(e) = reject_confused_deputy_metadata(meta)
+            {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("invalid params.metadata: {e}"),
                 );
             }
             let Some(found_ctx_id) = store.get_task(task_id).map(|t| t.context_id.clone()) else {
@@ -3912,6 +4661,16 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
 
     match method {
         "message/send" | "SendMessage" => {
+            if let Some(meta) = params.get("metadata")
+                && !meta.is_null()
+                && let Err(e) = reject_confused_deputy_metadata(meta)
+            {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("invalid params.metadata: {e}"),
+                );
+            }
             let Some(msg_val) = params.get("message") else {
                 return jsonrpc_err(
                     id,
@@ -3993,7 +4752,9 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                 message.task_id = Some(task.id.clone());
                 message.context_id = Some(task.context_id.clone());
                 if let Err(e) = append_bounded_history(task, message) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    let msg = e.to_string();
+                    task.force_reject_terminal(msg.clone());
+                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
                 }
 
                 if task.status.state != TaskState::Working
@@ -4003,7 +4764,9 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                         Some("resumed task via message/send".to_string()),
                     )
                 {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    let msg = e.to_string();
+                    task.force_reject_terminal(msg.clone());
+                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
                 }
 
                 if let Err(e) = apply_working_step_without_context(
@@ -4013,7 +4776,9 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     was_input_required,
                     was_auth_required,
                 ) {
-                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+                    let msg = e.to_string();
+                    task.force_reject_terminal(msg.clone());
+                    return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &msg);
                 }
                 let snapshot = task.clone();
                 jsonrpc_ok(id, &snapshot)
@@ -4072,6 +4837,17 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     &format!("A2A task '{task_id}' not found"),
                 );
             }
+            if let Some(meta) = params.get("metadata")
+                && !meta.is_null()
+                && let Err(e) = reject_confused_deputy_metadata(meta)
+            {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("invalid params.metadata: {e}"),
+                );
+            }
+            store.touch_task(task_id);
             let Some(found) = store.get_task(task_id) else {
                 return jsonrpc_err(
                     id,
@@ -4079,20 +4855,7 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     &format!("A2A task '{task_id}' not found"),
                 );
             };
-
-            let mut task_view = found.clone();
-            if let Some(history_len_u64) = params
-                .get("historyLength")
-                .or_else(|| params.get("history_length"))
-                .and_then(Value::as_u64)
-            {
-                let keep = usize::try_from(history_len_u64).unwrap_or(task_view.history.len());
-                if keep < task_view.history.len() {
-                    let start = task_view.history.len() - keep;
-                    task_view.history = task_view.history.split_off(start);
-                }
-            }
-            jsonrpc_ok(id, &task_view)
+            serialize_task_view_jsonrpc(id, found, params)
         }
         "tasks/cancel" | "CancelTask" => {
             let Some(task_id) = params
@@ -4114,6 +4877,16 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
                     &format!("A2A task '{task_id}' not found"),
+                );
+            }
+            if let Some(meta) = params.get("metadata")
+                && !meta.is_null()
+                && let Err(e) = reject_confused_deputy_metadata(meta)
+            {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("invalid params.metadata: {e}"),
                 );
             }
 
@@ -5905,6 +6678,684 @@ mod tests {
                 .context_unacknowledged_failure_hashes("ctx-pizza-guard", None, 1_700_000_121)
                 .is_empty()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt35_a2a_enforces_pause_cycle_cap_history_artifact_caps_and_terminal_lru_eviction()
+    -> Result<(), WebMcpGateError> {
+        assert_eq!(MAX_A2A_TASKS, 4_096);
+        assert_eq!(MAX_A2A_TASK_HISTORY, 64);
+        assert_eq!(MAX_A2A_TASK_ARTIFACTS, 32);
+        assert_eq!(MAX_A2A_PAUSE_CYCLES, 8);
+
+        // 1. Direct `A2aTask::transition_to` pause-loop cap: pauses 1..=8 succeed; pause #9 fails
+        //    with `WebMcpGateError::CapacityExceeded { limit: 8 }`!
+        let mut task = A2aTask::new_submitted("task-pause-cap-01", "ctx-pause-cap-01");
+        task.transition_to(TaskState::Working, None, None)?;
+        for cycle in 1..=MAX_A2A_PAUSE_CYCLES {
+            let pause_state = if cycle % 2 == 0 {
+                TaskState::AuthRequired
+            } else {
+                TaskState::InputRequired
+            };
+            task.transition_to(pause_state, None, Some(format!("pause #{cycle}")))?;
+            assert_eq!(task.pause_cycle_count(), cycle);
+            task.transition_to(TaskState::Working, None, Some(format!("resume #{cycle}")))?;
+        }
+        assert!(matches!(
+            task.transition_to(TaskState::InputRequired, None, Some("pause #9".to_string())),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_A2A_PAUSE_CYCLES,
+                ..
+            })
+        ));
+        assert!(matches!(
+            task.transition_to(
+                TaskState::AuthRequired,
+                None,
+                Some("pause #9 auth".to_string())
+            ),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_A2A_PAUSE_CYCLES,
+                ..
+            })
+        ));
+
+        // JSON-RPC `message/send` resuming a task already at `MAX_A2A_PAUSE_CYCLES` (8) into a 9th
+        // pause returns `A2A_ERR_ILLEGAL_STATE` (`-32002`) AND permanently closes the task as `Rejected`!
+        let mut rpc_store = A2aTaskStore::new();
+        let mut capped_task = A2aTask::new_submitted("task-rpc-pause8", "ctx-rpc-pause8");
+        capped_task.transition_to(TaskState::Working, None, None)?;
+        for cycle in 1..MAX_A2A_PAUSE_CYCLES {
+            capped_task.transition_to(TaskState::AuthRequired, None, None)?;
+            capped_task.transition_to(TaskState::Working, None, None)?;
+            let _ = cycle;
+        }
+        capped_task.transition_to(TaskState::AuthRequired, None, None)?;
+        assert_eq!(capped_task.pause_cycle_count(), MAX_A2A_PAUSE_CYCLES);
+        rpc_store.insert_task(capped_task)?;
+
+        // Construct a scenario where `handle_a2a_jsonrpc_with_context` attempts a 9th pause:
+        // caller resumes without auth proof when `needs_x402` on an `InputRequired` -> `AuthRequired`
+        // transition after 8 prior pauses!
+        let mut rpc_task_ir = A2aTask::new_submitted("task-rpc-ir8", "ctx-rpc-ir8");
+        rpc_task_ir.transition_to(TaskState::Working, None, None)?;
+        for _ in 1..MAX_A2A_PAUSE_CYCLES {
+            rpc_task_ir.transition_to(TaskState::InputRequired, None, None)?;
+            rpc_task_ir.transition_to(TaskState::Working, None, None)?;
+        }
+        rpc_task_ir.transition_to(TaskState::InputRequired, None, None)?;
+        assert_eq!(rpc_task_ir.pause_cycle_count(), MAX_A2A_PAUSE_CYCLES);
+        rpc_store.insert_task(rpc_task_ir)?;
+
+        let ninth_pause_resp = handle_a2a_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "taskId": "task-rpc-ir8",
+                        "contextId": "ctx-rpc-ir8",
+                        "parts": [{
+                            "kind": "data",
+                            "data": {
+                                "action": "sales.catalog.search",
+                                "requireAuth": true
+                            }
+                        }]
+                    }
+                }
+            }),
+            &mut rpc_store,
+        );
+        assert_eq!(ninth_pause_resp["error"]["code"], A2A_ERR_ILLEGAL_STATE);
+        let rejected_after_cap = rpc_store
+            .get_task("task-rpc-ir8")
+            .ok_or_else(|| WebMcpGateError::A2aProtocolError("missing task-rpc-ir8".to_string()))?;
+        assert_eq!(rejected_after_cap.status.state, TaskState::Rejected);
+
+        // Snapshot deserialization with 9 paused transitions MUST fail closed!
+        let mut bad_transitions = Vec::new();
+        bad_transitions.push(json!({"from": "submitted", "to": "working"}));
+        for idx in 0..9_u8 {
+            bad_transitions.push(json!({"from": "working", "to": "input-required"}));
+            if idx < 8 {
+                bad_transitions.push(json!({"from": "input-required", "to": "working"}));
+            }
+        }
+        assert!(
+            serde_json::from_value::<A2aTask>(json!({
+                "id": "task-snap-9pauses",
+                "contextId": "ctx-snap-9pauses",
+                "status": { "state": "input-required" },
+                "stateTransitions": bad_transitions
+            }))
+            .is_err()
+        );
+
+        // 2. History cap (`MAX_A2A_TASK_HISTORY = 64`) & Artifact cap (`MAX_A2A_TASK_ARTIFACTS = 32`).
+        let mut hist_task = A2aTask::new_submitted("task-hist-cap", "ctx-hist-cap");
+        let sample_msg = A2aMessage {
+            message_id: "m-cap".to_string(),
+            role: "user".to_string(),
+            parts: vec![A2aPart::Text {
+                text: "ping".to_string(),
+            }],
+            task_id: None,
+            context_id: None,
+            metadata: None,
+        };
+        for _ in 0..MAX_A2A_TASK_HISTORY {
+            append_bounded_history(&mut hist_task, sample_msg.clone())?;
+        }
+        assert!(matches!(
+            append_bounded_history(&mut hist_task, sample_msg),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_A2A_TASK_HISTORY,
+                ..
+            })
+        ));
+
+        let sample_art = A2aArtifact {
+            artifact_id: "art-cap".to_string(),
+            name: Some("quote".to_string()),
+            description: None,
+            parts: vec![A2aPart::Text {
+                text: "ok".to_string(),
+            }],
+            metadata: None,
+            extensions: Vec::new(),
+        };
+        for _ in 0..MAX_A2A_TASK_ARTIFACTS {
+            hist_task.push_artifact(sample_art.clone())?;
+        }
+        assert!(matches!(
+            hist_task.push_artifact(sample_art),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_A2A_TASK_ARTIFACTS,
+                ..
+            })
+        ));
+
+        // 3. `A2aTaskStore` bounded capacity & true terminal-task LRU eviction (`RT-35`).
+        let mut lru_store = A2aTaskStore::new().with_max_tasks(3);
+        assert_eq!(lru_store.max_tasks(), 3);
+
+        // Note lexicographical order: `"task-a-first"` < `"task-b-second"`. Touching `"task-a-first"`
+        // via `tasks/get` MUST cause LRU eviction to evict `"task-b-second"`, NOT `"task-a-first"`!
+        let mut t_a = A2aTask::new_submitted("task-a-first", "ctx-lru");
+        t_a.transition_to(TaskState::Working, None, None)?;
+        t_a.transition_to(TaskState::Completed, None, None)?;
+        lru_store.insert_task(t_a)?;
+
+        let mut t_b = A2aTask::new_submitted("task-b-second", "ctx-lru");
+        t_b.transition_to(TaskState::Working, None, None)?;
+        t_b.transition_to(TaskState::Completed, None, None)?;
+        lru_store.insert_task(t_b)?;
+
+        let mut t_c_active = A2aTask::new_submitted("task-c-active", "ctx-lru");
+        t_c_active.transition_to(TaskState::Working, None, None)?;
+        t_c_active.transition_to(TaskState::InputRequired, None, None)?;
+        lru_store.insert_task(t_c_active)?;
+
+        // Touch `task-a-first` via `tasks/get` (also verifying zero-clone `historyLength` slicing).
+        let touch_resp = handle_a2a_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tasks/get",
+                "params": { "id": "task-a-first", "historyLength": 1 }
+            }),
+            &mut lru_store,
+        );
+        assert_eq!(touch_resp["result"]["id"], "task-a-first");
+
+        let t_d = A2aTask::new_submitted("task-d-fourth", "ctx-lru");
+        lru_store.insert_task(t_d)?;
+        assert_eq!(lru_store.len(), 3);
+        assert!(
+            lru_store.get_task("task-a-first").is_some(),
+            "recently touched terminal task must survive LRU eviction"
+        );
+        assert!(
+            lru_store.get_task("task-b-second").is_none(),
+            "least-recently-touched terminal task must be evicted"
+        );
+        assert!(lru_store.get_task("task-c-active").is_some());
+
+        // When all slots are occupied by non-terminal tasks, insertion MUST fail closed with `CapacityExceeded`!
+        let mut full_active_store = A2aTaskStore::new().with_max_tasks(2);
+        full_active_store.insert_task(A2aTask::new_submitted("active-1", "ctx-1"))?;
+        full_active_store.insert_task(A2aTask::new_submitted("active-2", "ctx-2"))?;
+        assert!(matches!(
+            full_active_store.insert_task(A2aTask::new_submitted("active-3", "ctx-3")),
+            Err(WebMcpGateError::CapacityExceeded { limit: 2, .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x74_u8; 32];
+        let buyer = Ed25519Identity::derive_scoped("webmcp-gate.rt36.a2a", "buyer", &seed);
+        let gate_signer = Ed25519Identity::derive_scoped("webmcp-gate.rt36.a2a", "gate", &seed);
+
+        let card = build_seller_sales_agent_card(
+            "x402 v2 Seller",
+            "https://seller.example.com",
+            "https://seller.example.com/a2a/v1",
+            false,
+            true,
+            &[],
+        );
+        let webmcp_policy = WebMcpGatePolicy::default();
+        let mut sales_policy = SalesGatePolicy {
+            enable_ap2_gated_sales: true,
+            ..SalesGatePolicy::default()
+        };
+        sales_policy.bind_buyer_identity(
+            &buyer,
+            CompanyId::parse("tenant_x402_buyer")?,
+            BTreeSet::from([PrincipalId::parse("buyer_x402_agent")?]),
+        );
+
+        let mut idem = IdempotencyLedger::new();
+        let mut x402_ledger = X402ReplayLedger::new();
+        let rep = ReputationLedger::new();
+        let rep_pol = ReputationTrustPolicy::default();
+        let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com/worm");
+        let projected = BTreeMap::new();
+        let mut store = A2aTaskStore::new();
+        let now_unix = 1_700_200_000_u64;
+
+        // 1. Start an x402-gated catalog search -> pauses in `auth-required` and stores V2 challenge.
+        let (tid1, cid1) = {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_X402_V2),
+                caller: None,
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402_ledger,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix,
+            };
+            let r = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "parts": [{
+                                "kind": "data",
+                                "data": {
+                                    "action": "sales.catalog.search",
+                                    "requireX402": true,
+                                    "amountMinor": 300
+                                }
+                            }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(r["result"]["status"]["state"], "auth-required");
+            (
+                r["result"]["id"].as_str().unwrap_or("").to_string(),
+                r["result"]["contextId"].as_str().unwrap_or("").to_string(),
+            )
+        };
+
+        let challenge = store
+            .get_issued_x402_challenge(&tid1, now_unix)
+            .ok_or_else(|| {
+                WebMcpGateError::A2aProtocolError("missing x402 challenge".to_string())
+            })?;
+        assert_eq!(challenge.resource_uri, "https://seller.example.com/a2a/v1");
+
+        let proof_v2 = X402PaymentProof::sign_for_challenge(
+            &challenge,
+            "buyer_x402_agent",
+            now_unix,
+            now_unix + 300,
+            &buyer,
+        )?;
+        let (_, proof_v2_hdr_val) = proof_v2.encode_header()?;
+
+        // 2. Cross-version field spoofing (`V2` proof stuffed into `xPayment` v1 field) on a cloned
+        //    store MUST transition to `rejected`!
+        {
+            let mut bad_store = store.clone();
+            let mut bad_x402 = x402_ledger.clone();
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_X402_V2),
+                caller: None,
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut bad_x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix,
+            };
+            let bad_resp = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "taskId": tid1,
+                            "contextId": cid1,
+                            "parts": [{
+                                "kind": "data",
+                                "data": {
+                                    "action": "sales.catalog.search",
+                                    "requireX402": true,
+                                    "xPayment": proof_v2_hdr_val
+                                }
+                            }]
+                        }
+                    }
+                }),
+                &mut bad_store,
+                &mut ctx,
+            );
+            assert_eq!(bad_resp["result"]["status"]["state"], "rejected");
+        }
+
+        // 3. Valid `PAYMENT-SIGNATURE` (`paymentSignature`) submission completes and records nonce.
+        {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_X402_V2),
+                caller: None,
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402_ledger,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix,
+            };
+            let ok_resp = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "taskId": tid1,
+                            "contextId": cid1,
+                            "parts": [{
+                                "kind": "data",
+                                "data": {
+                                    "action": "sales.catalog.search",
+                                    "requireX402": true,
+                                    "paymentSignature": proof_v2_hdr_val
+                                }
+                            }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(ok_resp["result"]["status"]["state"], "completed");
+        }
+        assert_eq!(x402_ledger.len(), 1);
+
+        // 4. Replaying the exact same `proof_v2` against another task holding the same challenge
+        //    tuple MUST be rejected by `x402_replay_ledger` (`RT-36`)!
+        let mut replay_task = A2aTask::new_submitted("task-x402-replay-2", "ctx-x402-replay-2");
+        replay_task.transition_to(TaskState::Working, None, None)?;
+        replay_task.transition_to(TaskState::AuthRequired, None, None)?;
+        store.insert_task(replay_task)?;
+        store
+            .issued_x402_challenges
+            .insert("task-x402-replay-2".to_string(), challenge, now_unix);
+        {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_X402_V2),
+                caller: None,
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402_ledger,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix,
+            };
+            let replay_resp = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "taskId": "task-x402-replay-2",
+                            "contextId": "ctx-x402-replay-2",
+                            "parts": [{
+                                "kind": "data",
+                                "data": {
+                                    "action": "sales.catalog.search",
+                                    "requireX402": true,
+                                    "paymentSignature": proof_v2
+                                }
+                            }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(replay_resp["result"]["status"]["state"], "rejected");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt38_a2a_blocks_ssrf_urls_in_agent_card_file_parts_metadata_enforces_strict_roles_and_raw_crlf_headers()
+    -> Result<(), WebMcpGateError> {
+        // 1. Valid external HTTPS URLs pass.
+        validate_external_https_url("https://seller.example.com/a2a/v1")?;
+        validate_external_https_url("https://8.8.8.8/dns-query")?;
+
+        // 2. Full `RT-38` SSRF vector matrix MUST fail closed across `validate_external_https_url`,
+        //    `AgentCard::validate` (`interfaces[*].url`, `documentation_url`, `provider.url`,
+        //    `open_id_connect_url`), `A2aPart::File.uri`, and JSON-RPC `params.metadata`.
+        let ssrf_vectors = [
+            "http://seller.example.com/a2a/v1",
+            "https://user:secret@seller.example.com/a2a/v1",
+            "https://seller.example.com\\evil",
+            "https://seller.example.com/a2a\r\nX-Injected: 1",
+            "https://localhost/a2a",
+            "https://sub.localhost/a2a",
+            "https://printer.local/a2a",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://intranet/a2a",
+            "https://0.0.0.0/a2a",
+            "https://127.0.0.1/a2a",
+            "https://127.1/a2a",
+            "https://2130706433/a2a",
+            "https://0177.0.0.1/a2a",
+            "https://0x7f000001/a2a",
+            "https://0x7f.0.0.1/a2a",
+            "https://10.0.0.1/a2a",
+            "https://172.16.0.1/a2a",
+            "https://192.168.1.1/a2a",
+            "https://100.64.0.1/a2a",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.170.2/v2/credentials",
+            "https://224.0.0.1/a2a",
+            "https://[::1]/a2a",
+            "https://[::]/a2a",
+            "https://[::ffff:127.0.0.1]/a2a",
+            "https://[::ffff:7f00:1]/a2a",
+            "https://[::ffff:8.8.8.8]/a2a",
+            "https://[fc00::1]/a2a",
+            "https://[fe80::1]/a2a",
+            "https://[ff02::1]/a2a",
+        ];
+
+        let base_card = build_seller_sales_agent_card(
+            "Hardened Seller",
+            "https://seller.example.com",
+            "https://seller.example.com/a2a/v1",
+            false,
+            false,
+            &[],
+        );
+        base_card.validate()?;
+
+        for bad_url in ssrf_vectors {
+            assert!(
+                validate_external_https_url(bad_url).is_err(),
+                "expected validate_external_https_url to reject '{bad_url}'"
+            );
+
+            let mut bad_iface_card = base_card.clone();
+            bad_iface_card.supported_interfaces[0].url = bad_url.to_string();
+            assert!(
+                bad_iface_card.validate().is_err(),
+                "expected AgentCard interface.url to reject '{bad_url}'"
+            );
+
+            let mut bad_doc_card = base_card.clone();
+            bad_doc_card.documentation_url = Some(bad_url.to_string());
+            assert!(
+                bad_doc_card.validate().is_err(),
+                "expected AgentCard documentation_url to reject '{bad_url}'"
+            );
+
+            let mut bad_prov_card = base_card.clone();
+            bad_prov_card.provider = Some(AgentProvider {
+                organization: "Acme".to_string(),
+                url: bad_url.to_string(),
+            });
+            assert!(
+                bad_prov_card.validate().is_err(),
+                "expected AgentCard provider.url to reject '{bad_url}'"
+            );
+
+            let mut bad_oidc_card = base_card.clone();
+            bad_oidc_card.security_schemes.insert(
+                "oidc".to_string(),
+                SecurityScheme::OpenIdConnect {
+                    open_id_connect_url: bad_url.to_string(),
+                    description: None,
+                },
+            );
+            assert!(
+                bad_oidc_card.validate().is_err(),
+                "expected AgentCard open_id_connect_url to reject '{bad_url}'"
+            );
+
+            assert!(
+                serde_json::from_value::<A2aPart>(json!({
+                    "kind": "file",
+                    "uri": bad_url
+                }))
+                .is_err(),
+                "expected A2aPart::File to reject '{bad_url}'"
+            );
+        }
+
+        // 3. Missing or empty `protocolVersion` in `AgentCard.supportedInterfaces` MUST fail closed!
+        assert!(
+            serde_json::from_value::<AgentCard>(json!({
+                "name": "Missing ProtocolVersion Card",
+                "description": "invalid interface",
+                "version": "1.0.0",
+                "supportedInterfaces": [{
+                    "url": "https://seller.example.com/a2a/v1",
+                    "protocolBinding": "JSONRPC"
+                }],
+                "defaultInputModes": ["application/json"],
+                "defaultOutputModes": ["application/json"],
+                "skills": []
+            }))
+            .is_err()
+        );
+        let mut empty_proto_card = base_card.clone();
+        empty_proto_card.supported_interfaces[0].protocol_version = "   ".to_string();
+        assert!(empty_proto_card.validate().is_err());
+
+        // 4. Strict `user` / `agent` roles & strict `A2aPart` key hygiene (`RT-38`).
+        for valid_role in ["user", "agent", "ROLE_USER", "ROLE_AGENT"] {
+            let msg: A2aMessage = serde_json::from_value(json!({
+                "role": valid_role,
+                "parts": [{ "text": "hello" }]
+            }))
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            assert!(msg.role == "user" || msg.role == "agent");
+        }
+        for bad_role in [
+            "system",
+            "developer",
+            "admin",
+            "tool",
+            "",
+            " user ",
+            "user\n",
+        ] {
+            assert!(
+                serde_json::from_value::<A2aMessage>(json!({
+                    "role": bad_role,
+                    "parts": [{ "text": "hello" }]
+                }))
+                .is_err(),
+                "expected A2aMessage to reject role {bad_role:?}"
+            );
+        }
+        // Empty parts, multi-arm oneof polyglot, and unknown `A2aPart` keys MUST fail closed!
+        assert!(
+            serde_json::from_value::<A2aMessage>(json!({
+                "role": "user",
+                "parts": []
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<A2aPart>(json!({
+                "text": "benign",
+                "data": { "action": "sales.checkout.complete" }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<A2aPart>(json!({
+                "kind": "text",
+                "text": "benign",
+                "unexpectedKey": true
+            }))
+            .is_err()
+        );
+
+        // Confused-deputy SSRF metadata in `params.metadata` or `message.metadata` fails with `-32602`.
+        let mut store = A2aTaskStore::new();
+        let bad_meta_resp = handle_a2a_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 501,
+                "method": "message/send",
+                "params": {
+                    "metadata": { "webhookUrl": "https://169.254.169.254/latest/meta-data/" },
+                    "message": {
+                        "role": "user",
+                        "parts": [{ "text": "hi" }]
+                    }
+                }
+            }),
+            &mut store,
+        );
+        assert_eq!(bad_meta_resp["error"]["code"], JSONRPC_INVALID_PARAMS);
+
+        // 5. Raw `X-A2A-Extensions` header control-character inspection BEFORE `.trim()` (`RT-38`).
+        for bad_hdr in [
+            format!("\r\n{EXT_UCP_AP2_MANDATE}"),
+            format!("{EXT_UCP_AP2_MANDATE}\r\n"),
+            format!("{EXT_UCP_AP2_MANDATE}\n"),
+            format!("{EXT_UCP_AP2_MANDATE}\r"),
+            format!("{EXT_UCP_AP2_MANDATE}\t"),
+            format!("{EXT_UCP_AP2_MANDATE}\0"),
+            format!("{EXT_UCP_AP2_MANDATE}\u{0085}"),
+            "https://ucp.dev/spec with space".to_string(),
+        ] {
+            assert!(
+                negotiate_a2a_extensions(&base_card, Some(&bad_hdr)).is_err(),
+                "expected negotiate_a2a_extensions to reject raw control/whitespace header {bad_hdr:?}"
+            );
+        }
 
         Ok(())
     }
