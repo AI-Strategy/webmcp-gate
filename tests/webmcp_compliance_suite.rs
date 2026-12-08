@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use webmcp_gate::a2a::project_webmcp_tools_to_agent_skills;
 use webmcp_gate::cdp::{
     build_chrome160_execute_tool_with_signal_js, build_chrome160_get_tools_with_origins_js,
+    compute_sec_websocket_accept,
 };
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
@@ -125,6 +126,28 @@ fn read_http_request_head(stream: &mut TcpStream) -> Result<String, WebMcpGateEr
         }
     }
     String::from_utf8(buf).map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))
+}
+
+fn build_rfc6455_handshake_response(req_head: &str) -> Result<String, WebMcpGateError> {
+    let sec_ws_key = req_head
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                Some(val.trim())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            WebMcpGateError::CdpTransport(
+                "mock WS upgrade request missing Sec-WebSocket-Key header".to_string(),
+            )
+        })?;
+    let accept = compute_sec_websocket_accept(sec_ws_key);
+    Ok(format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    ))
 }
 
 #[test]
@@ -391,11 +414,10 @@ fn native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense() -> Result<(
         let (mut s2, _) = listener
             .accept()
             .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-        let _ws_req = read_http_request_head(&mut s2)?;
-        s2.write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n",
-        )
-        .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let ws_req = read_http_request_head(&mut s2)?;
+        let ws_resp2 = build_rfc6455_handshake_response(&ws_req)?;
+        s2.write_all(ws_resp2.as_bytes())
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
         let enable_cmd: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s2)?)
             .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         assert_eq!(
@@ -435,11 +457,10 @@ fn native_webmcp_cdp_json_list_pinning_filter_and_rug_pull_defense() -> Result<(
         let (mut s4, _) = listener
             .accept()
             .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-        let _ws_req4 = read_http_request_head(&mut s4)?;
-        s4.write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n",
-        )
-        .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let ws_req4 = read_http_request_head(&mut s4)?;
+        let ws_resp4 = build_rfc6455_handshake_response(&ws_req4)?;
+        s4.write_all(ws_resp4.as_bytes())
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
         let enable_cmd4: Value = serde_json::from_str(&read_client_masked_ws_text_frame(&mut s4)?)
             .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         assert_eq!(

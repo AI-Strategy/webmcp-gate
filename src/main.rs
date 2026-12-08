@@ -77,9 +77,9 @@ use webmcp_gate::sales::{
 use webmcp_gate::sanitizer::CatalogFilterSpec;
 use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_simulation};
 use webmcp_gate::skills::{
-    handle_prompts_get_with_forbidden, handle_prompts_list, handle_resources_list,
-    handle_resources_read, handle_skills_get_params, handle_skills_list,
-    mcp_skills_capabilities_for_version,
+    handle_prompts_get_with_forbidden, handle_prompts_list, handle_resources_read,
+    handle_skills_get_params, try_handle_resources_list, try_handle_skills_list,
+    try_mcp_skills_capabilities_for_version,
 };
 use webmcp_gate::types::{
     BoundedLruMap, CanonicalCallerId, CanonicalHex64, CompanyId, CurrencyCode, CurrencySpec,
@@ -2956,22 +2956,26 @@ fn handle_mcp_request(
             session.client_supports_elicitation = req
                 .pointer("/params/capabilities/elicitation")
                 .is_some_and(|v| !v.is_null());
-            Ok(json!({
-                "protocolVersion": negotiated,
-                "capabilities": mcp_skills_capabilities_for_version(negotiated),
-                "serverInfo": {
-                    "name": "webmcp-gate",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }))
+            try_mcp_skills_capabilities_for_version(negotiated)
+                .map(|capabilities| {
+                    json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": capabilities,
+                        "serverInfo": {
+                            "name": "webmcp-gate",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    })
+                })
+                .map_err(|e| (-32603, e.to_string()))
         }
         "ping" => Ok(json!({})),
-        "skills/list" => Ok(handle_skills_list()),
+        "skills/list" => try_handle_skills_list(),
         "skills/get" => {
             let params = req.get("params").unwrap_or(&Value::Null);
             handle_skills_get_params(params)
         }
-        "resources/list" => Ok(handle_resources_list()),
+        "resources/list" => try_handle_resources_list(),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
         "resources/read" => {
             let uri = req
