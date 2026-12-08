@@ -20,6 +20,33 @@ use super::*;
 pub fn render_seller_declarative_sales_form_html(
     spec: &SellerDeclarativeFormSpec,
 ) -> Result<String, WebMcpGateError> {
+    render_seller_declarative_sales_form_html_with_nonce(spec, None)
+}
+
+/// Renders a spec-exact, XSS-escaped Chrome 149–162 Declarative WebMCP sales `<form>` surface
+/// with optional CSP `nonce` attributes on the inline `<style>` and `<script>` tags (`RT2-22`).
+pub fn render_seller_declarative_sales_form_html_with_nonce(
+    spec: &SellerDeclarativeFormSpec,
+    csp_nonce: Option<&str>,
+) -> Result<String, WebMcpGateError> {
+    let nonce_attr = match csp_nonce {
+        Some(raw_nonce) => {
+            reject_schema_unicode_and_controls("form.csp_nonce", raw_nonce, true)?;
+            let trimmed = raw_nonce.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            {
+                return Err(WebMcpGateError::InvalidJson(
+                    "CSP nonce must be 1..=128 Base64/URL-safe characters".to_string(),
+                ));
+            }
+            format!(r#" nonce="{}""#, escape_html(trimmed))
+        }
+        None => String::new(),
+    };
     validate_metadata_text(
         "form.tool_name",
         &spec.tool_name,
@@ -216,7 +243,7 @@ pub fn render_seller_declarative_sales_form_html(
     let js_tool_name = serialize_json_for_inline_script(spec.tool_name.trim())?;
 
     Ok(format!(
-        r#"<style>
+        r#"<style{nonce_attr}>
 form[toolname]:tool-form-active {{
   outline: light-dark(blue, cyan) dashed 2px;
   outline-offset: 2px;
@@ -230,7 +257,7 @@ form[toolname] input[type="submit"]:tool-submit-active {{
 <form id="{esc_form_id}" method="post" action="{esc_action}" toolname="{esc_tool_name}" tooldescription="{esc_tool_desc}"{autosubmit_attr}>
 {controls_html}  <button type="submit">{esc_submit_label}</button>
 </form>
-<script>
+<script{nonce_attr}>
 (() => {{
   'use strict';
   const form = document.getElementById({js_form_id});
@@ -247,7 +274,7 @@ form[toolname] input[type="submit"]:tool-submit-active {{
           const formData = new FormData(form);
           const payload = Object.create(null);
           for (const [key, value] of formData.entries()) {{
-            if (key !== '__proto__') {{
+            if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {{
               payload[key] = value;
             }}
           }}
@@ -286,7 +313,7 @@ form[toolname] input[type="submit"]:tool-submit-active {{
                   }}
                 }}
               }}
-              const errorBody = await response.text();
+              const errorBody = String(await response.text()).slice(0, 512);
               return {{
                 ok: false,
                 status: response.status,
@@ -300,7 +327,7 @@ form[toolname] input[type="submit"]:tool-submit-active {{
             if (contentType.includes('application/json')) {{
               return await response.json();
             }}
-            return {{ status: response.status, ok: response.ok, body: await response.text() }};
+            return {{ status: response.status, ok: response.ok, body: String(await response.text()).slice(0, 512) }};
           }} finally {{
             if (activeFetchAbortController === fetchAbortController) {{
               activeFetchAbortController = null;
@@ -439,6 +466,20 @@ pub fn render_seller_imperative_sales_bundle_js_with_options(
                 &schema_policy,
                 &mut schema_budget,
             )?;
+        }
+
+        // RT2-22: Reject lying imperative annotations where `readOnlyHint: true` is paired with a
+        // mutating/consequential verb or `consequentialHint: true`.
+        if tool.annotations.read_only_hint
+            && (tool.annotations.consequential_hint
+                || find_matching_tool_verb(&tool.name, MUTATING_TOOL_VERBS).is_some()
+                || name_has_consequential_verb(&tool.name))
+        {
+            return Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp {
+                tool_name: tool.name.clone(),
+                reason: "imperative producer tool cannot declare readOnlyHint=true with mutating/consequential verb or consequentialHint=true (RT2-22)"
+                    .to_string(),
+            });
         }
 
         let input_schema = if tool.input_schema.is_null() {

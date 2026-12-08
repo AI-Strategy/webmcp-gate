@@ -10,7 +10,29 @@ use crate::types::{CanonicalHex64, CanonicalOrigin};
 use super::tool_model::{
     ProjectedWebMcpTool, SalesToolSafetyTier, WebMcpToolAnnotations, classify_tool_safety_tier,
 };
-use super::{MAX_PINNED_TOOLS_PER_ORIGIN, MAX_PINNED_TOOLS_TOTAL, WebMcpGatePolicy};
+use super::{MAX_PINNED_TOOLS_TOTAL, WebMcpGatePolicy};
+
+/// Maximum sticky rug-pull tombstones retained in [`PinnedToolRegistry`] before failing closed (`RT2-19`).
+pub const MAX_RUGGED_TOMBSTONES: usize = 1_024;
+
+/// Authoritative root-frame identity pinned from CDP `Page.getFrameTree` (`RT2-20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FrameTreePin {
+    pub root_frame_id: String,
+    pub loader_id: String,
+    pub document_url: String,
+}
+
+/// Browser-attested declarative `<form toolname>` submission target pinned during discovery (`RT2-21`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeclarativeFormAttestation {
+    pub autosubmit: bool,
+    pub action_origin: String,
+    pub action_url: String,
+    pub method: String,
+}
 
 /// Progressive disclosure detail level for `search_tools` (`code-execution-with-mcp` pattern).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +139,8 @@ pub struct WebMcpCapabilityToken {
     pub schema_jcs_blake3: String,
     #[serde(alias = "nav_epoch")]
     pub nav_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "loader_id")]
+    pub loader_id: Option<String>,
     #[serde(alias = "mac_blake3_hex")]
     pub mac_blake3_hex: String,
 }
@@ -150,6 +174,7 @@ pub(super) fn compute_capability_token_mac(
     safety_tier: SalesToolSafetyTier,
     schema_digest_bytes: &[u8; 32],
     nav_epoch: u64,
+    loader_id: Option<&str>,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(session_mac_key);
     hash_len_prefixed_field(&mut h, b"webmcp-gate.capability-token.v1");
@@ -158,6 +183,15 @@ pub(super) fn compute_capability_token_mac(
     h.update(&[safety_tier_domain_tag(safety_tier)]);
     h.update(schema_digest_bytes);
     h.update(&nav_epoch.to_be_bytes());
+    match loader_id {
+        Some(lid) => {
+            h.update(&[0x01]);
+            hash_len_prefixed_field(&mut h, lid.as_bytes());
+        }
+        None => {
+            h.update(&[0x00]);
+        }
+    }
     *h.finalize().as_bytes()
 }
 
@@ -195,6 +229,9 @@ pub struct ToolSurfaceDiff {
 pub struct PinnedToolRegistry {
     by_origin_and_name: BTreeMap<(String, String), ProjectedWebMcpTool>,
     nav_epochs_by_origin: BTreeMap<String, u64>,
+    frame_pins_by_origin: BTreeMap<String, FrameTreePin>,
+    form_attestations_by_origin_and_name: BTreeMap<(String, String), DeclarativeFormAttestation>,
+    rugged_tool_tombstones: BTreeSet<(String, String)>,
     tainted_origins: BTreeSet<String>,
     session_mac_key: Zeroizing<[u8; 32]>,
 }
@@ -210,6 +247,12 @@ impl fmt::Debug for PinnedToolRegistry {
         f.debug_struct("PinnedToolRegistry")
             .field("by_origin_and_name", &self.by_origin_and_name)
             .field("nav_epochs_by_origin", &self.nav_epochs_by_origin)
+            .field("frame_pins_by_origin", &self.frame_pins_by_origin)
+            .field(
+                "form_attestations_by_origin_and_name",
+                &self.form_attestations_by_origin_and_name,
+            )
+            .field("rugged_tool_tombstones", &self.rugged_tool_tombstones)
             .field("tainted_origins", &self.tainted_origins)
             .field("session_mac_key", &"[REDACTED]")
             .finish()
@@ -223,6 +266,9 @@ impl PinnedToolRegistry {
         Self {
             by_origin_and_name: BTreeMap::new(),
             nav_epochs_by_origin: BTreeMap::new(),
+            frame_pins_by_origin: BTreeMap::new(),
+            form_attestations_by_origin_and_name: BTreeMap::new(),
+            rugged_tool_tombstones: BTreeSet::new(),
             tainted_origins: BTreeSet::new(),
             session_mac_key: generate_session_mac_key(),
         }
@@ -244,6 +290,9 @@ impl PinnedToolRegistry {
         Ok(Self {
             by_origin_and_name: BTreeMap::new(),
             nav_epochs_by_origin: BTreeMap::new(),
+            frame_pins_by_origin: BTreeMap::new(),
+            form_attestations_by_origin_and_name: BTreeMap::new(),
+            rugged_tool_tombstones: BTreeSet::new(),
             tainted_origins: BTreeSet::new(),
             session_mac_key: key,
         })
@@ -259,9 +308,129 @@ impl PinnedToolRegistry {
         Ok(Self {
             by_origin_and_name: BTreeMap::new(),
             nav_epochs_by_origin: BTreeMap::new(),
+            frame_pins_by_origin: BTreeMap::new(),
+            form_attestations_by_origin_and_name: BTreeMap::new(),
+            rugged_tool_tombstones: BTreeSet::new(),
             tainted_origins: BTreeSet::new(),
             session_mac_key: Zeroizing::new(mac_key),
         })
+    }
+
+    /// Records a sticky rug-pull tombstone for `(origin, tool_name)`, evicting any active pin so
+    /// the tool cannot be silently re-registered until an explicit operator
+    /// [`Self::diff_and_repin_origin`] (`allow_approved_repin: true`) clears `origin` (`RT2-19`).
+    pub fn record_rug_pull_tombstone(
+        &mut self,
+        origin: &str,
+        tool_name: &str,
+    ) -> Result<(), WebMcpGateError> {
+        let norm_origin = canonicalize_registry_origin(origin)?;
+        let key = (norm_origin, tool_name.to_string());
+        if !self.rugged_tool_tombstones.contains(&key)
+            && self.rugged_tool_tombstones.len() >= MAX_RUGGED_TOMBSTONES
+        {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "PinnedToolRegistry::rugged_tool_tombstones".to_string(),
+                limit: MAX_RUGGED_TOMBSTONES,
+            });
+        }
+        self.rugged_tool_tombstones.insert(key);
+        Ok(())
+    }
+
+    /// Returns `true` if `(origin, tool_name)` is blocked by a sticky rug-pull tombstone (`RT2-19`).
+    #[must_use]
+    pub fn is_tool_tombstoned(&self, origin: &str, tool_name: &str) -> bool {
+        let Ok(norm_origin) = canonicalize_registry_origin(origin) else {
+            return false;
+        };
+        self.rugged_tool_tombstones
+            .contains(&(norm_origin, tool_name.to_string()))
+    }
+
+    /// Returns all active sticky rug-pull tombstones `(canonical_origin, tool_name)` (`RT2-19`).
+    #[must_use]
+    pub fn tombstoned_tools(&self) -> &BTreeSet<(String, String)> {
+        &self.rugged_tool_tombstones
+    }
+
+    /// Pins the authoritative `Page.getFrameTree` `(root_frame_id, loader_id, document_url)` for
+    /// `origin` (`RT2-20`).
+    pub fn pin_frame_tree(&mut self, origin: &CanonicalOrigin, pin: FrameTreePin) {
+        self.frame_pins_by_origin
+            .insert(origin.as_str().to_string(), pin);
+    }
+
+    /// Returns the currently pinned [`FrameTreePin`] for `origin`, if any (`RT2-20`).
+    #[must_use]
+    pub fn frame_tree_pin(&self, origin: &CanonicalOrigin) -> Option<&FrameTreePin> {
+        self.frame_pins_by_origin.get(origin.as_str())
+    }
+
+    /// Verifies that `live_pin` matches the pinned `Page.getFrameTree` identity for `origin`.
+    /// On any `root_frame_id`, `loader_id`, or `document_url` drift, automatically bumps
+    /// `nav_epoch` (invalidating all prior capability tokens for `origin`), updates the pin, and
+    /// fails closed with [`WebMcpGateError::StaleWorkflowStateRejected`] (`RT2-20`).
+    pub fn verify_or_bump_frame_tree(
+        &mut self,
+        origin: &CanonicalOrigin,
+        live_pin: &FrameTreePin,
+    ) -> Result<(), WebMcpGateError> {
+        let key = origin.as_str().to_string();
+        if let Some(pinned) = self.frame_pins_by_origin.get(&key).cloned() {
+            if &pinned != live_pin {
+                let prev_epoch = self.navigation_epoch(origin);
+                let new_epoch = self.bump_navigation_epoch(origin);
+                self.frame_pins_by_origin.insert(key, live_pin.clone());
+                return Err(WebMcpGateError::StaleWorkflowStateRejected {
+                    resource_id: origin.as_str().to_string(),
+                    expected_version: new_epoch,
+                    actual_version: prev_epoch,
+                    reason: format!(
+                        "Page.getFrameTree drift detected (loaderId '{}' -> '{}'); nav_epoch bumped",
+                        pinned.loader_id, live_pin.loader_id
+                    ),
+                });
+            }
+        } else {
+            self.frame_pins_by_origin.insert(key, live_pin.clone());
+        }
+        Ok(())
+    }
+
+    /// Pins a browser-attested [`DeclarativeFormAttestation`] for `(origin, tool_name)` (`RT2-21`).
+    pub fn pin_declarative_form_attestation(
+        &mut self,
+        origin: &CanonicalOrigin,
+        tool_name: &str,
+        attestation: DeclarativeFormAttestation,
+    ) -> Result<(), WebMcpGateError> {
+        let key = (origin.as_str().to_string(), tool_name.to_string());
+        if let Some(existing) = self.form_attestations_by_origin_and_name.get(&key).cloned()
+            && existing != attestation
+        {
+            let _ = self.record_rug_pull_tombstone(origin.as_str(), tool_name);
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: format!("form:{}:{}", existing.method, existing.action_url),
+                actual_digest: format!("form:{}:{}", attestation.method, attestation.action_url),
+            });
+        }
+        self.form_attestations_by_origin_and_name
+            .insert(key, attestation);
+        Ok(())
+    }
+
+    /// Returns the pinned [`DeclarativeFormAttestation`] for `(origin, tool_name)`, if any (`RT2-21`).
+    #[must_use]
+    pub fn declarative_form_attestation(
+        &self,
+        origin: &CanonicalOrigin,
+        tool_name: &str,
+    ) -> Option<&DeclarativeFormAttestation> {
+        self.form_attestations_by_origin_and_name
+            .get(&(origin.as_str().to_string(), tool_name.to_string()))
     }
 
     /// Records that untrusted browser tool output from `origin` has entered the active session
@@ -325,10 +494,12 @@ impl PinnedToolRegistry {
             .saturating_add(1);
         self.nav_epochs_by_origin.insert(key.clone(), next_epoch);
         self.by_origin_and_name.retain(|(o, _), _| o != &key);
+        self.form_attestations_by_origin_and_name
+            .retain(|(o, _), _| o != &key);
         next_epoch
     }
 
-    /// Clears all pinned tools and advances all tracked origin navigation epochs.
+    /// Clears all pinned tools, frame pins, tombstones, and advances all tracked origin navigation epochs.
     pub fn clear(&mut self) {
         let origins: BTreeSet<String> = self
             .by_origin_and_name
@@ -337,6 +508,9 @@ impl PinnedToolRegistry {
             .chain(self.nav_epochs_by_origin.keys().cloned())
             .collect();
         self.by_origin_and_name.clear();
+        self.frame_pins_by_origin.clear();
+        self.form_attestations_by_origin_and_name.clear();
+        self.rugged_tool_tombstones.clear();
         for origin_key in origins {
             let next = self
                 .nav_epochs_by_origin
@@ -349,10 +523,14 @@ impl PinnedToolRegistry {
     }
 
     /// Clears pinned tools belonging to a specific `origin` and advances its navigation epoch.
+    /// Note (`RT2-19`): Sticky rug-pull tombstones are intentionally preserved across `clear_origin`
+    /// and can only be cleared via explicit operator [`Self::diff_and_repin_origin`] (`allow_approved_repin: true`).
     pub fn clear_origin(&mut self, origin: &str) {
         let target =
             canonicalize_registry_origin(origin).unwrap_or_else(|_| origin.trim().to_string());
         self.by_origin_and_name.retain(|(o, _), _| o != &target);
+        self.form_attestations_by_origin_and_name
+            .retain(|(o, _), _| o != &target);
         let next = self
             .nav_epochs_by_origin
             .get(&target)
@@ -375,6 +553,14 @@ impl PinnedToolRegistry {
             ));
         }
         let key = (origin.as_str().to_string(), tool_name.to_string());
+        if self.rugged_tool_tombstones.contains(&key) {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: "<tombstoned_until_explicit_repin>".to_string(),
+                actual_digest: "<rug_pull_tombstone_active>".to_string(),
+            });
+        }
         let Some(pinned) = self.by_origin_and_name.get(&key) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,
@@ -386,6 +572,11 @@ impl PinnedToolRegistry {
         let digest_hex = CanonicalHex64::parse(&pinned.schema_jcs_blake3)?;
         let safety_tier = classify_tool_safety_tier(pinned);
         let nav_epoch = self.navigation_epoch(origin);
+        let loader_id = self
+            .frame_pins_by_origin
+            .get(origin.as_str())
+            .map(|p| p.loader_id.clone())
+            .filter(|s| !s.is_empty());
         let mac_bytes = compute_capability_token_mac(
             &self.session_mac_key,
             origin,
@@ -393,6 +584,7 @@ impl PinnedToolRegistry {
             safety_tier,
             &digest_hex.to_bytes(),
             nav_epoch,
+            loader_id.as_deref(),
         );
         Ok(WebMcpCapabilityToken {
             origin: origin.as_str().to_string(),
@@ -400,6 +592,7 @@ impl PinnedToolRegistry {
             safety_tier,
             schema_jcs_blake3: digest_hex.as_str().to_string(),
             nav_epoch,
+            loader_id,
             mac_blake3_hex: CanonicalHex64::from_bytes(&mac_bytes).into_inner(),
         })
     }
@@ -444,6 +637,7 @@ impl PinnedToolRegistry {
             token.safety_tier,
             &schema_hex.to_bytes(),
             token.nav_epoch,
+            token.loader_id.as_deref(),
         );
         if !constant_time_eq_32(&expected_mac, &provided_mac.to_bytes()) {
             return Err(WebMcpGateError::AttestationError(
@@ -462,10 +656,31 @@ impl PinnedToolRegistry {
             });
         }
 
+        if let Some(pin) = self.frame_pins_by_origin.get(expected_origin.as_str())
+            && !pin.loader_id.is_empty()
+            && token.loader_id.as_deref() != Some(pin.loader_id.as_str())
+        {
+            return Err(WebMcpGateError::StaleWorkflowStateRejected {
+                resource_id: format!("{}#{}", expected_origin.as_str(), expected_tool_name),
+                expected_version: current_epoch,
+                actual_version: token.nav_epoch,
+                reason: "WebMcpCapabilityToken loader_id mismatched active Page.getFrameTree loaderId"
+                    .to_string(),
+            });
+        }
+
         let key = (
             expected_origin.as_str().to_string(),
             expected_tool_name.to_string(),
         );
+        if self.rugged_tool_tombstones.contains(&key) {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: schema_hex.as_str().to_string(),
+                actual_digest: "<rug_pull_tombstone_active>".to_string(),
+            });
+        }
         let Some(pinned) = self.by_origin_and_name.get(&key) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,
@@ -518,25 +733,39 @@ impl PinnedToolRegistry {
             let digest = canonical_tool.compute_schema_jcs_blake3()?;
             let key = (norm_origin.clone(), canonical_tool.name.clone());
 
+            // RT2-19: Sticky rug-pull tombstones cannot be silently re-registered without
+            // explicit operator `diff_and_repin_origin(..., allow_approved_repin: true)`.
+            if self.rugged_tool_tombstones.contains(&key) {
+                return Err(WebMcpGateError::ToolRugPullDetected {
+                    origin: key.0,
+                    tool_name: key.1,
+                    expected_digest: "<tombstoned_until_explicit_repin>".to_string(),
+                    actual_digest: digest,
+                });
+            }
+
             if let Some(existing) = self.by_origin_and_name.get(&key) {
                 if existing.schema_jcs_blake3 != digest {
+                    let expected_digest = existing.schema_jcs_blake3.clone();
+                    let _ = self.record_rug_pull_tombstone(&key.0, &key.1);
                     return Err(WebMcpGateError::ToolRugPullDetected {
                         origin: key.0,
                         tool_name: key.1,
-                        expected_digest: existing.schema_jcs_blake3.clone(),
+                        expected_digest,
                         actual_digest: digest,
                     });
                 }
             } else {
+                let per_origin_cap = policy.effective_max_tools_per_origin();
                 let per_origin_count = self
                     .by_origin_and_name
                     .keys()
                     .filter(|(o, _)| o == &norm_origin)
                     .count();
-                if per_origin_count >= MAX_PINNED_TOOLS_PER_ORIGIN {
+                if per_origin_count >= per_origin_cap {
                     return Err(WebMcpGateError::CapacityExceeded {
                         container: format!("PinnedToolRegistry(origin={norm_origin})"),
-                        limit: MAX_PINNED_TOOLS_PER_ORIGIN,
+                        limit: per_origin_cap,
                     });
                 }
                 if self.by_origin_and_name.len() >= MAX_PINNED_TOOLS_TOTAL {
@@ -619,10 +848,11 @@ impl PinnedToolRegistry {
             next_for_origin.insert(canonical_tool.name.clone(), canonical_tool);
         }
 
-        if next_for_origin.len() > MAX_PINNED_TOOLS_PER_ORIGIN {
+        let per_origin_cap = policy.effective_max_tools_per_origin();
+        if next_for_origin.len() > per_origin_cap {
             return Err(WebMcpGateError::CapacityExceeded {
                 container: format!("PinnedToolRegistry(origin={norm_origin})"),
-                limit: MAX_PINNED_TOOLS_PER_ORIGIN,
+                limit: per_origin_cap,
             });
         }
         let other_origins_count = self
@@ -657,29 +887,50 @@ impl PinnedToolRegistry {
 
         if !allow_approved_repin {
             if let Some(mod_name) = modified.first() {
+                let expected_digest = existing_for_origin
+                    .get(mod_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let actual_digest = next_for_origin
+                    .get(mod_name)
+                    .map(|t| t.schema_jcs_blake3.clone())
+                    .unwrap_or_default();
+                let _ = self.record_rug_pull_tombstone(&norm_origin, mod_name);
                 return Err(WebMcpGateError::ToolRugPullDetected {
                     origin: norm_origin,
                     tool_name: mod_name.clone(),
-                    expected_digest: existing_for_origin
-                        .get(mod_name)
-                        .cloned()
-                        .unwrap_or_default(),
-                    actual_digest: next_for_origin
-                        .get(mod_name)
-                        .map(|t| t.schema_jcs_blake3.clone())
-                        .unwrap_or_default(),
+                    expected_digest,
+                    actual_digest,
                 });
             }
             if let Some(rem_name) = removed.first() {
+                let expected_digest = existing_for_origin
+                    .get(rem_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = self.record_rug_pull_tombstone(&norm_origin, rem_name);
                 return Err(WebMcpGateError::ToolRugPullDetected {
                     origin: norm_origin,
                     tool_name: rem_name.clone(),
-                    expected_digest: existing_for_origin
-                        .get(rem_name)
-                        .cloned()
-                        .unwrap_or_default(),
+                    expected_digest,
                     actual_digest: "<removed_without_approved_repin>".to_string(),
                 });
+            }
+            for name in next_for_origin.keys() {
+                if self
+                    .rugged_tool_tombstones
+                    .contains(&(norm_origin.clone(), name.clone()))
+                {
+                    return Err(WebMcpGateError::ToolRugPullDetected {
+                        origin: norm_origin,
+                        tool_name: name.clone(),
+                        expected_digest: "<tombstoned_until_explicit_repin>".to_string(),
+                        actual_digest: next_for_origin
+                            .get(name)
+                            .map(|t| t.schema_jcs_blake3.clone())
+                            .unwrap_or_default(),
+                    });
+                }
             }
             for (name, tool) in next_for_origin {
                 self.by_origin_and_name
@@ -696,6 +947,9 @@ impl PinnedToolRegistry {
             });
         }
 
+        // Explicit operator-approved repin clears sticky rug-pull tombstones for `norm_origin`.
+        self.rugged_tool_tombstones
+            .retain(|(o, _)| o != &norm_origin);
         let new_epoch = self.bump_navigation_epoch(&canon_origin);
         for (name, tool) in next_for_origin {
             self.by_origin_and_name
@@ -730,6 +984,11 @@ impl PinnedToolRegistry {
 
         self.by_origin_and_name
             .values()
+            .filter(|tool| {
+                !self
+                    .rugged_tool_tombstones
+                    .contains(&(tool.origin.clone(), tool.name.clone()))
+            })
             .filter(|tool| {
                 if terms.is_empty() {
                     return true;
@@ -766,6 +1025,9 @@ impl PinnedToolRegistry {
     pub fn inspect_tool(&self, origin: &str, tool_name: &str) -> Option<&ProjectedWebMcpTool> {
         let norm_origin = canonicalize_registry_origin(origin).ok()?;
         let key = (norm_origin, tool_name.to_string());
+        if self.rugged_tool_tombstones.contains(&key) {
+            return None;
+        }
         self.by_origin_and_name.get(&key)
     }
 
@@ -791,6 +1053,14 @@ impl PinnedToolRegistry {
         };
 
         let key = (norm_origin, live_tool.name.clone());
+        if self.rugged_tool_tombstones.contains(&key) {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: key.0,
+                tool_name: key.1,
+                expected_digest: expected_hex.as_str().to_string(),
+                actual_digest: "<rug_pull_tombstone_active>".to_string(),
+            });
+        }
         let Some(pinned) = self.by_origin_and_name.get(&key) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,

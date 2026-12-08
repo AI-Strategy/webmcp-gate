@@ -780,6 +780,7 @@ fn rt34_validate_caller_folds_separators_and_rejects_empty_whitespace_and_unicod
 fn rt35_pinned_tool_registry_enforces_64_per_origin_and_256_total_capacity_caps()
 -> Result<(), WebMcpGateError> {
     let mut policy = seller_policy();
+    policy.max_tools_per_origin = MAX_PINNED_TOOLS_PER_ORIGIN;
     for idx in 0..5 {
         policy
             .allowed_https_domains
@@ -869,12 +870,13 @@ fn diff_and_repin_origin_enforces_fail_closed_nav_epoch_bump_and_capacity_p1_3()
         Err(WebMcpGateError::ToolRugPullDetected { ref tool_name, .. })
             if tool_name == "search_products"
     ));
-    // Registry and capability token remain untouched after failed unapproved repin.
-    assert!(
-        registry
-            .verify_capability_token(&cap_before, &origin, "search_products")
-            .is_ok()
-    );
+    // RT2-19: Rug-pull detection latches a sticky tombstone for `search_products`, immediately
+    // revoking its capability token and blocking silent re-registration until approved repin.
+    assert!(registry.is_tool_tombstoned(origin_str, "search_products"));
+    assert!(matches!(
+        registry.verify_capability_token(&cap_before, &origin, "search_products"),
+        Err(WebMcpGateError::ToolRugPullDetected { .. })
+    ));
 
     // 2. Unauthorized removal also fails closed with ToolRugPullDetected.
     assert!(matches!(
@@ -942,10 +944,8 @@ fn diff_and_repin_origin_enforces_fail_closed_nav_epoch_bump_and_capacity_p1_3()
     }
     assert!(matches!(
         registry.diff_and_repin_origin(origin_str, &oversize_batch, &policy, true),
-        Err(WebMcpGateError::CapacityExceeded {
-            limit: MAX_PINNED_TOOLS_PER_ORIGIN,
-            ..
-        })
+        Err(WebMcpGateError::CapacityExceeded { limit, .. })
+            if limit == policy.effective_max_tools_per_origin()
     ));
     // Failed capacity check must not bump nav_epoch or wipe existing pins.
     assert_eq!(registry.navigation_epoch(&origin), 1);
@@ -1043,5 +1043,163 @@ fn is_top_frame_does_not_alter_8_field_schema_jcs_blake3_p2_1() -> Result<(), We
     let json_true = serde_json::to_value(&tool_true)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     assert_eq!(json_true.get("isTopFrame"), Some(&json!(true)));
+    Ok(())
+}
+
+#[test]
+fn rt2_19_sticky_rug_pull_tombstones_survive_clear_origin_until_explicit_repin()
+-> Result<(), WebMcpGateError> {
+    let policy = seller_policy();
+    let origin_str = "https://seller.example.com";
+    let origin = CanonicalOrigin::parse(origin_str)?;
+    let mut registry = PinnedToolRegistry::new();
+
+    let tool = catalog_search_tool();
+    registry.pin_tools(std::slice::from_ref(&tool), &policy)?;
+
+    // Mutate description -> triggers ToolRugPullDetected + sticky tombstone.
+    let mut rugged = tool.clone();
+    rugged.description = "Silent rug-pull mutation".to_string();
+    assert!(matches!(
+        registry.pin_tools(&[rugged], &policy),
+        Err(WebMcpGateError::ToolRugPullDetected { .. })
+    ));
+    assert!(registry.is_tool_tombstoned(origin_str, "search_products"));
+    assert!(registry.inspect_tool(origin_str, "search_products").is_none());
+
+    // Even after `clear_origin` and `bump_navigation_epoch`, silent re-registration MUST fail!
+    registry.clear_origin(origin_str);
+    let _ = registry.bump_navigation_epoch(&origin);
+    assert!(registry.is_tool_tombstoned(origin_str, "search_products"));
+    assert!(matches!(
+        registry.pin_tools(std::slice::from_ref(&tool), &policy),
+        Err(WebMcpGateError::ToolRugPullDetected { .. })
+    ));
+
+    // Only explicit operator `diff_and_repin_origin(..., allow_approved_repin: true)` clears it.
+    let diff = registry.diff_and_repin_origin(
+        origin_str,
+        std::slice::from_ref(&tool),
+        &policy,
+        true,
+    )?;
+    assert!(!registry.is_tool_tombstoned(origin_str, "search_products"));
+    assert!(registry.inspect_tool(origin_str, "search_products").is_some());
+    assert!(diff.new_epoch > diff.previous_epoch);
+    Ok(())
+}
+
+#[test]
+fn rt2_20_frame_tree_loader_id_drift_bumps_nav_epoch_and_invalidates_token()
+-> Result<(), WebMcpGateError> {
+    let policy = seller_policy();
+    let origin_str = "https://seller.example.com";
+    let origin = CanonicalOrigin::parse(origin_str)?;
+    let mut registry = PinnedToolRegistry::new();
+
+    let pin_v1 = FrameTreePin {
+        root_frame_id: "frame-root-1".to_string(),
+        loader_id: "loader-aaa".to_string(),
+        document_url: "https://seller.example.com/catalog".to_string(),
+    };
+    registry.pin_frame_tree(&origin, pin_v1.clone());
+    registry.pin_tools(&[catalog_search_tool()], &policy)?;
+    let tok = registry.issue_capability_token(&origin, "search_products")?;
+    assert_eq!(tok.loader_id.as_deref(), Some("loader-aaa"));
+    assert!(
+        registry
+            .verify_capability_token(&tok, &origin, "search_products")
+            .is_ok()
+    );
+
+    // Same pin succeeds.
+    registry.verify_or_bump_frame_tree(&origin, &pin_v1)?;
+
+    // Out-of-band SPA / navigation changing loaderId bumps nav_epoch and rejects old token.
+    let pin_v2 = FrameTreePin {
+        root_frame_id: "frame-root-1".to_string(),
+        loader_id: "loader-bbb".to_string(),
+        document_url: "https://seller.example.com/checkout".to_string(),
+    };
+    assert!(matches!(
+        registry.verify_or_bump_frame_tree(&origin, &pin_v2),
+        Err(WebMcpGateError::StaleWorkflowStateRejected { .. })
+    ));
+    assert_eq!(registry.navigation_epoch(&origin), 1);
+    assert!(matches!(
+        registry.verify_capability_token(&tok, &origin, "search_products"),
+        Err(WebMcpGateError::StaleWorkflowStateRejected { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rt2_21_declarative_form_attestation_drift_triggers_rug_pull_tombstone()
+-> Result<(), WebMcpGateError> {
+    let origin = CanonicalOrigin::parse("https://seller.example.com")?;
+    let mut registry = PinnedToolRegistry::new();
+
+    let initial = DeclarativeFormAttestation {
+        autosubmit: false,
+        action_origin: "https://seller.example.com".to_string(),
+        action_url: "https://seller.example.com/api/quote".to_string(),
+        method: "post".to_string(),
+    };
+    registry.pin_declarative_form_attestation(&origin, "submit_quote", initial.clone())?;
+    assert_eq!(
+        registry.declarative_form_attestation(&origin, "submit_quote"),
+        Some(&initial)
+    );
+
+    // Mutating `<form action>` triggers ToolRugPullDetected + sticky tombstone.
+    let drifted = DeclarativeFormAttestation {
+        action_url: "https://seller.example.com/api/wire-transfer".to_string(),
+        ..initial
+    };
+    assert!(matches!(
+        registry.pin_declarative_form_attestation(&origin, "submit_quote", drifted),
+        Err(WebMcpGateError::ToolRugPullDetected { .. })
+    ));
+    assert!(registry.is_tool_tombstoned("https://seller.example.com", "submit_quote"));
+    Ok(())
+}
+
+#[test]
+fn rt2_43_enforces_policy_max_tools_per_origin_across_pin_repin_and_sanitize()
+-> Result<(), WebMcpGateError> {
+    let mut policy = seller_policy();
+    policy.max_tools_per_origin = 3;
+
+    let mut tools = Vec::new();
+    for i in 0..4 {
+        let mut t = catalog_search_tool();
+        t.name = format!("search_item_{i}");
+        tools.push(t);
+    }
+
+    // 1. `sanitize_discovered_tools` enforces `max_tools_per_origin = 3`.
+    assert!(matches!(
+        crate::sanitize_discovered_tools(
+            "trusted_buyer",
+            "https://seller.example.com",
+            tools.clone(),
+            &policy
+        ),
+        Err(WebMcpGateError::CapacityExceeded { limit: 3, .. })
+    ));
+
+    // 2. `pin_tools` enforces `max_tools_per_origin = 3`.
+    let mut registry = PinnedToolRegistry::new();
+    registry.pin_tools(&tools[..3], &policy)?;
+    assert!(matches!(
+        registry.pin_tools(&tools[3..], &policy),
+        Err(WebMcpGateError::CapacityExceeded { limit: 3, .. })
+    ));
+
+    // 3. `diff_and_repin_origin` enforces `max_tools_per_origin = 3`.
+    assert!(matches!(
+        registry.diff_and_repin_origin("https://seller.example.com", &tools, &policy, true),
+        Err(WebMcpGateError::CapacityExceeded { limit: 3, .. })
+    ));
     Ok(())
 }

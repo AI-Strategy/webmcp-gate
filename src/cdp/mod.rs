@@ -113,10 +113,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WS_FRAGMENTS: usize = 1_024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_HANDSHAKE_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUFFERED_CDP_EVENTS: usize = 1_024;
+/// Maximum sticky `(frame_id, tool_id)` rug-pull lifecycle tombstones retained per CDP client (`RT2-19`).
+pub const MAX_INVALIDATED_TOMBSTONES: usize = 4_096;
 /// Maximum cumulative byte footprint of asynchronous CDP notifications buffered in memory (`RT-35`).
 pub const MAX_BUFFERED_CDP_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const RFC6455_WEBSOCKET_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -127,21 +130,36 @@ const MAX_WEBPAGE_ERROR_PREFLIGHT_BYTES: usize = 4_096;
 pub const WEBMCP_ISOLATED_WORLD_NAME: &str = "webmcp_gate_isolated_v1";
 
 /// Primordial-freezing bootstrap script installed into [`WEBMCP_ISOLATED_WORLD_NAME`] via
-/// `Page.addScriptToEvaluateOnNewDocument` prior to document script execution (`SOTA-06`).
+/// `Page.addScriptToEvaluateOnNewDocument` AND evaluated immediately inside every newly created
+/// isolated world (`RT2-21`, `SOTA-06`).
 pub const PRIMORDIAL_FREEZE_BOOTSTRAP_JS: &str = r#"(() => {
   'use strict';
   const freeze = Object.freeze;
   const targets = [
+    Object,
     Object.prototype,
+    Array,
     Array.prototype,
+    Function,
     Function.prototype,
+    String,
     String.prototype,
+    Set,
+    Set.prototype,
+    Map,
+    Map.prototype,
+    Promise,
+    Promise.prototype,
     JSON,
     Reflect,
+    typeof URL !== 'undefined' ? URL : null,
+    typeof URL !== 'undefined' ? URL.prototype : null,
     typeof Element !== 'undefined' ? Element.prototype : null,
     typeof Document !== 'undefined' ? Document.prototype : null,
     typeof Node !== 'undefined' ? Node.prototype : null,
+    typeof AbortController !== 'undefined' ? AbortController : null,
     typeof AbortController !== 'undefined' ? AbortController.prototype : null,
+    typeof DOMException !== 'undefined' ? DOMException : null,
     typeof DOMException !== 'undefined' ? DOMException.prototype : null,
   ];
   for (const t of targets) {
@@ -149,6 +167,22 @@ pub const PRIMORDIAL_FREEZE_BOOTSTRAP_JS: &str = r#"(() => {
       try { freeze(t); } catch (_) {}
     }
   }
+  try {
+    if (typeof globalThis !== 'undefined') {
+      for (const timerName of ['setTimeout', 'clearTimeout']) {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, timerName);
+        if (desc && desc.configurable && typeof globalThis[timerName] === 'function') {
+          Object.defineProperty(globalThis, timerName, {
+            value: globalThis[timerName],
+            writable: false,
+            configurable: false,
+            enumerable: desc.enumerable,
+          });
+        }
+      }
+    }
+  } catch (_) {}
+  return 'ok';
 })();"#;
 
 /// Target descriptor returned by Chromium's loopback `GET /json/list` HTTP endpoint.

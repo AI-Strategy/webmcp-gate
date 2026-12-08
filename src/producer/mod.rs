@@ -53,12 +53,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::WebMcpGateError;
-use crate::policy::{CONSEQUENTIAL_COMMIT_VERBS, WebMcpGatePolicy, find_matching_tool_verb};
+use crate::policy::{
+    CONSEQUENTIAL_COMMIT_VERBS, MUTATING_TOOL_VERBS, WebMcpGatePolicy, find_matching_tool_verb,
+};
 use crate::sanitizer::{reject_prompt_injection, reject_schema_unicode_and_controls};
 use crate::types::{
-    WEBMCP_SPEC_MAX_TOOL_NAME_CHARS, WebMcpToolName, is_valid_webmcp_tool_name_charset,
+    CanonicalOrigin, WEBMCP_SPEC_MAX_TOOL_NAME_CHARS, WebMcpToolName,
+    is_valid_webmcp_tool_name_charset,
 };
 use crate::verified_kernel::tokenize_tool_identifier;
+
+/// Maximum permitted byte length of an Origin Trial token (`RT2-22`).
+pub const MAX_ORIGIN_TRIAL_TOKEN_BYTES: usize = 4_096;
 
 /// Official Chrome Origin Trial ID for WebMCP (`document.modelContext`, Chrome 149–162, 1P + 3P).
 pub const WEBMCP_CHROME_ORIGIN_TRIAL_ID: &str = "4163014905550602241";
@@ -316,6 +322,11 @@ pub(super) fn validate_origin_trial_token(raw: &str) -> Result<&str, WebMcpGateE
             "Origin Trial token cannot be empty".to_string(),
         ));
     }
+    if trimmed.len() > MAX_ORIGIN_TRIAL_TOKEN_BYTES {
+        return Err(WebMcpGateError::InvalidJson(format!(
+            "Origin Trial token exceeds {MAX_ORIGIN_TRIAL_TOKEN_BYTES}-byte safety cap"
+        )));
+    }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
@@ -325,6 +336,55 @@ pub(super) fn validate_origin_trial_token(raw: &str) -> Result<&str, WebMcpGateE
         ));
     }
     Ok(trimmed)
+}
+
+/// Validates an Origin Trial token's syntax, `4,096`-byte safety cap, and—when the token carries
+/// a Chromium/Edge v2/v3 binary envelope (`version ∈ {2, 3}`, 64-byte Ed25519 signature, 4-byte BE
+/// payload length, UTF-8 JSON)—verifies `isThirdParty` parity against `expect_third_party` (`RT2-22`).
+pub(super) fn validate_origin_trial_token_for_mode(
+    raw: &str,
+    expect_third_party: bool,
+) -> Result<&str, WebMcpGateError> {
+    let trimmed = validate_origin_trial_token(raw)?;
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, trimmed)
+        .or_else(|_| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE, trimmed))
+        .or_else(|_| {
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, trimmed)
+        });
+    if let Ok(bytes) = decoded
+        && bytes.len() >= 69
+        && matches!(bytes[0], 2 | 3)
+    {
+        let payload_len =
+            u32::from_be_bytes([bytes[65], bytes[66], bytes[67], bytes[68]]) as usize;
+        if let Some(payload_end) = 69_usize.checked_add(payload_len)
+            && payload_end == bytes.len()
+            && let Ok(payload_val) =
+                crate::jcs::parse_strict_ijson_slice(&bytes[69..payload_end], 8)
+        {
+            let token_is_third_party = payload_val
+                .get("isThirdParty")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if token_is_third_party != expect_third_party {
+                return Err(WebMcpGateError::InvalidJson(format!(
+                    "Origin Trial token isThirdParty={token_is_third_party} mismatches expected delivery mode (expect_third_party={expect_third_party})"
+                )));
+            }
+        }
+    }
+    Ok(trimmed)
+}
+
+fn has_leading_zero_port(authority: &str) -> bool {
+    let port_part = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open
+            .split_once(']')
+            .and_then(|(_, tail)| tail.strip_prefix(':'))
+    } else {
+        authority.split_once(':').map(|(_, p)| p)
+    };
+    matches!(port_part, Some(p) if p.len() > 1 && p.starts_with('0'))
 }
 
 pub(super) fn validate_strict_https_origin(raw: &str) -> Result<String, WebMcpGateError> {
@@ -347,77 +407,21 @@ pub(super) fn validate_strict_https_origin(raw: &str) -> Result<String, WebMcpGa
                     .to_string(),
         });
     }
-
-    if rest.starts_with('[') {
-        let Some((bracketed, tail)) = rest.split_once(']') else {
-            return Err(WebMcpGateError::OriginNotAllowed {
-                origin: trimmed.to_string(),
-                reason: "unclosed IPv6 bracket in origin".to_string(),
-            });
-        };
-        let inner = bracketed.trim_start_matches('[');
-        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return Err(WebMcpGateError::OriginNotAllowed {
-                origin: trimmed.to_string(),
-                reason: "invalid IPv6 literal in origin".to_string(),
-            });
-        }
-        if !tail.is_empty() {
-            let Some(port_str) = tail.strip_prefix(':') else {
-                return Err(WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: "invalid suffix after IPv6 literal".to_string(),
-                });
-            };
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: format!("invalid HTTPS port '{port_str}'"),
-                })?;
-            if port == 0 {
-                return Err(WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: "TCP port 0 is invalid".to_string(),
-                });
-            }
-        }
-        return Ok(format!("https://{}", rest.to_ascii_lowercase()));
-    }
-
-    let (host, port_opt) = match rest.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (rest, None),
-    };
-    if host.is_empty()
-        || host == "*"
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
+    // RT2-22: Reject leading-zero ports (`:0443`, `:08443`) to prevent parser differentials.
+    if has_leading_zero_port(rest) {
         return Err(WebMcpGateError::OriginNotAllowed {
             origin: trimmed.to_string(),
-            reason: "invalid hostname in HTTPS origin".to_string(),
+            reason: "leading-zero TCP port in HTTPS origin is forbidden".to_string(),
         });
     }
-    if let Some(port_str) = port_opt {
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| WebMcpGateError::OriginNotAllowed {
-                origin: trimmed.to_string(),
-                reason: format!("invalid HTTPS port '{port_str}'"),
-            })?;
-        if port == 0 {
-            return Err(WebMcpGateError::OriginNotAllowed {
-                origin: trimmed.to_string(),
-                reason: "TCP port 0 is invalid".to_string(),
-            });
-        }
-    }
 
-    Ok(format!("https://{}", rest.to_ascii_lowercase()))
+    // RT2-22: Delegate to `CanonicalOrigin::parse_strict` (enforces RFC 6454 grammar, strips
+    // default `:443`, and blocks FORBIDDEN_STANDARD_PORTS) AND `validate_external_https_url`
+    // (blocks SSRF targets: loopback, private, link-local, cloud metadata, `.local`/`.internal`,
+    // and malformed DNS labels).
+    let parsed = CanonicalOrigin::parse_strict(trimmed, false, None)?;
+    crate::a2a::validate_external_https_url(parsed.as_str())?;
+    Ok(parsed.as_str().to_string())
 }
 
 pub(super) fn name_has_consequential_verb(tool_name: &str) -> bool {

@@ -120,30 +120,39 @@ pub(super) fn read_crlf_line_until(
     Ok(line)
 }
 
-pub(super) fn read_exact_stream_until(
+pub(super) fn read_exact_stream_until_counting(
     stream: &mut TcpStream,
     preread: &mut VecDeque<u8>,
     mut dst: &mut [u8],
     deadline: Instant,
     context: &str,
-) -> Result<(), WebMcpGateError> {
+) -> Result<(), (usize, WebMcpGateError)> {
+    let mut consumed: usize = 0;
     while !dst.is_empty() && !preread.is_empty() {
         match Read::read(preread, dst) {
             Ok(0) => break,
-            Ok(n) => dst = &mut dst[n..],
+            Ok(n) => {
+                consumed = consumed.saturating_add(n);
+                dst = &mut dst[n..];
+            }
             Err(_) => break,
         }
     }
     while !dst.is_empty() {
-        let rem = remaining_timeout(deadline, context)?;
+        let rem = match remaining_timeout(deadline, context) {
+            Ok(r) => r,
+            Err(e) => return Err((consumed, e)),
+        };
         let _ = stream.set_read_timeout(Some(rem));
         match stream.read(dst) {
             Ok(0) => {
-                return Err(WebMcpGateError::CdpTransport(format!(
-                    "{context}: unexpected EOF"
-                )));
+                return Err((
+                    consumed,
+                    WebMcpGateError::CdpTransport(format!("{context}: unexpected EOF")),
+                ));
             }
             Ok(n) => {
+                consumed = consumed.saturating_add(n);
                 dst = &mut dst[n..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -153,16 +162,32 @@ pub(super) fn read_exact_stream_until(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(WebMcpGateError::CdpTransport(format!(
-                    "{context} timed out (wall-clock deadline exceeded: {e})"
-                )));
+                return Err((
+                    consumed,
+                    WebMcpGateError::CdpTransport(format!(
+                        "{context} timed out (wall-clock deadline exceeded: {e})"
+                    )),
+                ));
             }
             Err(e) => {
-                return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
+                return Err((
+                    consumed,
+                    WebMcpGateError::CdpTransport(format!("{context}: {e}")),
+                ));
             }
         }
     }
     Ok(())
+}
+
+pub(super) fn read_exact_stream_until(
+    stream: &mut TcpStream,
+    preread: &mut VecDeque<u8>,
+    dst: &mut [u8],
+    deadline: Instant,
+    context: &str,
+) -> Result<(), WebMcpGateError> {
+    read_exact_stream_until_counting(stream, preread, dst, deadline, context).map_err(|(_, e)| e)
 }
 
 pub(super) fn read_chunked_http_body_until(
@@ -193,6 +218,12 @@ pub(super) fn read_chunked_http_body_until(
                 deadline,
                 "HTTP chunk trailer",
             )?;
+            if &trailer != b"\r\n" {
+                return Err(WebMcpGateError::CdpTransport(
+                    "RFC 9112 §7.1 violation: invalid HTTP chunked terminal trailer delimiter"
+                        .to_string(),
+                ));
+            }
             break;
         }
         if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
@@ -217,6 +248,12 @@ pub(super) fn read_chunked_http_body_until(
             deadline,
             "failed reading HTTP chunk CRLF",
         )?;
+        if &crlf != b"\r\n" {
+            return Err(WebMcpGateError::CdpTransport(
+                "RFC 9112 §7.1 violation: HTTP chunk payload missing strict CRLF terminator"
+                    .to_string(),
+            ));
+        }
     }
     Ok(body)
 }
@@ -296,11 +333,17 @@ pub(super) fn fetch_loopback_cdp_http_json(
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut has_transfer_encoding = false;
     for line in header_text.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             let name_trimmed = name.trim();
             let val_trimmed = val.trim();
             if name_trimmed.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "RFC 9112 §6.3 violation: duplicate Content-Length header in {http_path}"
+                    )));
+                }
                 let parsed: usize = val_trimmed.parse().map_err(|_| {
                     WebMcpGateError::CdpTransport(format!(
                         "invalid Content-Length '{val_trimmed}' in {http_path}"
@@ -312,12 +355,18 @@ pub(super) fn fetch_loopback_cdp_http_json(
                     )));
                 }
                 content_length = Some(parsed);
-            } else if name_trimmed.eq_ignore_ascii_case("transfer-encoding")
-                && contains_ignore_ascii_case(val_trimmed, "chunked")
-            {
-                is_chunked = true;
+            } else if name_trimmed.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+                if contains_ignore_ascii_case(val_trimmed, "chunked") {
+                    is_chunked = true;
+                }
             }
         }
+    }
+    if content_length.is_some() && has_transfer_encoding {
+        return Err(WebMcpGateError::CdpTransport(format!(
+            "RFC 9112 §6.3 violation: simultaneous Content-Length and Transfer-Encoding rejected in {http_path}"
+        )));
     }
 
     let mut preread = VecDeque::from(raw_buf[header_end..].to_vec());
@@ -529,35 +578,66 @@ pub fn probe_loopback_cdp_browser(
             Err(other) => return Err(other),
         }
 
-        let eval_rem = remaining_timeout(deadline, "CDP probe document.modelContext")?;
-        let probe_js = r#"(() => JSON.stringify({
+        // RT2-21: Always create an isolated V8 world with frozen primordials before any
+        // `Runtime.evaluate` call; never execute probe JS in the webpage's untrusted main world.
+        let isolated_ctx = match client.send_cdp_command_with_timeout(
+            "Page.getFrameTree",
+            json!({}),
+            remaining_timeout(deadline, "CDP probe Page.getFrameTree")?,
+        ) {
+            Ok(tree_res) => {
+                let root_fid = tree_res
+                    .pointer("/frameTree/frame/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match root_fid {
+                    Some(fid) => Some(client.create_isolated_world(&fid)?),
+                    None => {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "CDP probe Page.getFrameTree missing root frame id for isolated world"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            Err(WebMcpGateError::CdpTransport(msg)) if is_cdp_method_not_found(&msg) => None,
+            Err(other) => return Err(other),
+        };
+
+        if let Some(ctx_id) = isolated_ctx {
+            let eval_rem = remaining_timeout(deadline, "CDP probe document.modelContext")?;
+            let probe_js = r#"(() => JSON.stringify({
   hasModelContext: Boolean(typeof document !== 'undefined' && document.modelContext),
   hasGetTools: Boolean(typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.getTools === 'function'),
   hasExecuteTool: Boolean(typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.executeTool === 'function'),
   origin: typeof location !== 'undefined' ? String(location.origin || '') : ''
 }))()"#;
-        match client.evaluate_async_json_in_context_with_timeout(probe_js, None, eval_rem) {
-            Ok(probe_val) => {
-                model_context_available = probe_val
-                    .get("hasModelContext")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                model_context_get_tools_available = probe_val
-                    .get("hasGetTools")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                model_context_execute_tool_available = probe_val
-                    .get("hasExecuteTool")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if active_page_origin.is_none()
-                    && let Some(raw_origin) = probe_val.get("origin").and_then(Value::as_str)
-                {
-                    active_page_origin = extract_normalized_origin(raw_origin);
+            match client.evaluate_async_json_in_context_with_timeout(probe_js, Some(ctx_id), eval_rem)
+            {
+                Ok(probe_val) => {
+                    model_context_available = probe_val
+                        .get("hasModelContext")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    model_context_get_tools_available = probe_val
+                        .get("hasGetTools")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    model_context_execute_tool_available = probe_val
+                        .get("hasExecuteTool")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if active_page_origin.is_none()
+                        && let Some(raw_origin) = probe_val.get("origin").and_then(Value::as_str)
+                    {
+                        active_page_origin = extract_normalized_origin(raw_origin);
+                    }
                 }
+                Err(WebMcpGateError::CdpTransport(msg)) if is_cdp_method_not_found(&msg) => {}
+                Err(other) => return Err(other),
             }
-            Err(WebMcpGateError::CdpTransport(msg)) if is_cdp_method_not_found(&msg) => {}
-            Err(other) => return Err(other),
         }
     }
 

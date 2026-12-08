@@ -144,12 +144,23 @@ pub fn sanitize_discovered_tools(
     policy.validate_cdp_endpoint()?;
     let canon_origin = policy.validate_origin(origin)?;
 
+    let per_origin_cap = policy.effective_max_tools_per_origin();
+    let mut counts_by_origin: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut sanitized = Vec::with_capacity(raw_tools.len());
     for mut tool in raw_tools {
         if !policy.should_admit_discovered_tool(&tool) {
             continue;
         }
         tool.origin = policy.validate_origin(&tool.origin)?;
+        let count = counts_by_origin.entry(tool.origin.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count > per_origin_cap {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: format!("sanitize_discovered_tools(origin={})", tool.origin),
+                limit: per_origin_cap,
+            });
+        }
         validate_projected_tool(&tool, policy)?;
         let pinned = if tool.schema_jcs_blake3.is_empty() {
             tool.with_computed_schema_digest()?
@@ -212,6 +223,15 @@ pub fn discover_and_pin_live_cdp_tools(
     let mut client = LoopbackCdpClient::connect(&ep, DEFAULT_CDP_TIMEOUT)?;
     let (origin, raw_tools) = client.discover_webmcp_tools(policy)?;
     let (sanitized, receipt) = sanitize_discovered_tools(caller_id, &origin, raw_tools, policy)?;
+    let canon_origin = CanonicalOrigin::parse(&origin)?;
+    if let Some(frame_pin) = client.last_frame_tree_pin().cloned() {
+        registry.pin_frame_tree(&canon_origin, frame_pin);
+    }
+    for ((att_origin, att_name), att) in client.declarative_form_attestations().clone() {
+        if let Ok(parsed_att_origin) = CanonicalOrigin::parse(&att_origin) {
+            registry.pin_declarative_form_attestation(&parsed_att_origin, &att_name, att)?;
+        }
+    }
     let summaries = registry.pin_tools(&sanitized, policy)?;
     Ok((summaries, receipt))
 }
@@ -259,7 +279,7 @@ pub fn invoke_live_readonly_cdp_tool(
     let exec =
         client.execute_webmcp_tool(tool, input_object, policy, DEFAULT_TOOL_EXEC_TIMEOUT_MS)?;
 
-    if !(exec.navigation_triggered && exec.result.is_null())
+    if !exec.navigation_triggered
         && let Some(output_schema) = tool.output_schema.as_ref()
     {
         validate_value_against_output_schema(&tool.name, output_schema, &exec.result)?;
@@ -334,7 +354,7 @@ pub fn invoke_pinned_readonly_cdp_tool(
         DEFAULT_TOOL_EXEC_TIMEOUT_MS,
     )?;
 
-    if !(exec.navigation_triggered && exec.result.is_null())
+    if !exec.navigation_triggered
         && let Some(output_schema) = pinned_tool.output_schema.as_ref()
     {
         validate_value_against_output_schema(&pinned_tool.name, output_schema, &exec.result)?;
@@ -415,17 +435,25 @@ pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
         DEFAULT_CDP_TIMEOUT,
     )?;
     let mut client = LoopbackCdpClient::connect(&ep, DEFAULT_CDP_TIMEOUT)?;
-    let exec = client.execute_webmcp_tool(
+    // RT2-20: Verify authoritative `Page.getFrameTree` `loaderId` parity before invoking tool.
+    if let Some(live_pin) = client.fetch_frame_tree_pin()? {
+        registry.verify_or_bump_frame_tree(&canonical_origin, &live_pin)?;
+    }
+    let exec = client.execute_webmcp_tool_at_epoch(
         &pinned_tool,
         input_object,
         policy,
         DEFAULT_TOOL_EXEC_TIMEOUT_MS,
+        capability_token.nav_epoch,
     )?;
 
+    if let Some(post_pin) = client.fetch_frame_tree_pin()? {
+        let _ = registry.verify_or_bump_frame_tree(&canonical_origin, &post_pin);
+    }
     if exec.navigation_triggered {
         let _ = registry.bump_navigation_epoch(&canonical_origin);
     }
-    if !(exec.navigation_triggered && exec.result.is_null())
+    if !exec.navigation_triggered
         && let Some(output_schema) = pinned_tool.output_schema.as_ref()
     {
         validate_value_against_output_schema(&pinned_tool.name, output_schema, &exec.result)?;
