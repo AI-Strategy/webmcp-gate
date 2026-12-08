@@ -7,7 +7,10 @@ use crate::attestation::{
 };
 use crate::error::WebMcpGateError;
 use crate::jcs::{canonicalize_jcs, jcs_sha256_hex};
-use crate::types::{BoundedLruMap, CanonicalHex64, PrincipalId};
+use crate::types::{BoundedLruMap, CanonicalHex64, CompanyId, PrincipalId};
+use crate::verified_kernel::{
+    X402SettlementDecisionInput, capabilities::AdmittedX402Settlement, decide_x402_settlement,
+};
 
 use super::*;
 
@@ -71,6 +74,78 @@ pub fn validate_caip2_network_id(network: &str) -> Result<(), WebMcpGateError> {
     {
         return Err(WebMcpGateError::SalesMandateError(format!(
             "invalid CAIP-2 reference '{reference}' in '{network}' (expected 1-32 [-_a-zA-Z0-9] chars)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a CAIP-19 blockchain asset identifier (`<caip2_chain_id>/<asset_namespace>:<asset_reference>`,
+/// e.g. `"eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bdA02913"`, `RT2-48`).
+///
+/// Returns `(chain_id, asset_namespace, asset_reference)` on success.
+pub fn validate_caip19_asset_id(asset_id: &str) -> Result<(&str, &str, &str), WebMcpGateError> {
+    if asset_id.is_empty()
+        || asset_id != asset_id.trim()
+        || asset_id
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset ID '{asset_id}': empty, whitespace, or control characters forbidden (RT2-48)"
+        )));
+    }
+    let Some((chain_id, asset_part)) = asset_id.split_once('/') else {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset ID '{asset_id}': missing '/' separator (RT2-48)"
+        )));
+    };
+    if asset_part.contains('/') {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset ID '{asset_id}': multiple '/' separators (RT2-48)"
+        )));
+    }
+    validate_caip2_network_id(chain_id)?;
+    let Some((asset_namespace, asset_reference)) = asset_part.split_once(':') else {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset ID '{asset_id}': missing ':' in asset part (RT2-48)"
+        )));
+    };
+    if asset_reference.contains(':') {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset ID '{asset_id}': multiple ':' in asset part (RT2-48)"
+        )));
+    }
+    if !(3..=8).contains(&asset_namespace.len())
+        || !asset_namespace
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset namespace '{asset_namespace}' in '{asset_id}' (expected 3..=8 [-a-z0-9] chars, RT2-48)"
+        )));
+    }
+    if !(1..=128).contains(&asset_reference.len())
+        || !asset_reference
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '%'))
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-19 asset reference '{asset_reference}' in '{asset_id}' (expected 1..=128 [-.%a-zA-Z0-9] chars, RT2-48)"
+        )));
+    }
+    Ok((chain_id, asset_namespace, asset_reference))
+}
+
+/// Verifies `caip19_asset_id` is syntactically valid and belongs to `expected_caip2_network` (`RT2-48`).
+pub fn validate_caip19_matches_caip2(
+    caip19_asset_id: &str,
+    expected_caip2_network: &str,
+) -> Result<(), WebMcpGateError> {
+    let (chain_id, _, _) = validate_caip19_asset_id(caip19_asset_id)?;
+    validate_caip2_network_id(expected_caip2_network)?;
+    if chain_id != expected_caip2_network {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "CAIP-19 chain_id '{chain_id}' does not match expected CAIP-2 network '{expected_caip2_network}' (RT2-48)"
         )));
     }
     Ok(())
@@ -234,6 +309,14 @@ impl X402Challenge {
                 self.challenge_id, self.expires_at_unix
             )));
         }
+        // RT2-48: Enforce <= 3_600s TTL cap on X402Challenge so challenges cannot outlive replay cache.
+        if self.expires_at_unix.saturating_sub(now_unix) > MAX_X402_CHALLENGE_TTL_SECS {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "X402Challenge '{}' TTL ({}s) exceeds maximum allowed {MAX_X402_CHALLENGE_TTL_SECS}s (RT2-48)",
+                self.challenge_id,
+                self.expires_at_unix.saturating_sub(now_unix)
+            )));
+        }
         Ok(())
     }
 
@@ -247,11 +330,15 @@ impl X402Challenge {
         self.validate(self.expires_at_unix.saturating_sub(1).max(1))
     }
 
-    /// Validates structural invariants and encodes the challenge into
-    /// `(PAYMENT-REQUIRED, <base64url(JCS(self))>)` (`RT-36`).
+    /// Validates structural invariants and encodes the challenge into the version-matched HTTP
+    /// header (`PAYMENT-REQUIRED` for `V2`, `X-PAYMENT-REQUIRED` for `V1`, `RT-36`, `RT2-48`).
     pub fn encode_header(&self) -> Result<(String, String), WebMcpGateError> {
         self.validate_structural()?;
-        encode_x402_header(X402_HEADER_PAYMENT_REQUIRED, self)
+        let hdr = match self.version {
+            X402ProtocolVersion::V2 => X402_HEADER_PAYMENT_REQUIRED,
+            X402ProtocolVersion::V1 => X402_V1_HEADER_PAYMENT_REQUIRED,
+        };
+        encode_x402_header(hdr, self)
     }
 
     /// Validates structural and live `now_unix` expiry invariants before encoding the challenge
@@ -670,6 +757,10 @@ struct UnsignedX402ReceiptClaims<'a> {
     caip2_network: &'a str,
     settled_amount_minor: u64,
     asset_symbol: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payee_address: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_hash_sha256: Option<&'a str>,
     settled_at_unix: u64,
     signer_kid: &'a str,
 }
@@ -691,6 +782,18 @@ pub struct X402SettlementReceipt {
     pub settled_amount_minor: u64,
     #[serde(alias = "asset_symbol")]
     pub asset_symbol: String,
+    #[serde(
+        default,
+        alias = "payee_address",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub payee_address: Option<String>,
+    #[serde(
+        default,
+        alias = "checkout_hash_sha256",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checkout_hash_sha256: Option<String>,
     #[serde(alias = "settled_at_unix")]
     pub settled_at_unix: u64,
     #[serde(alias = "signer_kid")]
@@ -709,6 +812,8 @@ impl X402SettlementReceipt {
             caip2_network: &self.caip2_network,
             settled_amount_minor: self.settled_amount_minor,
             asset_symbol: &self.asset_symbol,
+            payee_address: self.payee_address.as_deref(),
+            checkout_hash_sha256: self.checkout_hash_sha256.as_deref(),
             settled_at_unix: self.settled_at_unix,
             signer_kid: &self.signer_kid,
         }
@@ -760,6 +865,25 @@ impl X402SettlementReceipt {
         }
         validate_currency_code(&self.asset_symbol)?;
         validate_caip2_network_id(&self.caip2_network)?;
+        if let Some(ref payee) = self.payee_address
+            && (payee.trim().is_empty()
+                || payee != payee.trim()
+                || payee
+                    .chars()
+                    .any(|c| c.is_control() || c.is_ascii_whitespace()))
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402SettlementReceipt payee_address must be non-empty trimmed printable ASCII (RT2-48)"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref ch_hash) = self.checkout_hash_sha256 {
+            let _ = CanonicalHex64::parse(ch_hash).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "X402SettlementReceipt invalid checkout_hash_sha256 (RT2-48): {e}"
+                ))
+            })?;
+        }
         let _ = CanonicalHex64::parse(&self.proof_hash_sha256).map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
                 "X402SettlementReceipt invalid proof_hash_sha256: {e}"
@@ -856,6 +980,8 @@ impl X402SettlementReceipt {
             caip2_network: challenge.caip2_network.clone(),
             settled_amount_minor: challenge.amount_minor,
             asset_symbol: challenge.asset_symbol.clone(),
+            payee_address: Some(challenge.payee_address.clone()),
+            checkout_hash_sha256: challenge.checkout_hash_sha256.clone(),
             settled_at_unix,
             signer_kid: merchant_signer.kid().to_string(),
             detached_jws: String::new(),
@@ -884,6 +1010,31 @@ impl X402SettlementReceipt {
                 "X402SettlementReceipt Ed25519 JWS verification failed: {e}"
             ))
         })?;
+        Ok(())
+    }
+
+    /// Verifies signature AND exact binding of `(challenge_id, version, caip2_network,
+    /// settled_amount_minor, asset_symbol, payee_address, checkout_hash_sha256)` against
+    /// `challenge` (`RT2-48`, `RT2-11`).
+    pub fn verify_against_challenge(
+        &self,
+        challenge: &X402Challenge,
+        expected_merchant_vk: &[u8; 32],
+    ) -> Result<(), WebMcpGateError> {
+        self.verify(expected_merchant_vk)?;
+        if self.version != challenge.version
+            || self.challenge_id != challenge.challenge_id
+            || self.caip2_network != challenge.caip2_network
+            || self.settled_amount_minor != challenge.amount_minor
+            || self.asset_symbol != challenge.asset_symbol
+            || self.payee_address.as_deref() != Some(challenge.payee_address.as_str())
+            || self.checkout_hash_sha256 != challenge.checkout_hash_sha256
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402SettlementReceipt claims (payee_address, checkout_hash_sha256, amount, network, or challenge_id) do not match X402Challenge (RT2-48)"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -1030,5 +1181,82 @@ impl X402ReplayLedger {
             "X402ReplayLedger::spent_nonces",
         )?;
         Ok(proof_hash)
+    }
+
+    /// Verifies an [`X402PaymentProof`] against `challenge`, enforces CAIP-19 asset & server-pinned
+    /// payee parity, checks cross-rail mutual exclusion against [`SettledCheckoutRegistry`] (`RT2-13`),
+    /// mints an unforgeable [`AdmittedX402Settlement`] kernel witness (`RT2-11`), and atomically
+    /// records both the single-use `x402` nonce and the cross-rail settled `checkout_hash_sha256`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_record_proof_with_cross_rail(
+        &mut self,
+        buyer_company_id: &CompanyId,
+        proof: &X402PaymentProof,
+        challenge: &X402Challenge,
+        expected_payer_vk: &[u8; 32],
+        expected_cart_total_minor: u64,
+        allowed_payee_address: &str,
+        expected_caip19_asset_id: &str,
+        now_unix: u64,
+        cross_rail_registry: &mut SettledCheckoutRegistry,
+    ) -> Result<(String, AdmittedX402Settlement), WebMcpGateError> {
+        validate_caip19_matches_caip2(expected_caip19_asset_id, &challenge.caip2_network)?;
+        let checkout_hash_str = challenge.checkout_hash_sha256.as_deref().ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(
+                "cross-rail x402 settlement requires challenge.checkout_hash_sha256 (RT2-13)"
+                    .to_string(),
+            )
+        })?;
+        let checkout_hash_hex = CanonicalHex64::parse(checkout_hash_str)?;
+
+        let proof_hash = proof.verify_against_challenge(challenge, expected_payer_vk, now_unix)?;
+        let tuple_key = (
+            challenge.caip2_network.clone(),
+            challenge.challenge_id.clone(),
+            challenge.nonce.clone(),
+        );
+        let already_replayed_nonce = self.spent_nonces.contains_key_at(&tuple_key, now_unix);
+        let already_settled_other_rail = cross_rail_registry
+            .verify_checkout_unsettled(buyer_company_id, &checkout_hash_hex, now_unix)
+            .is_err();
+
+        let payee_hash = *blake3::hash(challenge.payee_address.as_bytes()).as_bytes();
+        let allowed_payee_hash = *blake3::hash(allowed_payee_address.as_bytes()).as_bytes();
+        let asset_net_hash = *blake3::hash(
+            format!("{expected_caip19_asset_id}|{}", challenge.caip2_network).as_bytes(),
+        )
+        .as_bytes();
+
+        let witness = decide_x402_settlement(X402SettlementDecisionInput {
+            checkout_hash: checkout_hash_hex.to_bytes(),
+            expected_checkout_hash: checkout_hash_hex.to_bytes(),
+            payee_destination_hash: payee_hash,
+            allowed_payee_destination_hash: allowed_payee_hash,
+            asset_and_network_hash: asset_net_hash,
+            expected_asset_and_network_hash: asset_net_hash,
+            amount_minor: challenge.amount_minor,
+            expected_cart_total_minor,
+            now_unix,
+            expires_at_unix: challenge.expires_at_unix,
+            signature_and_receipt_verified: true,
+            already_replayed_or_settled_on_other_rail: already_replayed_nonce
+                || already_settled_other_rail,
+        })
+        .map_err(|e| e.into_gate_error(checkout_hash_hex.as_str()))?;
+
+        // Commit cross-rail registry and replay ledger atomically after kernel admission.
+        cross_rail_registry.record_settled_checkout(
+            buyer_company_id,
+            checkout_hash_hex,
+            SalesPaymentRail::UsdcX402,
+            now_unix,
+        )?;
+        self.spent_nonces.try_insert_no_live_eviction(
+            tuple_key,
+            proof_hash.clone(),
+            now_unix,
+            "X402ReplayLedger::spent_nonces",
+        )?;
+        Ok((proof_hash, witness))
     }
 }

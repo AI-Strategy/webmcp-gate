@@ -49,6 +49,14 @@ impl WebAuthnHitlAssertion {
     pub const FLAG_USER_PRESENT: u8 = 0x01;
     /// WebAuthn `authenticatorData` User Verified (`UV`) flag bit (`0x04`).
     pub const FLAG_USER_VERIFIED: u8 = 0x04;
+    /// WebAuthn `authenticatorData` Backup Eligibility (`BE`) flag bit (`0x08`).
+    pub const FLAG_BACKUP_ELIGIBLE: u8 = 0x08;
+    /// WebAuthn `authenticatorData` Backup State (`BS`) flag bit (`0x10`).
+    pub const FLAG_BACKUP_STATE: u8 = 0x10;
+    /// WebAuthn `authenticatorData` Attested Credential Data (`AT`) flag bit (`0x40`).
+    pub const FLAG_ATTESTED_CRED_DATA: u8 = 0x40;
+    /// WebAuthn `authenticatorData` Extension Data (`ED`) flag bit (`0x80`).
+    pub const FLAG_EXTENSION_DATA: u8 = 0x80;
 
     /// Constructs and signs an Ed25519 FIDO2/WebAuthn assertion binding `ticket_hash_sha256` with
     /// explicit `flags` (use `FLAG_USER_PRESENT | FLAG_USER_VERIFIED` = `0x05` for valid assertions).
@@ -138,7 +146,13 @@ impl WebAuthnHitlAssertion {
                     .to_string(),
             ));
         }
-        let cred_bytes = base64url_decode(self.credential_id.trim()).map_err(|e| {
+        if self.credential_id.is_empty() || self.credential_id != self.credential_id.trim() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn credential_id must be non-empty without surrounding whitespace (RT2-12)"
+                    .to_string(),
+            ));
+        }
+        let cred_bytes = base64url_decode(&self.credential_id).map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
                 "invalid WebAuthn credential_id base64url: {e}"
             ))
@@ -149,7 +163,15 @@ impl WebAuthnHitlAssertion {
             ));
         }
 
-        let auth_data = base64url_decode(self.authenticator_data.trim()).map_err(|e| {
+        if self.authenticator_data.is_empty()
+            || self.authenticator_data != self.authenticator_data.trim()
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn authenticator_data must be non-empty without surrounding whitespace (RT2-12)"
+                    .to_string(),
+            ));
+        }
+        let auth_data = base64url_decode(&self.authenticator_data).map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
                 "invalid WebAuthn authenticator_data base64url: {e}"
             ))
@@ -174,12 +196,33 @@ impl WebAuthnHitlAssertion {
                     .to_string(),
             ));
         }
+        // RT2-12: Reject invalid W3C WebAuthn backup state (BE=0 && BS=1).
+        if (flags & Self::FLAG_BACKUP_ELIGIBLE) == 0 && (flags & Self::FLAG_BACKUP_STATE) != 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn HITL assertion rejected: invalid backup flags (BE=0 with BS=1, RT2-12)"
+                    .to_string(),
+            ));
+        }
+        // RT2-12: Enforce exact 37-byte authenticatorData length when AT=0 and ED=0.
+        if (flags & (Self::FLAG_ATTESTED_CRED_DATA | Self::FLAG_EXTENSION_DATA)) == 0
+            && auth_data.len() != 37
+        {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "WebAuthn authenticator_data trailing bytes rejected: length {} != 37 when AT=0 and ED=0 (RT2-12)",
+                auth_data.len()
+            )));
+        }
 
-        let raw_cd_trimmed = self.client_data_json.trim();
-        let client_data_bytes = if raw_cd_trimmed.starts_with('{') {
-            raw_cd_trimmed.as_bytes().to_vec()
+        // RT2-12: Hash exact untrimmed `client_data_json` bytes (never `.trim()` before hashing).
+        let client_data_bytes = if self.client_data_json.starts_with('{') {
+            self.client_data_json.as_bytes().to_vec()
+        } else if self.client_data_json != self.client_data_json.trim() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn client_data_json contains leading or trailing whitespace (RT2-12)"
+                    .to_string(),
+            ));
         } else {
-            base64url_decode(raw_cd_trimmed).map_err(|e| {
+            base64url_decode(&self.client_data_json).map_err(|e| {
                 WebMcpGateError::SalesMandateError(format!(
                     "invalid WebAuthn client_data_json encoding: {e}"
                 ))
@@ -198,9 +241,13 @@ impl WebAuthnHitlAssertion {
                 "WebAuthn clientDataJSON 'type' must equal 'webauthn.get'".to_string(),
             ));
         }
-        if client_data.get("crossOrigin").and_then(Value::as_bool) == Some(true) {
+        // RT2-12: Reject any present `crossOrigin` field not strictly equal to `Value::Bool(false)`.
+        if let Some(cross_origin_val) = client_data.get("crossOrigin")
+            && cross_origin_val != &Value::Bool(false)
+        {
             return Err(WebMcpGateError::SalesMandateError(
-                "WebAuthn crossOrigin=true assertion rejected".to_string(),
+                "WebAuthn crossOrigin field must be absent or strictly boolean false (RT2-12)"
+                    .to_string(),
             ));
         }
 
@@ -316,10 +363,58 @@ impl WebAuthnHitlAssertion {
         }
 
         Ok(VerifiedWebAuthnAssertion {
-            credential_id: self.credential_id.trim().to_string(),
+            credential_id: self.credential_id.clone(),
             rp_origin: parsed_cd_origin,
             sign_count,
         })
+    }
+
+    /// Verifies this WebAuthn assertion against a principal-bound [`WebAuthnPasskeyRecord`],
+    /// enforcing strict hardware-vs-software key separation (`passkey_vk != hitl_surface_vk`),
+    /// `credential_id`, `approver_id`, `buyer_company_id`, `rp_id`, origin, challenge, and `UV=1`
+    /// (`RT2-12`).
+    pub fn verify_with_passkey_record(
+        &self,
+        expected_ticket_hash_sha256: &str,
+        allowed_rp_origins: &BTreeSet<CanonicalOrigin>,
+        passkey_record: &WebAuthnPasskeyRecord,
+        hitl_surface_vk: &[u8; 32],
+        expected_approver_id: &str,
+        expected_company_id: &CompanyId,
+    ) -> Result<VerifiedWebAuthnAssertion, WebMcpGateError> {
+        passkey_record.validate_separated_from_surface(hitl_surface_vk)?;
+        if self.credential_id != passkey_record.credential_id {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "WebAuthn credential_id '{}' does not match registered WebAuthnPasskeyRecord '{}' (RT2-12)",
+                self.credential_id, passkey_record.credential_id
+            )));
+        }
+        if passkey_record.approver_id != expected_approver_id {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "WebAuthnPasskeyRecord approver_id '{}' != ticket approver_id '{expected_approver_id}' (RT2-12)",
+                passkey_record.approver_id
+            )));
+        }
+        if &passkey_record.buyer_company_id != expected_company_id {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "WebAuthnPasskeyRecord buyer_company_id '{}' != checkout buyer_company_id '{expected_company_id}' (RT2-12)",
+                passkey_record.buyer_company_id
+            )));
+        }
+        let verified = self.verify(
+            expected_ticket_hash_sha256,
+            allowed_rp_origins,
+            Some(&passkey_record.verifying_key),
+            true,
+        )?;
+        if verified.rp_origin.host() != passkey_record.rp_id {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "WebAuthn rp_origin host '{}' != registered WebAuthnPasskeyRecord rp_id '{}' (RT2-12)",
+                verified.rp_origin.host(),
+                passkey_record.rp_id
+            )));
+        }
+        Ok(verified)
     }
 }
 
@@ -711,14 +806,13 @@ impl HitlApprovalTicket {
         self.signer_kid = hitl_surface_signer.kid().to_string();
         let ticket_hash = self.compute_bound_ticket_hash_sha256(binding, &self.signer_kid)?;
         if let Some(ref assertion) = binding.webauthn_assertion {
+            // RT2-12: Validate structural WebAuthn invariants (`UP=1, UV=1`, RP origin, challenge)
+            // without forcing key-confusion (`expected_passkey_vk == hitl_surface_vk`).
             let signing_rp_origins =
                 BTreeSet::from([CanonicalOrigin::parse(&self.merchant_origin)?]);
-            let _ = assertion.verify(
-                &ticket_hash,
-                &signing_rp_origins,
-                Some(&hitl_surface_signer.verifying_key_bytes()),
-                assertion.signature.is_some(),
-            )?;
+            let mut structural_only = assertion.clone();
+            structural_only.signature = None;
+            let _ = structural_only.verify(&ticket_hash, &signing_rp_origins, None, false)?;
         }
         let raw_detached = hitl_surface_signer.sign_detached_jws_typed(
             &self.full_jws_claims(&self.signer_kid, Some(binding)),
@@ -727,6 +821,37 @@ impl HitlApprovalTicket {
         self.detached_jws = attach_middle_jws_segment(&raw_detached, binding)
             .map_err(|e| WebMcpGateError::SalesMandateError(e.to_string()))?;
         Ok(ticket_hash)
+    }
+
+    /// Signs this ticket together with a strict [`HitlTicketScopeBinding`] while cryptographically
+    /// verifying the attached WebAuthn `UV=1` assertion against a separate hardware
+    /// [`WebAuthnPasskeyRecord`] (`passkey_vk != hitl_surface_vk`, `RT2-12`).
+    pub fn sign_bound_with_passkey_record(
+        &mut self,
+        binding: &HitlTicketScopeBinding,
+        passkey_record: &WebAuthnPasskeyRecord,
+        allowed_rp_origins: &BTreeSet<CanonicalOrigin>,
+        hitl_surface_signer: &Ed25519Identity,
+    ) -> Result<String, WebMcpGateError> {
+        binding.validate()?;
+        let expected_company = CompanyId::parse(&binding.buyer_company_id)?;
+        let ticket_hash =
+            self.compute_bound_ticket_hash_sha256(binding, hitl_surface_signer.kid())?;
+        let assertion = binding.webauthn_assertion.as_ref().ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(
+                "sign_bound_with_passkey_record requires binding.webauthn_assertion (RT2-12)"
+                    .to_string(),
+            )
+        })?;
+        let _ = assertion.verify_with_passkey_record(
+            &ticket_hash,
+            allowed_rp_origins,
+            passkey_record,
+            &hitl_surface_signer.verifying_key_bytes(),
+            &self.approver_id,
+            &expected_company,
+        )?;
+        self.sign_bound(binding, hitl_surface_signer)
     }
 
     /// Convenience helper binding `(intent, cart, payment, acknowledged_failure_hashes,
@@ -892,6 +1017,259 @@ impl HitlApprovalTicket {
         }
 
         Ok((ticket_hash, binding, verified_webauthn))
+    }
+
+    /// Verifies full HITL ticket cryptographic binding, rail/instrument/principal/amount/currency
+    /// parity (`RT-18`), mid-chain failure hash coverage (`RT-21`), and strict hardware
+    /// [`WebAuthnPasskeyRecord`] key-separated `UV=1` verification (`RT2-12`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_checkout_scope_with_passkey_registry(
+        &self,
+        expected_surface_vk: &[u8; 32],
+        passkey_records: &std::collections::BTreeMap<String, WebAuthnPasskeyRecord>,
+        intent: &IntentMandate,
+        cart: &CartMandate,
+        payment: &PaymentMandate,
+        expected_checkout_hash: &str,
+        expected_state_version: u64,
+        expected_merchant_origin: &str,
+        expected_tool_name: &str,
+        unacknowledged_failure_hashes: &[String],
+        require_payment_binding: bool,
+        require_webauthn_uv: bool,
+        allowed_webauthn_rp_origins: &BTreeSet<CanonicalOrigin>,
+        now_unix: u64,
+    ) -> Result<(String, Option<VerifiedWebAuthnAssertion>), WebMcpGateError> {
+        // Verify ticket header/JWS/core claims first without falling back to `expected_surface_vk`
+        // for the WebAuthn passkey signature.
+        let (ticket_hash, binding_opt, _) = self.verify_binding_and_extract_scope_no_webauthn(
+            expected_surface_vk,
+            expected_checkout_hash,
+            expected_state_version,
+            expected_merchant_origin,
+            expected_tool_name,
+            now_unix,
+        )?;
+
+        let mut verified_webauthn = None;
+        if let Some(ref b) = binding_opt {
+            self.check_scope_binding_parity(
+                b,
+                intent,
+                cart,
+                payment,
+                unacknowledged_failure_hashes,
+            )?;
+            if let Some(ref assertion) = b.webauthn_assertion {
+                let buyer_company = CompanyId::parse(&intent.buyer_company_id)?;
+                let passkey_rec = passkey_records.get(&assertion.credential_id).ok_or_else(|| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "unregistered WebAuthn credential_id '{}' rejected (WebAuthnPasskeyRecord registration required, RT2-12)",
+                        assertion.credential_id
+                    ))
+                })?;
+                verified_webauthn = Some(assertion.verify_with_passkey_record(
+                    &ticket_hash,
+                    allowed_webauthn_rp_origins,
+                    passkey_rec,
+                    expected_surface_vk,
+                    &self.approver_id,
+                    &buyer_company,
+                )?);
+            } else if require_webauthn_uv {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "SalesGatePolicy requires WebAuthn UV=1 hardware passkey assertion on HitlApprovalTicket"
+                        .to_string(),
+                ));
+            }
+        } else {
+            self.check_unbound_ticket_allowed(
+                unacknowledged_failure_hashes,
+                require_payment_binding,
+                require_webauthn_uv,
+            )?;
+        }
+
+        Ok((ticket_hash, verified_webauthn))
+    }
+
+    fn verify_binding_and_extract_scope_no_webauthn(
+        &self,
+        expected_surface_vk: &[u8; 32],
+        expected_checkout_hash: &str,
+        expected_state_version: u64,
+        expected_merchant_origin: &str,
+        expected_tool_name: &str,
+        now_unix: u64,
+    ) -> Result<(String, Option<HitlTicketScopeBinding>, ()), WebMcpGateError> {
+        if self.ticket_id.trim().is_empty()
+            || self.approver_id.trim().is_empty()
+            || self.signer_kid.trim().is_empty()
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "HitlApprovalTicket missing ticket_id, approver_id, or signer_kid".to_string(),
+            ));
+        }
+        const MAX_HITL_TICKET_TTL_SECS: u64 = 3_600;
+        if self.expires_at_unix <= self.issued_at_unix
+            || now_unix >= self.expires_at_unix
+            || self.issued_at_unix > now_unix.saturating_add(MAX_X402_CLOCK_SKEW_SECS)
+            || self.expires_at_unix.saturating_sub(self.issued_at_unix) > MAX_HITL_TICKET_TTL_SECS
+        {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket '{}' expired or future-dated at {} (now = {now_unix})",
+                self.ticket_id, self.expires_at_unix
+            )));
+        }
+        let _ = CanonicalHex64::parse(&self.checkout_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket invalid checkout_hash_sha256: {e}"
+            ))
+        })?;
+        if self.checkout_hash_sha256 != expected_checkout_hash {
+            return Err(WebMcpGateError::SalesMandateError(
+                "HitlApprovalTicket checkout_hash_sha256 mismatch (cart mutated after approval)"
+                    .to_string(),
+            ));
+        }
+        if self.state_version != expected_state_version {
+            return Err(WebMcpGateError::StaleWorkflowStateRejected {
+                resource_id: self.ticket_id.clone(),
+                expected_version: expected_state_version,
+                actual_version: self.state_version,
+                reason: "HitlApprovalTicket bound to stale cart state_version".to_string(),
+            });
+        }
+        let parsed_ticket_origin = CanonicalOrigin::parse(&self.merchant_origin)?;
+        let parsed_expected_origin = CanonicalOrigin::parse(expected_merchant_origin)?;
+        if parsed_ticket_origin != parsed_expected_origin {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket merchant_origin '{}' != expected '{}'",
+                self.merchant_origin, expected_merchant_origin
+            )));
+        }
+        if self.tool_name != expected_tool_name {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket tool_name '{}' != expected '{}'",
+                self.tool_name, expected_tool_name
+            )));
+        }
+
+        let binding = self.scope_binding()?;
+        let bare_detached = strip_middle_jws_segment(&self.detached_jws)
+            .map_err(|e| WebMcpGateError::SalesMandateError(e.to_string()))?;
+
+        let _ = match binding.as_ref() {
+            Some(b) => verify_detached_jws_with_typ_and_kid(
+                &bare_detached,
+                &self.full_jws_claims(&self.signer_kid, Some(b)),
+                expected_surface_vk,
+                JwsArtifactTyp::Ap2HitlTicket,
+                &self.signer_kid,
+            ),
+            None => verify_detached_jws_with_typ_and_kid(
+                &bare_detached,
+                &self.core_claims(&self.signer_kid, None),
+                expected_surface_vk,
+                JwsArtifactTyp::Ap2HitlTicket,
+                &self.signer_kid,
+            ),
+        }
+        .map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket Ed25519 JWS verification failed: {e}"
+            ))
+        })?;
+
+        let ticket_hash = jcs_sha256_hex(&self.core_claims(&self.signer_kid, binding.as_ref()))?;
+        Ok((ticket_hash, binding, ()))
+    }
+
+    fn check_scope_binding_parity(
+        &self,
+        b: &HitlTicketScopeBinding,
+        intent: &IntentMandate,
+        cart: &CartMandate,
+        payment: &PaymentMandate,
+        unacknowledged_failure_hashes: &[String],
+    ) -> Result<(), WebMcpGateError> {
+        if b.buyer_company_id != intent.buyer_company_id {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket buyer_company_id '{}' != intent.buyer_company_id '{}'",
+                b.buyer_company_id, intent.buyer_company_id
+            )));
+        }
+        if b.buyer_agent_id != intent.buyer_agent_id {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket buyer_agent_id '{}' != intent.buyer_agent_id '{}'",
+                b.buyer_agent_id, intent.buyer_agent_id
+            )));
+        }
+        if b.payment_rail != payment.payment_rail {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket post-approval rail swap blocked: approved {:?}, presented {:?}",
+                b.payment_rail, payment.payment_rail
+            )));
+        }
+        if b.payment_instrument_ref != payment.payment_instrument_ref {
+            return Err(WebMcpGateError::SalesMandateError(
+                "HitlApprovalTicket post-approval payment_instrument_ref swap blocked".to_string(),
+            ));
+        }
+        if b.total_amount_minor != cart.total_amount_minor
+            || b.total_amount_minor != payment.payment_amount_minor
+        {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket total_amount_minor ({}) != cart/payment total ({})",
+                b.total_amount_minor, cart.total_amount_minor
+            )));
+        }
+        if b.currency != cart.currency || b.currency != payment.currency {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket currency '{}' != cart/payment currency '{}'",
+                b.currency, cart.currency
+            )));
+        }
+        let ack_set: BTreeSet<&str> = b
+            .acknowledged_failure_hashes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for req_hash in unacknowledged_failure_hashes {
+            if !ack_set.contains(req_hash.as_str()) {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "Pizza Coupon Guard (RT-21): HitlApprovalTicket missing acknowledgement for mid-chain failure hash '{req_hash}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_unbound_ticket_allowed(
+        &self,
+        unacknowledged_failure_hashes: &[String],
+        require_payment_binding: bool,
+        require_webauthn_uv: bool,
+    ) -> Result<(), WebMcpGateError> {
+        if !unacknowledged_failure_hashes.is_empty() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "Pizza Coupon Guard (RT-21): unacknowledged mid-chain failures require bound HitlApprovalTicket acknowledging every failure hash"
+                    .to_string(),
+            ));
+        }
+        if require_payment_binding {
+            return Err(WebMcpGateError::SalesMandateError(
+                "SalesGatePolicy requires payment-rail & instrument binding on HitlApprovalTicket (RT-18)"
+                    .to_string(),
+            ));
+        }
+        if require_webauthn_uv {
+            return Err(WebMcpGateError::SalesMandateError(
+                "SalesGatePolicy requires WebAuthn UV=1 hardware passkey assertion on HitlApprovalTicket (SOTA-10)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Verifies full HITL ticket cryptographic binding, rail/instrument/principal/amount/currency

@@ -187,91 +187,28 @@ pub(super) fn extract_merged_security_evidence(
         }
     }
 
-    let mut quote_provenance = security_ctx.required_quote_provenance.cloned();
-    let mut sd_disclosures = security_ctx.sd_disclosures.to_vec();
+    let quote_provenance = security_ctx.required_quote_provenance.cloned();
+    let sd_disclosures = security_ctx.sd_disclosures.to_vec();
 
     if let Some(Value::Object(obj)) = extra_arguments {
-        if let Some(raw_failures) = obj
-            .get("unacknowledgedFailureHashes")
-            .or_else(|| obj.get("unacknowledged_failure_hashes"))
-            && !raw_failures.is_null()
-        {
-            let parsed: Vec<String> =
-                serde_json::from_value(raw_failures.clone()).map_err(|e| {
-                    WebMcpGateError::SalesMandateError(format!(
-                        "invalid unacknowledgedFailureHashes in extra_arguments: {e}"
-                    ))
-                })?;
-            for h in parsed {
-                let _ = CanonicalHex64::parse(&h).map_err(|e| {
-                    WebMcpGateError::SalesMandateError(format!(
-                        "invalid unacknowledgedFailureHashes digest '{h}': {e}"
-                    ))
-                })?;
-                if failure_set.insert(h.clone()) {
-                    failure_hashes.push(h);
-                }
-            }
-        }
-
-        if let Some(raw_taints) = obj
-            .get("midChainFailureTaints")
-            .or_else(|| obj.get("mid_chain_failure_taints"))
-            && !raw_taints.is_null()
-        {
-            let taints: Vec<MidChainFailureTaint> = serde_json::from_value(raw_taints.clone())
-                .map_err(|e| {
-                    WebMcpGateError::SalesMandateError(format!(
-                        "invalid midChainFailureTaints in extra_arguments: {e}"
-                    ))
-                })?;
-            for t in taints {
-                t.validate()?;
-                if failure_set.insert(t.failure_hash_sha256.clone()) {
-                    failure_hashes.push(t.failure_hash_sha256);
-                }
-            }
-        }
-
-        if let Some(raw_prov) = obj
-            .get("requiredQuoteProvenance")
-            .or_else(|| obj.get("required_quote_provenance"))
-            .or_else(|| obj.get("provenanceQuote"))
-            .or_else(|| obj.get("provenance_quote"))
-            && !raw_prov.is_null()
-        {
-            let parsed_prov: ProvenanceRecord =
-                serde_json::from_value(raw_prov.clone()).map_err(|e| {
-                    WebMcpGateError::SalesMandateError(format!(
-                        "invalid requiredQuoteProvenance in extra_arguments: {e}"
-                    ))
-                })?;
-            if let Some(ref existing) = quote_provenance
-                && existing != &parsed_prov
-            {
-                return Err(WebMcpGateError::SalesMandateError(
-                    "conflicting requiredQuoteProvenance between security context and extra_arguments"
-                        .to_string(),
-                ));
-            }
-            quote_provenance = Some(parsed_prov);
-        }
-
-        if let Some(raw_sds) = obj
-            .get("sdDisclosures")
-            .or_else(|| obj.get("sd_disclosures"))
-            && !raw_sds.is_null()
-        {
-            let parsed_sds: Vec<SdJwtDisclosure> = serde_json::from_value(raw_sds.clone())
-                .map_err(|e| {
-                    WebMcpGateError::SalesMandateError(format!(
-                        "invalid sdDisclosures in extra_arguments: {e}"
-                    ))
-                })?;
-            for sd in parsed_sds {
-                if !sd_disclosures.contains(&sd) {
-                    sd_disclosures.push(sd);
-                }
+        // RT2-48: Reject caller-injected security context keys inside untrusted `extra_arguments`.
+        const FORBIDDEN_SECURITY_EXTRA_KEYS: &[&str] = &[
+            "unacknowledgedFailureHashes",
+            "unacknowledged_failure_hashes",
+            "midChainFailureTaints",
+            "mid_chain_failure_taints",
+            "requiredQuoteProvenance",
+            "required_quote_provenance",
+            "provenanceQuote",
+            "provenance_quote",
+            "sdDisclosures",
+            "sd_disclosures",
+        ];
+        for &sec_key in FORBIDDEN_SECURITY_EXTRA_KEYS {
+            if obj.contains_key(sec_key) {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "security context key '{sec_key}' is forbidden inside untrusted extra_arguments; supply via server-managed Ap2CheckoutSecurityContext (RT2-48)"
+                )));
             }
         }
     }

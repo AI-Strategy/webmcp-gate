@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 
 use crate::error::WebMcpGateError;
 use crate::jcs::canonicalize_jcs;
-use crate::types::PrincipalId;
+use crate::types::{CanonicalOrigin, CompanyId, PrincipalId};
 
 /// Legacy default JOSE `typ` header value preserved for Wave 0 backward compatibility.
 pub const DEFAULT_DETACHED_JWS_TYP: &str = "ap2-mandate+jws";
@@ -736,5 +736,128 @@ pub fn verify_detached_jws_with_typ_and_kid<T: Serialize + ?Sized>(
         )));
     }
     Ok(header)
+}
+
+/// Principal-bound FIDO2/WebAuthn hardware passkey registration record (`RT2-12`).
+///
+/// Enforces cryptographic key separation between software HITL UI surface keys and hardware
+/// authenticator passkey verifying keys, pinning `credential_id`, `approver_id`,
+/// `buyer_company_id`, `rp_id`, and `verifying_key` so compromised software surface keys cannot
+/// forge `UV=1` hardware passkey assertions or rotate arbitrary `credential_id`s to bypass
+/// monotonic `signCount` replay protection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebAuthnPasskeyRecord {
+    #[serde(alias = "credential_id")]
+    pub credential_id: String,
+    #[serde(alias = "approver_id")]
+    pub approver_id: String,
+    #[serde(alias = "buyer_company_id")]
+    pub buyer_company_id: CompanyId,
+    #[serde(alias = "rp_id")]
+    pub rp_id: String,
+    #[serde(alias = "verifying_key")]
+    pub verifying_key: [u8; 32],
+}
+
+impl WebAuthnPasskeyRecord {
+    /// Constructs and validates a [`WebAuthnPasskeyRecord`] from raw `credential_id` bytes and an
+    /// Ed25519 hardware passkey identity (`RT2-12`).
+    pub fn from_identity(
+        credential_id_raw: &[u8],
+        approver_id: impl Into<String>,
+        buyer_company_id: CompanyId,
+        rp_id: impl Into<String>,
+        passkey_identity: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        let rec = Self {
+            credential_id: base64url_encode(credential_id_raw),
+            approver_id: approver_id.into(),
+            buyer_company_id,
+            rp_id: rp_id.into(),
+            verifying_key: passkey_identity.verifying_key_bytes(),
+        };
+        rec.validate()?;
+        Ok(rec)
+    }
+
+    /// Validates `credential_id` base64url bounds (`1..=256` decoded bytes), trimmed `approver_id`,
+    /// canonical lowercase `rp_id` hostname, and non-weak Ed25519 `verifying_key` (`RT2-12`).
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if self.credential_id.is_empty()
+            || self.credential_id != self.credential_id.trim()
+            || self
+                .credential_id
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return Err(WebMcpGateError::AttestationError(
+                "WebAuthnPasskeyRecord credential_id must be trimmed non-empty base64url"
+                    .to_string(),
+            ));
+        }
+        let decoded_cred = base64url_decode(&self.credential_id)?;
+        if decoded_cred.is_empty() || decoded_cred.len() > 256 {
+            return Err(WebMcpGateError::AttestationError(
+                "WebAuthnPasskeyRecord credential_id decoded length must be 1..=256 bytes"
+                    .to_string(),
+            ));
+        }
+        if self.approver_id.is_empty()
+            || self.approver_id != self.approver_id.trim()
+            || self.approver_id.len() > 128
+            || self.approver_id.chars().any(char::is_control)
+        {
+            return Err(WebMcpGateError::AttestationError(
+                "WebAuthnPasskeyRecord approver_id must be 1..=128 trimmed printable chars"
+                    .to_string(),
+            ));
+        }
+        if self.rp_id.is_empty()
+            || self.rp_id != self.rp_id.trim()
+            || self.rp_id.contains('/')
+            || self.rp_id.contains(':')
+            || self.rp_id != self.rp_id.to_ascii_lowercase()
+        {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "WebAuthnPasskeyRecord rp_id '{}' must be a canonical lowercase hostname without scheme or port",
+                self.rp_id
+            )));
+        }
+        let parsed = CanonicalOrigin::parse(&format!("https://{}", self.rp_id))?;
+        if parsed.host() != self.rp_id {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "WebAuthnPasskeyRecord rp_id '{}' failed canonical host parity",
+                self.rp_id
+            )));
+        }
+        let vk = VerifyingKey::from_bytes(&self.verifying_key).map_err(|e| {
+            WebMcpGateError::AttestationError(format!(
+                "invalid WebAuthnPasskeyRecord Ed25519 verifying_key: {e}"
+            ))
+        })?;
+        if vk.is_weak() {
+            return Err(WebMcpGateError::AttestationError(
+                "rejected weak WebAuthnPasskeyRecord Ed25519 public key".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforces strict cryptographic key separation between this hardware passkey and a software
+    /// HITL UI surface verifying key (`passkey_vk != hitl_surface_vk`, `RT2-12`).
+    pub fn validate_separated_from_surface(
+        &self,
+        hitl_surface_vk: &[u8; 32],
+    ) -> Result<(), WebMcpGateError> {
+        self.validate()?;
+        if &self.verifying_key == hitl_surface_vk {
+            return Err(WebMcpGateError::AttestationError(
+                "WebAuthnPasskeyRecord key-confusion rejected: hardware passkey verifying_key must be distinct from software HITL surface verifying_key (RT2-12)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 

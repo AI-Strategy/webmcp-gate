@@ -31,7 +31,7 @@ impl SdJwtDisclosure {
     /// Canonical claim name supported for selective disclosure on [`IntentMandate`].
     pub const CLAIM_MAX_AMOUNT_MINOR: &'static str = "max_amount_minor";
 
-    /// Constructs a validated selective disclosure for `max_amount_minor` (`SOTA-10`).
+    /// Constructs a validated selective disclosure for `max_amount_minor` (`SOTA-10`, `RT2-48`).
     pub fn new_max_amount(
         salt: impl Into<String>,
         max_amount_minor: u64,
@@ -45,19 +45,34 @@ impl SdJwtDisclosure {
         Ok(disclosure)
     }
 
-    /// Validates salt entropy/hygiene, claim name, and positive RFC 7493 safe-integer bounds.
+    /// Constructs a strictly 128-bit-salted (`>= 22`-char base64url) selective disclosure for
+    /// `max_amount_minor` (`RT2-48`).
+    pub fn new_max_amount_128bit(
+        salt: impl Into<String>,
+        max_amount_minor: u64,
+    ) -> Result<Self, WebMcpGateError> {
+        let disclosure = Self {
+            salt: salt.into(),
+            claim_name: Self::CLAIM_MAX_AMOUNT_MINOR.to_string(),
+            max_amount_minor,
+        };
+        disclosure.validate_128bit()?;
+        Ok(disclosure)
+    }
+
+    /// Validates salt entropy/hygiene (strict base64url alphabet, rejecting `< 20`-char
+    /// brute-forceable salts), claim name, and positive RFC 7493 safe-integer bounds (`RT2-48`).
     pub fn validate(&self) -> Result<(), WebMcpGateError> {
-        if self.salt.len() < 8
+        if self.salt.len() < 20
             || self.salt.len() > 128
             || self.salt != self.salt.trim()
-            || !self.salt.is_ascii()
-            || self
+            || !self
                 .salt
-                .chars()
-                .any(|c| c.is_control() || c.is_ascii_whitespace())
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err(WebMcpGateError::SalesMandateError(
-                "SdJwtDisclosure salt must be 8..=128 trimmed printable ASCII characters"
+                "SdJwtDisclosure salt must be 20..=128 unpadded base64url characters (128-bit salts require >= 22 chars, RT2-48)"
                     .to_string(),
             ));
         }
@@ -72,6 +87,31 @@ impl SdJwtDisclosure {
             return Err(WebMcpGateError::SalesMandateError(
                 "SdJwtDisclosure max_amount_minor must be in 1..=9007199254740991".to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Enforces full 128-bit (`>= 22`-char unpadded base64url, decoding to `>= 16` bytes) salt
+    /// entropy in addition to [`Self::validate`] (`RT2-48`).
+    pub fn validate_128bit(&self) -> Result<(), WebMcpGateError> {
+        self.validate()?;
+        if self.salt.len() < MIN_SD_JWT_SALT_128BIT_B64URL_LEN {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "SdJwtDisclosure salt length {} < minimum {} base64url chars (128-bit entropy required, RT2-48)",
+                self.salt.len(),
+                MIN_SD_JWT_SALT_128BIT_B64URL_LEN
+            )));
+        }
+        let decoded = crate::attestation::base64url_decode(&self.salt).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "SdJwtDisclosure salt is not valid unpadded base64url (RT2-48): {e}"
+            ))
+        })?;
+        if decoded.len() < 16 {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "SdJwtDisclosure salt decoded length {} < 16 bytes (128 bits, RT2-48)",
+                decoded.len()
+            )));
         }
         Ok(())
     }
@@ -357,9 +397,8 @@ impl IntentMandate {
         validate_idempotency_token("IntentMandate.nonce", &self.nonce)?;
         validate_currency_code(&self.currency)?;
         let commitment = disclosure.compute_commitment_sha256()?;
-        if self.vct == VCT_INTENT_MANDATE_V1 {
-            self.vct = VCT_INTENT_SD_JWT_V02.to_string();
-        }
+        // RT2-48: Enforce strict `vct == VCT_INTENT_SD_JWT_V02` parity for blinded SD-JWT-VC intents.
+        self.vct = VCT_INTENT_SD_JWT_V02.to_string();
         self.max_amount_minor = 0;
         self.signer_kid = signer.kid().to_string();
         let (raw_detached, hash) = signer.sign_detached_jws_typed_and_hash(
@@ -416,6 +455,12 @@ impl IntentMandate {
         let sd_commit = self.sd_max_amount_commitment_sha256()?;
         match sd_commit.as_deref() {
             Some(_) => {
+                if self.vct != VCT_INTENT_SD_JWT_V02 {
+                    return Err(WebMcpGateError::SalesMandateError(format!(
+                        "SD-JWT-VC blinded IntentMandate requires vct '{}' (got '{}', RT2-48)",
+                        VCT_INTENT_SD_JWT_V02, self.vct
+                    )));
+                }
                 if self.max_amount_minor != 0 {
                     return Err(WebMcpGateError::SalesMandateError(
                         "SD-JWT-VC blinded IntentMandate must carry max_amount_minor == 0 on wire"
@@ -444,6 +489,14 @@ impl IntentMandate {
                 "IntentMandate expires_at_unix must be strictly greater than issued_at_unix"
                     .to_string(),
             ));
+        }
+        // RT2-28: Enforce strict <= 24h (`86_400`s) mandate TTL cap to eliminate post-TTL replay.
+        let ttl_secs = self.expires_at_unix.saturating_sub(self.issued_at_unix);
+        if ttl_secs > MAX_MANDATE_TTL_SECS {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "IntentMandate '{}' TTL ({ttl_secs}s) exceeds maximum allowed {MAX_MANDATE_TTL_SECS}s (RT2-28)",
+                self.mandate_id
+            )));
         }
         if now_unix >= self.expires_at_unix {
             return Err(WebMcpGateError::SalesMandateError(format!(
@@ -808,6 +861,16 @@ impl CartMandate {
                 self.cart_id, self.expires_at_unix
             )));
         }
+        // RT2-28: Enforce strict <= 24h (`86_400`s) remaining validity horizon on CartMandate.
+        if now_unix > 0
+            && self.expires_at_unix.saturating_sub(now_unix) > MAX_MANDATE_TTL_SECS
+        {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "CartMandate '{}' validity horizon ({}s) exceeds maximum allowed {MAX_MANDATE_TTL_SECS}s (RT2-28)",
+                self.cart_id,
+                self.expires_at_unix.saturating_sub(now_unix)
+            )));
+        }
         self.verify_checked_arithmetic()?;
 
         let claims = self.unsigned_claims();
@@ -1050,6 +1113,14 @@ impl PaymentMandate {
                 self.mandate_id
             )));
         }
+        // RT2-28: Enforce strict <= 24h (`86_400`s) mandate TTL cap on PaymentMandate.
+        let payment_ttl = self.expires_at_unix.saturating_sub(self.issued_at_unix);
+        if payment_ttl > MAX_MANDATE_TTL_SECS {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "PaymentMandate '{}' TTL ({payment_ttl}s) exceeds maximum allowed {MAX_MANDATE_TTL_SECS}s (RT2-28)",
+                self.mandate_id
+            )));
+        }
 
         let expected_checkout_hash = cart.compute_checkout_hash_sha256()?;
         let expected_tx_id = cart.transaction_id()?;
@@ -1103,5 +1174,243 @@ impl PaymentMandate {
         })?;
 
         self.compute_payment_hash_sha256()
+    }
+}
+
+/// Tax-rate corridor policy (`[min_tax_rate_bps, max_tax_rate_bps]`) blocking drip-pricing fee
+/// stuffing inside `CartMandate::tax_minor` on direct and negotiated AP2 checkouts (`RT2-32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CartTaxCorridorPolicy {
+    #[serde(alias = "min_tax_rate_bps")]
+    pub min_tax_rate_bps: u16,
+    #[serde(alias = "max_tax_rate_bps")]
+    pub max_tax_rate_bps: u16,
+}
+
+impl CartTaxCorridorPolicy {
+    /// Constructs a validated tax corridor (`min_tax_rate_bps <= max_tax_rate_bps <= 10_000`).
+    pub fn new(min_tax_rate_bps: u16, max_tax_rate_bps: u16) -> Result<Self, WebMcpGateError> {
+        let policy = Self {
+            min_tax_rate_bps,
+            max_tax_rate_bps,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if self.min_tax_rate_bps > self.max_tax_rate_bps || self.max_tax_rate_bps > 10_000 {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "invalid CartTaxCorridorPolicy [{}, {}] bps (must satisfy 0 <= min <= max <= 10_000)",
+                self.min_tax_rate_bps, self.max_tax_rate_bps
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verifies `cart.tax_minor` lies inside `[min_tax_rate_bps, max_tax_rate_bps]` of the
+    /// post-discount taxable subtotal using exact `u128` arithmetic (`RT2-32`).
+    pub fn verify_cart(&self, cart: &CartMandate) -> Result<(), WebMcpGateError> {
+        self.validate()?;
+        cart.verify_checked_arithmetic()?;
+        let items_sum: u64 = cart
+            .line_items
+            .iter()
+            .try_fold(0_u64, |acc, item| acc.checked_add(item.subtotal_minor))
+            .ok_or_else(|| {
+                WebMcpGateError::SalesMandateError(
+                    "CartMandate line_items subtotal overflow during tax corridor check"
+                        .to_string(),
+                )
+            })?;
+        let taxable_subtotal = items_sum.checked_sub(cart.discount_minor).ok_or_else(|| {
+            WebMcpGateError::SalesMandateError(
+                "CartMandate discount exceeds subtotal during tax corridor check".to_string(),
+            )
+        })?;
+
+        let sub_u128 = u128::from(taxable_subtotal);
+        let min_tax = (sub_u128 * u128::from(self.min_tax_rate_bps)) / 10_000;
+        let max_tax = (sub_u128 * u128::from(self.max_tax_rate_bps)).div_ceil(10_000);
+        let actual_tax = u128::from(cart.tax_minor);
+
+        if actual_tax < min_tax || actual_tax > max_tax {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "CartMandate tax_minor ({actual_tax}) outside allowed tax corridor [{min_tax}, {max_tax}] ({}..={} bps of taxable subtotal {taxable_subtotal}) (RT2-32)",
+                self.min_tax_rate_bps, self.max_tax_rate_bps
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Structured recurring / auto-renewal billing cadence terms for [`CartMandate`] (`RT2-32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CartBillingCadence {
+    #[serde(alias = "is_recurring")]
+    pub is_recurring: bool,
+    #[serde(default, alias = "auto_renew")]
+    pub auto_renew: bool,
+    #[serde(
+        default,
+        alias = "billing_interval_days",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub billing_interval_days: Option<u16>,
+}
+
+impl CartBillingCadence {
+    /// Returns `true` if this checkout commits the buyer to recurring or auto-renewing charges.
+    #[must_use]
+    pub const fn requires_explicit_hitl(&self) -> bool {
+        self.is_recurring || self.auto_renew
+    }
+
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if self.auto_renew && !self.is_recurring {
+            return Err(WebMcpGateError::SalesMandateError(
+                "CartBillingCadence auto_renew=true requires is_recurring=true (RT2-32)".to_string(),
+            ));
+        }
+        if self.is_recurring {
+            match self.billing_interval_days {
+                Some(days) if days > 0 => {}
+                _ => {
+                    return Err(WebMcpGateError::SalesMandateError(
+                        "CartBillingCadence is_recurring=true requires billing_interval_days > 0 (RT2-32)"
+                            .to_string(),
+                    ));
+                }
+            }
+        } else if self.billing_interval_days.is_some() {
+            return Err(WebMcpGateError::SalesMandateError(
+                "CartBillingCadence billing_interval_days must be None when is_recurring=false (RT2-32)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtendedProvenanceDigestProjection<'a> {
+    base_fields_jcs_blake3: &'a CanonicalHex64,
+    tax_minor: u64,
+    discount_minor: u64,
+    total_amount_minor: u64,
+    cadence: CartBillingCadence,
+}
+
+/// Extended CaMeL quote provenance pin closing the `RT2-32` blind spot in [`crate::types::ProvenanceRecord`]
+/// by cryptographically pinning `(tax_minor, discount_minor, total_amount_minor, is_recurring,
+/// auto_renew, billing_interval_days)` alongside the base single-SKU quote record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtendedQuoteProvenancePin {
+    pub base: crate::types::ProvenanceRecord,
+    #[serde(alias = "tax_minor")]
+    pub tax_minor: u64,
+    #[serde(alias = "discount_minor")]
+    pub discount_minor: u64,
+    #[serde(alias = "total_amount_minor")]
+    pub total_amount_minor: u64,
+    pub cadence: CartBillingCadence,
+    #[serde(alias = "extended_jcs_blake3")]
+    pub extended_jcs_blake3: CanonicalHex64,
+}
+
+impl ExtendedQuoteProvenancePin {
+    /// Seals a new [`ExtendedQuoteProvenancePin`] binding base quote provenance plus tax,
+    /// discount, total, and recurring billing cadence (`RT2-32`).
+    pub fn seal(
+        base: crate::types::ProvenanceRecord,
+        tax_minor: u64,
+        discount_minor: u64,
+        total_amount_minor: u64,
+        cadence: CartBillingCadence,
+    ) -> Result<Self, WebMcpGateError> {
+        cadence.validate()?;
+        let projection = ExtendedProvenanceDigestProjection {
+            base_fields_jcs_blake3: &base.fields_jcs_blake3,
+            tax_minor,
+            discount_minor,
+            total_amount_minor,
+            cadence,
+        };
+        let jcs_bytes = canonicalize_jcs(&projection)?;
+        let digest = blake3::hash(&jcs_bytes);
+        let extended_jcs_blake3 = CanonicalHex64::from_bytes(digest.as_bytes());
+        Ok(Self {
+            base,
+            tax_minor,
+            discount_minor,
+            total_amount_minor,
+            cadence,
+            extended_jcs_blake3,
+        })
+    }
+
+    /// Verifies both the base [`crate::types::ProvenanceRecord`] and the extended tax, discount,
+    /// total, and billing cadence digest against `cart` and `observed_cadence` (`RT2-32`).
+    pub fn verify_cart_match(
+        &self,
+        cart: &CartMandate,
+        expected_origin: &CanonicalOrigin,
+        expected_currency: CurrencySpec,
+        observed_cadence: CartBillingCadence,
+    ) -> Result<(), WebMcpGateError> {
+        self.cadence.validate()?;
+        observed_cadence.validate()?;
+        let projection = ExtendedProvenanceDigestProjection {
+            base_fields_jcs_blake3: &self.base.fields_jcs_blake3,
+            tax_minor: self.tax_minor,
+            discount_minor: self.discount_minor,
+            total_amount_minor: self.total_amount_minor,
+            cadence: self.cadence,
+        };
+        let jcs_bytes = canonicalize_jcs(&projection)?;
+        let expected_digest = CanonicalHex64::from_bytes(blake3::hash(&jcs_bytes).as_bytes());
+        if expected_digest != self.extended_jcs_blake3 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "ExtendedQuoteProvenancePin extended_jcs_blake3 tamper mismatch (RT2-32)"
+                    .to_string(),
+            ));
+        }
+        if cart.line_items.len() != 1 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "ExtendedQuoteProvenancePin requires exact single-SKU line_items parity (RT2-32)"
+                    .to_string(),
+            ));
+        }
+        let item = &cart.line_items[0];
+        self.base.verify_match(
+            expected_origin,
+            &cart.quote_id,
+            &item.sku,
+            item.unit_price_minor,
+            expected_currency,
+            cart.state_version,
+        )?;
+        if self.tax_minor != cart.tax_minor
+            || self.discount_minor != cart.discount_minor
+            || self.total_amount_minor != cart.total_amount_minor
+            || self.cadence != observed_cadence
+        {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "ExtendedQuoteProvenancePin mismatch (drip-pricing or subscription trap blocked, RT2-32): pinned (tax={}, disc={}, total={}, recurring={}) != cart (tax={}, disc={}, total={}, recurring={})",
+                self.tax_minor,
+                self.discount_minor,
+                self.total_amount_minor,
+                self.cadence.is_recurring,
+                cart.tax_minor,
+                cart.discount_minor,
+                cart.total_amount_minor,
+                observed_cadence.is_recurring,
+            )));
+        }
+        Ok(())
     }
 }

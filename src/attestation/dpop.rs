@@ -128,10 +128,10 @@ pub(super) fn canonicalize_dpop_htu(raw_htu: &str) -> Result<String, WebMcpGateE
         || !raw_htu.is_ascii()
         || raw_htu
             .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'?' | b'#' | b'\\'))
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'?' | b'#' | b'\\' | b';'))
     {
         return Err(WebMcpGateError::DpopVerificationFailed(
-            "DPoP 'htu' must be single-line ASCII without query ('?'), fragment ('#'), or backslashes"
+            "DPoP 'htu' must be single-line ASCII without query ('?'), fragment ('#'), matrix params (';'), or backslashes"
                 .to_string(),
         ));
     }
@@ -154,6 +154,89 @@ pub(super) fn canonicalize_dpop_htu(raw_htu: &str) -> Result<String, WebMcpGateE
             "DPoP 'htu' authority must be non-empty without userinfo".to_string(),
         ));
     }
+
+    // RT2-48: Reject leading-zero ports (`:0443`, `:080`), dot-segments (`/.`, `/..`),
+    // double slashes (`//`), and malformed or unnormalized `%XX` percent-encodings in `htu`.
+    if let Some((_, port_str)) = authority.rsplit_once(':')
+        && !authority.ends_with(']')
+        && (port_str.is_empty()
+            || port_str.starts_with('0')
+            || port_str.parse::<u16>().is_err())
+    {
+        return Err(WebMcpGateError::DpopVerificationFailed(format!(
+            "invalid or leading-zero port in DPoP 'htu' authority '{authority}' (RT2-48)"
+        )));
+    }
+    if !path.is_empty() {
+        let pbytes = path.as_bytes();
+        let mut i = 0_usize;
+        while i < pbytes.len() {
+            if pbytes[i] == b'%' {
+                if i + 2 >= pbytes.len() {
+                    return Err(WebMcpGateError::DpopVerificationFailed(
+                        "truncated percent-encoding in DPoP 'htu' path (RT2-48)".to_string(),
+                    ));
+                }
+                let hi = pbytes[i + 1];
+                let lo = pbytes[i + 2];
+                if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                    return Err(WebMcpGateError::DpopVerificationFailed(
+                        "invalid percent-encoding hex in DPoP 'htu' path (RT2-48)".to_string(),
+                    ));
+                }
+                // Reject unnormalized lowercase hex or percent-encoded unreserved/delimiter bytes.
+                if hi.is_ascii_lowercase() || lo.is_ascii_lowercase() {
+                    return Err(WebMcpGateError::DpopVerificationFailed(
+                        "unnormalized lowercase percent-encoding in DPoP 'htu' path (RT2-48)"
+                            .to_string(),
+                    ));
+                }
+                if crate::verified_kernel::decode_unreserved_percent_byte(hi, lo).is_some() {
+                    return Err(WebMcpGateError::DpopVerificationFailed(
+                        "unnormalized percent-encoded unreserved character in DPoP 'htu' path (RT2-48)"
+                            .to_string(),
+                    ));
+                }
+                let val_hi = if hi.is_ascii_digit() {
+                    hi - b'0'
+                } else {
+                    hi - b'A' + 10
+                };
+                let val_lo = if lo.is_ascii_digit() {
+                    lo - b'0'
+                } else {
+                    lo - b'A' + 10
+                };
+                let decoded = (val_hi << 4) | val_lo;
+                if decoded < 0x20
+                    || decoded == 0x7F
+                    || matches!(decoded, b'/' | b'\\' | b'?' | b'#' | b';' | b'%')
+                {
+                    return Err(WebMcpGateError::DpopVerificationFailed(
+                        "percent-encoded path delimiter or control byte in DPoP 'htu' rejected (RT2-48)"
+                            .to_string(),
+                    ));
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        if path.contains("//") {
+            return Err(WebMcpGateError::DpopVerificationFailed(
+                "DPoP 'htu' path contains empty segment '//' (RT2-48)".to_string(),
+            ));
+        }
+        for seg in path.split('/').skip(1) {
+            if seg == "." || seg == ".." {
+                return Err(WebMcpGateError::DpopVerificationFailed(
+                    "DPoP 'htu' path contains dot-segment traversal ('.' or '..') (RT2-48)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     let scheme_low = scheme.to_ascii_lowercase();
     let mut auth_low = authority.to_ascii_lowercase();
     if scheme_low == "https"
@@ -306,12 +389,23 @@ pub fn verify_dpop_proof(
         )));
     }
 
-    if let Some(token) = expected_access_token {
-        let expected_ath = compute_dpop_access_token_hash(token);
-        if claims.ath.as_deref() != Some(expected_ath.as_str()) {
-            return Err(WebMcpGateError::DpopVerificationFailed(
-                "DPoP 'ath' SHA-256 access-token binding mismatch".to_string(),
-            ));
+    match expected_access_token {
+        Some(token) => {
+            let expected_ath = compute_dpop_access_token_hash(token);
+            if claims.ath.as_deref() != Some(expected_ath.as_str()) {
+                return Err(WebMcpGateError::DpopVerificationFailed(
+                    "DPoP 'ath' SHA-256 access-token binding mismatch".to_string(),
+                ));
+            }
+        }
+        None => {
+            // RT2-48: Fail closed when an unexpected `ath` claim is present without a bound access token.
+            if claims.ath.is_some() {
+                return Err(WebMcpGateError::DpopVerificationFailed(
+                    "unexpected DPoP 'ath' claim supplied when no access token is bound (RT2-48)"
+                        .to_string(),
+                ));
+            }
         }
     }
 
@@ -321,7 +415,12 @@ pub fn verify_dpop_proof(
             claims.jti
         )));
     }
-    jti_replay_cache.insert(claims.jti.clone(), claims.iat, now_unix);
+    jti_replay_cache.try_insert_no_live_eviction(
+        claims.jti.clone(),
+        claims.iat,
+        now_unix,
+        "dpop_jti_replay_cache",
+    )?;
 
     Ok(VerifiedDpopProof {
         jkt,

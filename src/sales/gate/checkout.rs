@@ -4,8 +4,8 @@ use crate::error::WebMcpGateError;
 use crate::policy::WebMcpGatePolicy;
 use crate::types::{CanonicalHex64, CanonicalOrigin, CompanyId, PrincipalId};
 use crate::verified_kernel::{
-    KernelErrorClass, capabilities::AdmittedAp2Settlement, check_hnp_cumulative_budget,
-    decide_ap2_settlement,
+    KernelErrorClass, ThreeTierHnpBudgetInput, capabilities::AdmittedAp2Settlement,
+    check_hnp_three_tier_budget, decide_ap2_settlement_three_tier,
 };
 
 use crate::sales::*;
@@ -73,6 +73,37 @@ pub fn verify_ap2_checkout_gate_extended(
         worm_log,
         gate_signer,
         None,
+        None,
+        None,
+    )
+}
+
+/// Verifies a consequential UCP/AP2 sales checkout request with explicit [`CartBillingCadence`]
+/// (forcing HITL on `is_recurring || auto_renew`) and optional [`ExtendedQuoteProvenancePin`]
+/// (`RT2-32`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_ap2_checkout_gate_with_cadence(
+    input: &Ap2CheckoutGateInput<'_>,
+    security_ctx: &Ap2CheckoutSecurityContext<'_>,
+    cadence: CartBillingCadence,
+    extended_provenance: Option<&ExtendedQuoteProvenancePin>,
+    webmcp_policy: &WebMcpGatePolicy,
+    sales_policy: &SalesGatePolicy,
+    ledger: &mut IdempotencyLedger,
+    worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
+    gate_signer: &Ed25519Identity,
+) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
+    verify_ap2_checkout_gate_internal(
+        input,
+        security_ctx,
+        webmcp_policy,
+        sales_policy,
+        ledger,
+        worm_log,
+        gate_signer,
+        None,
+        Some(cadence),
+        extended_provenance,
     )
 }
 
@@ -99,6 +130,8 @@ pub fn verify_ap2_checkout_gate_with_cosigner(
         worm_log,
         gate_signer,
         Some(lean_cosigner),
+        None,
+        None,
     )
 }
 
@@ -112,6 +145,8 @@ pub(super) fn verify_ap2_checkout_gate_internal(
     worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
     gate_signer: &Ed25519Identity,
     explicit_cosigner: Option<&crate::lean_cosigner::LeanSpecSidecar>,
+    billing_cadence: Option<CartBillingCadence>,
+    extended_provenance: Option<&ExtendedQuoteProvenancePin>,
 ) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
     // 1. Configurable caller exclusion (`forbidden_callers`), fail-closed flags, and unbound-key check.
     webmcp_policy.validate_caller(input.caller_id)?;
@@ -292,9 +327,20 @@ pub(super) fn verify_ap2_checkout_gate_internal(
                     max_net_days,
                     ..
                 } => {
-                    if let Some(ref terms) = input.cart.negotiated_terms
-                        && u32::from(terms.payment_net_days) > u32::from(*max_net_days)
-                    {
+                    // RT2-14: Reject InvoiceNetTerms fail-closed when `negotiated_terms` is absent
+                    // or `payment_net_days == 0`, and check against `max_net_days`.
+                    let Some(ref terms) = input.cart.negotiated_terms else {
+                        return Err(WebMcpGateError::SalesMandateError(
+                            "InvoiceNetTerms requires explicit CartMandate.negotiated_terms with payment_net_days > 0 (RT2-14)"
+                                .to_string(),
+                        ));
+                    };
+                    if terms.payment_net_days == 0 {
+                        return Err(WebMcpGateError::SalesMandateError(
+                            "InvoiceNetTerms requires payment_net_days > 0 (RT2-14)".to_string(),
+                        ));
+                    }
+                    if u32::from(terms.payment_net_days) > u32::from(*max_net_days) {
                         return Err(WebMcpGateError::SalesMandateError(format!(
                             "Negotiated payment_net_days ({}) exceeds buyer reputation max_net_days ({max_net_days})",
                             terms.payment_net_days
@@ -332,6 +378,9 @@ pub(super) fn verify_ap2_checkout_gate_internal(
                 return Err(WebMcpGateError::SalesMandateError(
                     "duplicate SdJwtDisclosure entries for 'max_amount_minor' rejected".to_string(),
                 ));
+            }
+            if sales_policy.require_sd_jwt_128bit_salt {
+                evidence.sd_disclosures[0].validate_128bit()?;
             }
             evidence.sd_disclosures[0].verify_against_commitment(&sd_commitment)?
         }
@@ -394,7 +443,26 @@ pub(super) fn verify_ap2_checkout_gate_internal(
     )?;
     let checkout_hash_hex = CanonicalHex64::parse(&checkout_hash)?;
 
-    // 5c. CaMeL session-pinned quote provenance verification (`SOTA-04`) BEFORE PauseForHitl.
+    // 5c. CaMeL session-pinned quote provenance verification (`SOTA-04`, `RT2-32`) & tax corridor BEFORE PauseForHitl.
+    if let Some(corridor) = sales_policy.tax_corridor {
+        corridor.verify_cart(input.cart)?;
+    }
+    if let Some(cadence) = billing_cadence {
+        cadence.validate()?;
+    }
+    if let Some(ext_prov) = extended_provenance {
+        let observed_cadence = billing_cadence.unwrap_or(CartBillingCadence {
+            is_recurring: false,
+            auto_renew: false,
+            billing_interval_days: None,
+        });
+        ext_prov.verify_cart_match(
+            input.cart,
+            &cart_merchant_origin,
+            cart_currency,
+            observed_cadence,
+        )?;
+    }
     if let Some(ref prov) = evidence.quote_provenance {
         if input.cart.line_items.len() != 1 {
             return Err(WebMcpGateError::SalesMandateError(
@@ -427,6 +495,64 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         ));
     }
 
+    let cart_amount_micro_usd = u64::try_from(crate::reputation::settlement_to_micro_usd(
+        input.cart.total_amount_minor,
+        cart_currency.code,
+    ))
+    .map_err(|_| {
+        WebMcpGateError::SalesMandateError(
+            "CartMandate total_amount_minor micro-USD conversion overflow".to_string(),
+        )
+    })?;
+
+    // 5d. RT2-14: Enforce CreditExposureLedger wired to `verified_kernel::check_net_terms_credit_exposure`
+    //     whenever `InvoiceNetTerms` is used with a configured open-credit cap.
+    let mut credit_velocity_requires_hitl = false;
+    if input.payment.payment_rail == SalesPaymentRail::InvoiceNetTerms
+        && let Some(policy_credit_cap) = sales_policy.max_open_net_terms_credit_micro_usd
+    {
+        let (has_neg_terms, net_days) = match input.cart.negotiated_terms {
+            Some(ref terms) => (true, terms.payment_net_days),
+            None => (false, 0),
+        };
+        let max_allowed_net_days = if let (Some(rep_ledger), Some(rep_pol)) =
+            (security_ctx.reputation_ledger, security_ctx.reputation_policy)
+        {
+            match rep_pol.evaluate_buyer_for_seller(
+                intent_buyer_agent.as_str(),
+                SalesPaymentRail::InvoiceNetTerms,
+                rep_ledger,
+            )? {
+                crate::reputation::BuyerCreditDecision::UnlockNetTermsAndDiscounts {
+                    max_net_days,
+                    ..
+                } => max_net_days,
+                _ => 0,
+            }
+        } else {
+            60
+        };
+        let _ = ledger.credit_exposure().check_net_terms_admission(
+            &intent_buyer_company,
+            &cart_merchant_id,
+            has_neg_terms,
+            net_days,
+            max_allowed_net_days,
+            cart_amount_micro_usd,
+            policy_credit_cap,
+            sales_policy.net_terms_credit_multiplier_bps,
+            input.now_unix,
+        )?;
+        // Force CFO/Deal-Desk HITL when order exceeds 2x trailing average settled order volume (`RT2-14`).
+        if let Some(avg_order) = ledger
+            .credit_exposure()
+            .trailing_average_order_micro_usd(&intent_buyer_company, input.now_unix)?
+            && cart_amount_micro_usd > avg_order.saturating_mul(2)
+        {
+            credit_velocity_requires_hitl = true;
+        }
+    }
+
     let payment_hash = input.payment.verify_against_cart(
         input.cart,
         &buyer_key_rec.verifying_key,
@@ -442,8 +568,9 @@ pub(super) fn verify_ap2_checkout_gate_internal(
     }
 
     // 7. Read-only tenant-scoped pre-check of idempotency key, intent nonce, accepted proposal hash,
-    //    and single-use HITL ticket ID BEFORE PauseForHitl or receipt sealing (`RT-04`, `RT-18`, `RT-37`).
-    ledger.verify_fresh_scoped(
+    //    single-use HITL ticket ID, and cross-rail SettledCheckoutRegistry BEFORE PauseForHitl or
+    //    receipt sealing (`RT-04`, `RT-18`, `RT-37`, `RT2-13`, `RT2-28`).
+    ledger.verify_fresh_scoped_at(
         &intent_buyer_company,
         &cart_merchant_id,
         &input.payment.idempotency_key,
@@ -451,6 +578,18 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         &input.intent.nonce,
         input.cart.accepted_proposal_hash_sha256.as_deref(),
         input.hitl_ticket.map(|t| t.ticket_id.as_str()),
+        input.now_unix,
+    )?;
+    ledger.settled_checkouts().verify_checkout_unsettled(
+        &intent_buyer_company,
+        &checkout_hash_hex,
+        input.now_unix,
+    )?;
+    ledger.settled_checkouts().verify_merchant_quote_unsettled(
+        &intent_buyer_company,
+        &cart_merchant_id,
+        &input.cart.quote_id,
+        input.now_unix,
     )?;
 
     // 8. Enforce HP vs HNP HITL rules, per-currency rolling HNP budgets (`RT-19`), $0 autonomous guard,
@@ -482,43 +621,101 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         )));
     }
 
-    let (rolling_spent_before, max_per_tx_minor, max_rolling_minor, rolling_window_secs) =
-        match resolved_hnp_budget {
-            Some(b) => {
-                let spent = ledger.rolling_hnp_spent_minor(
-                    &intent_buyer_company,
-                    &intent_buyer_agent,
-                    cart_currency.code,
-                    b.rolling_window_secs,
-                    input.now_unix,
-                )?;
-                (
-                    spent,
-                    b.max_per_tx_minor,
-                    b.max_rolling_window_minor,
-                    b.rolling_window_secs,
-                )
-            }
-            None => (0, 0, 0, DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS),
-        };
-
-    let over_hnp_budget = match check_hnp_cumulative_budget(
+    let (
         rolling_spent_before,
-        input.cart.total_amount_minor,
         max_per_tx_minor,
         max_rolling_minor,
-    ) {
+        rolling_window_secs,
+        tier2_agent_rolling_micro_usd,
+        tier2_agent_max_per_tx_micro_usd,
+        tier2_agent_max_rolling_micro_usd,
+        tier3_company_rolling_micro_usd,
+        tier3_company_max_per_tx_micro_usd,
+        tier3_company_max_rolling_micro_usd,
+    ) = match resolved_hnp_budget {
+        Some(b) => {
+            let spent = ledger.rolling_hnp_spent_minor(
+                &intent_buyer_company,
+                &intent_buyer_agent,
+                cart_currency.code,
+                b.rolling_window_secs,
+                input.now_unix,
+            )?;
+            let agent_spent_micro = ledger.rolling_hnp_agent_spent_micro_usd(
+                &intent_buyer_company,
+                &intent_buyer_agent,
+                b.rolling_window_secs,
+                input.now_unix,
+            )?;
+            let company_spent_micro = ledger.rolling_hnp_company_spent_micro_usd(
+                &intent_buyer_company,
+                b.rolling_window_secs,
+                input.now_unix,
+            )?;
+            let default_per_tx_micro = u64::try_from(crate::reputation::settlement_to_micro_usd(
+                b.max_per_tx_minor,
+                cart_currency.code,
+            ))
+            .unwrap_or(u64::MAX);
+            let default_rolling_micro = u64::try_from(crate::reputation::settlement_to_micro_usd(
+                b.max_rolling_window_minor,
+                cart_currency.code,
+            ))
+            .unwrap_or(u64::MAX);
+            (
+                spent,
+                b.max_per_tx_minor,
+                b.max_rolling_window_minor,
+                b.rolling_window_secs,
+                agent_spent_micro,
+                sales_policy
+                    .hnp_agent_max_per_tx_micro_usd
+                    .unwrap_or(default_per_tx_micro),
+                sales_policy
+                    .hnp_agent_max_rolling_micro_usd
+                    .unwrap_or(default_rolling_micro),
+                company_spent_micro,
+                sales_policy
+                    .hnp_company_max_per_tx_micro_usd
+                    .unwrap_or(default_per_tx_micro),
+                sales_policy
+                    .hnp_company_max_rolling_micro_usd
+                    .unwrap_or(default_rolling_micro),
+            )
+        }
+        None => (0, 0, 0, DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS, 0, 0, 0, 0, 0, 0),
+    };
+
+    let three_tier_hnp_input = ThreeTierHnpBudgetInput {
+        tx_amount_minor: input.cart.total_amount_minor,
+        tier1_rolling_spent_minor: rolling_spent_before,
+        tier1_max_per_tx_minor: max_per_tx_minor,
+        tier1_max_rolling_window_minor: max_rolling_minor,
+        tx_amount_micro_usd: cart_amount_micro_usd,
+        tier2_agent_rolling_micro_usd,
+        tier2_agent_max_per_tx_micro_usd,
+        tier2_agent_max_rolling_micro_usd,
+        tier3_company_rolling_micro_usd,
+        tier3_company_max_per_tx_micro_usd,
+        tier3_company_max_rolling_micro_usd,
+    };
+
+    let over_hnp_budget = match check_hnp_three_tier_budget(three_tier_hnp_input) {
         Ok(_) => false,
         Err(KernelErrorClass::HnpBudgetExceeded | KernelErrorClass::HitlRequiredOrInvalid) => true,
-        Err(other_err) => return Err(other_err.into_gate_error("check_hnp_cumulative_budget")),
+        Err(other_err) => return Err(other_err.into_gate_error("check_hnp_three_tier_budget")),
     };
+
+    let recurring_requires_hitl = billing_cadence.is_some_and(|c| c.requires_explicit_hitl());
 
     let requires_hitl_ticket = effective_human_present
         || !sales_policy.allow_autonomous_hnp
         || over_hnp_budget
         || zero_amount
         || has_mid_chain_failure_taint
-        || reputation_requires_hitl;
+        || reputation_requires_hitl
+        || credit_velocity_requires_hitl
+        || recurring_requires_hitl;
 
     let has_supplied_ticket_or_hash =
         input.hitl_ticket.is_some() || input.payment.hitl_ticket_hash.is_some();
@@ -541,6 +738,10 @@ pub(super) fn verify_ap2_checkout_gate_internal(
                 "autonomous HNP disabled by SalesGatePolicy; signed HitlApprovalTicket required"
             } else if reputation_requires_hitl {
                 "counterparty reputation trust policy requires signed HitlApprovalTicket before checkout execution"
+            } else if credit_velocity_requires_hitl {
+                "InvoiceNetTerms order exceeds 2x trailing average volume; CFO/Deal-Desk HitlApprovalTicket required (RT2-14)"
+            } else if recurring_requires_hitl {
+                "recurring or auto-renewing billing cadence forbids autonomous HNP; explicit signed HitlApprovalTicket required (RT2-32)"
             } else if zero_amount {
                 "zero-amount settlement requires explicit signed HitlApprovalTicket"
             } else {
@@ -569,8 +770,9 @@ pub(super) fn verify_ap2_checkout_gate_internal(
 
         let surface_rec = sales_policy
             .resolve_bound_hitl_surface_key(&ticket.signer_kid, &intent_buyer_company)?;
-        let (ticket_hash, webauthn_verified) = ticket.verify_checkout_scope(
+        let (ticket_hash, webauthn_verified) = ticket.verify_checkout_scope_with_passkey_registry(
             &surface_rec.verifying_key,
+            &sales_policy.webauthn_passkey_records,
             input.intent,
             input.cart,
             input.payment,
@@ -606,16 +808,13 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         (None, None, None)
     };
 
-    // 9. Mint verified kernel `AdmittedAp2Settlement` capability witness and co-evaluate with
-    //    `LeanSpecSidecar` when active (`SOTA-01`).
-    let settlement_witness = decide_ap2_settlement(
+    // 9. Mint verified kernel `AdmittedAp2Settlement` capability witness via 3-tier anti-structuring
+    //    kernel (`RT2-15`) and co-evaluate with `LeanSpecSidecar` when active (`SOTA-01`).
+    let (settlement_witness, _hnp_after) = decide_ap2_settlement_three_tier(
         checkout_hash_hex.to_bytes(),
         true,
         effective_intent_max_amount_minor,
-        input.cart.total_amount_minor,
-        rolling_spent_before,
-        max_per_tx_minor,
-        max_rolling_minor,
+        three_tier_hnp_input,
         has_mid_chain_failure_taint,
         verified_hitl_hash.is_some(),
     )
@@ -725,7 +924,8 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         )?,
     };
 
-    // 11. Commit tenant-scoped idempotency state, WebAuthn signCount & rolling HNP spend (`RT-37`).
+    // 11. Commit tenant-scoped idempotency state, cross-rail SettledCheckoutRegistry (`RT2-13`),
+    //     CreditExposureLedger (`RT2-14`), WebAuthn signCount (`RT2-12`) & 3-tier HNP spend (`RT2-15`).
     ledger.record_settlement_scoped(
         &intent_buyer_company,
         &cart_merchant_id,
@@ -737,6 +937,30 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         input.now_unix,
     )?;
 
+    ledger.settled_checkouts_mut().record_settled_checkout_and_quote(
+        &intent_buyer_company,
+        &cart_merchant_id,
+        &input.cart.quote_id,
+        checkout_hash_hex,
+        input.payment.payment_rail,
+        input.now_unix,
+    )?;
+
+    if input.payment.payment_rail == SalesPaymentRail::InvoiceNetTerms {
+        ledger.credit_exposure_mut().record_open_net_terms_invoice(
+            &intent_buyer_company,
+            &cart_merchant_id,
+            cart_amount_micro_usd,
+            input.now_unix,
+        )?;
+    } else {
+        ledger.credit_exposure_mut().record_paid_upfront_settlement(
+            &intent_buyer_company,
+            cart_amount_micro_usd,
+            input.now_unix,
+        )?;
+    }
+
     if let Some(ref wa) = verified_webauthn {
         ledger.record_webauthn_sign_count(
             &intent_buyer_company,
@@ -747,13 +971,14 @@ pub(super) fn verify_ap2_checkout_gate_internal(
     }
 
     if verified_hitl_hash.is_none() {
-        ledger.record_hnp_spend(
+        ledger.record_hnp_spend_three_tier(
             intent_buyer_company,
             intent_buyer_agent,
             cart_currency.code,
             rolling_window_secs,
             input.now_unix,
             input.cart.total_amount_minor,
+            cart_amount_micro_usd,
         )?;
     }
 

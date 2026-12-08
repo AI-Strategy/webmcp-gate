@@ -179,9 +179,12 @@ impl WormLogCheckpoint {
     /// Verifies the checkpoint's detached Ed25519 JWS signature with explicit
     /// [`JwsArtifactTyp::WebMcpWormCheckpoint`] header typing.
     pub fn verify(&self, expected_vk_bytes: &[u8; 32]) -> Result<JwsHeader, WebMcpGateError> {
-        if self.log_origin.trim().is_empty() {
+        if self.log_origin.trim().is_empty()
+            || self.log_origin != self.log_origin.trim()
+            || self.log_origin.chars().any(char::is_control)
+        {
             return Err(WebMcpGateError::WormChainIntegrityError(
-                "WormLogCheckpoint log_origin must not be empty".to_string(),
+                "WormLogCheckpoint log_origin must be non-empty trimmed printable text".to_string(),
             ));
         }
         if (self.tree_size == 0) != self.head_receipt_hash.is_none() {
@@ -211,6 +214,23 @@ impl WormLogCheckpoint {
             )),
         })
     }
+
+    /// Verifies the checkpoint signature AND enforces exact `log_origin == expected_log_origin`
+    /// parity (`RT2-48`).
+    pub fn verify_for_origin(
+        &self,
+        expected_log_origin: &str,
+        expected_vk_bytes: &[u8; 32],
+    ) -> Result<JwsHeader, WebMcpGateError> {
+        let header = self.verify(expected_vk_bytes)?;
+        if self.log_origin != expected_log_origin {
+            return Err(WebMcpGateError::WormChainIntegrityError(format!(
+                "WormLogCheckpoint log_origin '{}' != expected '{}'",
+                self.log_origin, expected_log_origin
+            )));
+        }
+        Ok(header)
+    }
 }
 
 /// $O(\log N)$ RFC 9162 Merkle audit path proving receipt inclusion in a [`WormLogCheckpoint`].
@@ -232,12 +252,13 @@ pub struct MerkleConsistencyProof {
     pub subproof: Vec<CanonicalHex64>,
 }
 
-/// Append-only RFC 9162 BLAKE3 Merkle-WORM transparency log (`SOTA-11`, `RT-31`).
+/// Append-only RFC 9162 BLAKE3 Merkle-WORM transparency log (`SOTA-11`, `RT-31`, `RT2-48`).
 #[derive(Debug, Clone)]
 pub struct CheckpointedMerkleWormLog {
     log_origin: String,
     receipts: Vec<SignedAuditReceipt>,
     leaf_hashes: Vec<[u8; 32]>,
+    last_checkpoint_issued_at: Option<u64>,
 }
 
 impl CheckpointedMerkleWormLog {
@@ -248,6 +269,7 @@ impl CheckpointedMerkleWormLog {
             log_origin: log_origin.into(),
             receipts: Vec::new(),
             leaf_hashes: Vec::new(),
+            last_checkpoint_issued_at: None,
         }
     }
 
@@ -376,16 +398,36 @@ impl CheckpointedMerkleWormLog {
     }
 
     /// Emits a signed [`WormLogCheckpoint`] (`JwsArtifactTyp::WebMcpWormCheckpoint`) over the
-    /// current Merkle tree state.
+    /// current Merkle tree state, enforcing monotonic `issued_at_unix >= last_receipt.issued_at_unix`
+    /// (`RT2-48`).
     pub fn issue_checkpoint(
         &self,
         issued_at_unix: u64,
         signer: &Ed25519Identity,
     ) -> Result<WormLogCheckpoint, WebMcpGateError> {
-        if self.log_origin.trim().is_empty() {
+        if self.log_origin.trim().is_empty()
+            || self.log_origin != self.log_origin.trim()
+            || self.log_origin.chars().any(char::is_control)
+        {
             return Err(WebMcpGateError::WormChainIntegrityError(
-                "log_origin must not be empty when issuing checkpoint".to_string(),
+                "log_origin must be non-empty trimmed printable text when issuing checkpoint"
+                    .to_string(),
             ));
+        }
+        if let Some(last) = self.receipts.last()
+            && issued_at_unix < last.issued_at_unix
+        {
+            return Err(WebMcpGateError::WormChainIntegrityError(format!(
+                "checkpoint issued_at_unix ({issued_at_unix}) precedes head receipt timestamp ({}) (RT2-48)",
+                last.issued_at_unix
+            )));
+        }
+        if let Some(prev_cp_ts) = self.last_checkpoint_issued_at
+            && issued_at_unix < prev_cp_ts
+        {
+            return Err(WebMcpGateError::WormChainIntegrityError(format!(
+                "checkpoint issued_at_unix ({issued_at_unix}) precedes previous checkpoint timestamp ({prev_cp_ts}) (RT2-48)"
+            )));
         }
         let tree_size = self.tree_size();
         let root_blake3_hex = self.root_hex();
@@ -415,6 +457,18 @@ impl CheckpointedMerkleWormLog {
             signer_kid,
             ed25519_detached_jws,
         })
+    }
+
+    /// Emits a signed [`WormLogCheckpoint`] and records `last_checkpoint_issued_at` so subsequent
+    /// checkpoints cannot regress in timestamp (`RT2-48`).
+    pub fn issue_checkpoint_monotonic(
+        &mut self,
+        issued_at_unix: u64,
+        signer: &Ed25519Identity,
+    ) -> Result<WormLogCheckpoint, WebMcpGateError> {
+        let cp = self.issue_checkpoint(issued_at_unix, signer)?;
+        self.last_checkpoint_issued_at = Some(issued_at_unix);
+        Ok(cp)
     }
 
     /// Builds an $O(\log N)$ RFC 9162 Merkle inclusion proof for `leaf_index` against the current tree.
@@ -533,7 +587,33 @@ impl CheckpointedMerkleWormLog {
                     .to_string(),
             ));
         }
+        // RT2-48: When verifying the head leaf (`tree_size - 1`), enforce exact `head_receipt_hash` parity.
+        if proof.leaf_index + 1 == checkpoint.tree_size
+            && checkpoint
+                .head_receipt_hash
+                .as_ref()
+                .map(CanonicalHex64::as_str)
+                != Some(receipt.receipt_blake3_hex.as_str())
+        {
+            return Err(WebMcpGateError::WormChainIntegrityError(
+                "Merkle inclusion proof head leaf receipt_blake3_hex does not match checkpoint head_receipt_hash (RT2-48)"
+                    .to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Verifies $O(\log N)$ inclusion of `receipt` inside `checkpoint` while pinning
+    /// `checkpoint.log_origin == expected_log_origin` (`RT2-48`).
+    pub fn verify_receipt_inclusion_for_origin(
+        receipt: &SignedAuditReceipt,
+        proof: &MerkleInclusionProof,
+        checkpoint: &WormLogCheckpoint,
+        expected_log_origin: &str,
+        expected_vk_bytes: &[u8; 32],
+    ) -> Result<(), WebMcpGateError> {
+        checkpoint.verify_for_origin(expected_log_origin, expected_vk_bytes)?;
+        Self::verify_receipt_inclusion(receipt, proof, checkpoint, expected_vk_bytes)
     }
 
     /// Verifies that `older` is an append-only prefix of `newer` (non-equivocation, `SOTA-11`).
@@ -574,7 +654,10 @@ impl CheckpointedMerkleWormLog {
         }
 
         if older.tree_size == newer.tree_size {
-            if !proof.subproof.is_empty() || older.root_blake3_hex != newer.root_blake3_hex {
+            if !proof.subproof.is_empty()
+                || older.root_blake3_hex != newer.root_blake3_hex
+                || older.head_receipt_hash != newer.head_receipt_hash
+            {
                 return Err(WebMcpGateError::WormChainIntegrityError(
                     "equivocating checkpoints detected at identical tree_size".to_string(),
                 ));
@@ -605,6 +688,20 @@ impl CheckpointedMerkleWormLog {
             ));
         }
         Ok(())
+    }
+
+    /// Verifies append-only prefix consistency between `older` and `newer` while pinning
+    /// `log_origin == expected_log_origin` (`RT2-48`).
+    pub fn verify_checkpoint_consistency_for_origin(
+        older: &WormLogCheckpoint,
+        newer: &WormLogCheckpoint,
+        proof: &MerkleConsistencyProof,
+        expected_log_origin: &str,
+        expected_vk_bytes: &[u8; 32],
+    ) -> Result<(), WebMcpGateError> {
+        older.verify_for_origin(expected_log_origin, expected_vk_bytes)?;
+        newer.verify_for_origin(expected_log_origin, expected_vk_bytes)?;
+        Self::verify_checkpoint_consistency(older, newer, proof, expected_vk_bytes)
     }
 }
 

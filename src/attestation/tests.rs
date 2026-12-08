@@ -506,3 +506,184 @@ fn rejects_alg_confusion_non_detached_payload_empty_kid_and_short_sig() {
         Err(WebMcpGateError::AttestationError(_))
     ));
 }
+
+#[test]
+fn rt2_12_and_rt2_48_webauthn_passkey_record_merkle_worm_origin_and_dpop_htu_ath_hardening()
+-> Result<(), WebMcpGateError> {
+    let gate_signer = Ed25519Identity::try_from_secret_bytes(
+        "vk:ed25519:rt2-48-gate",
+        Zeroizing::new([0x3A_u8; 32]),
+    )?;
+    let passkey_signer = Ed25519Identity::try_from_secret_bytes(
+        "vk:ed25519:rt2-12-hw",
+        Zeroizing::new([0x3B_u8; 32]),
+    )?;
+    let vk = gate_signer.verifying_key_bytes();
+
+    // 1. WebAuthnPasskeyRecord validates key separation and rejects invalid rp_id.
+    let company = crate::types::CompanyId::parse("tenant_rt2_12")?;
+    let rec = WebAuthnPasskeyRecord::from_identity(
+        b"cred-rt2-12",
+        "cfo-01",
+        company.clone(),
+        "seller.example.com",
+        &passkey_signer,
+    )?;
+    rec.validate_separated_from_surface(&vk)?;
+    assert!(
+        rec.validate_separated_from_surface(&passkey_signer.verifying_key_bytes())
+            .is_err()
+    );
+    assert!(
+        WebAuthnPasskeyRecord::from_identity(
+            b"cred-rt2-12",
+            "cfo-01",
+            company,
+            "https://seller.example.com",
+            &passkey_signer,
+        )
+        .is_err()
+    );
+
+    // 2. Merkle-WORM origin pinning, monotonic checkpoint timestamps, and head_receipt_hash check.
+    let mut log = CheckpointedMerkleWormLog::new("https://seller.example.com/worm");
+    let r0 = log.append_json_and_sign(
+        "invoke_gated_sales_tool",
+        "buyer_01",
+        "https://seller.example.com",
+        Some("complete_checkout"),
+        false,
+        true,
+        &json!({"seq": 0}),
+        1_700_000_100,
+        &gate_signer,
+    )?;
+    // Checkpoint timestamp preceding head receipt timestamp MUST fail closed!
+    assert!(log.issue_checkpoint(1_700_000_050, &gate_signer).is_err());
+
+    let cp0 = log.issue_checkpoint_monotonic(1_700_000_200, &gate_signer)?;
+    // Regressing checkpoint timestamp MUST fail closed!
+    assert!(
+        log.issue_checkpoint_monotonic(1_700_000_150, &gate_signer)
+            .is_err()
+    );
+    cp0.verify_for_origin("https://seller.example.com/worm", &vk)?;
+    assert!(
+        cp0.verify_for_origin("https://evil.example.com/worm", &vk)
+            .is_err()
+    );
+
+    let proof0 = log.build_inclusion_proof(0)?;
+    CheckpointedMerkleWormLog::verify_receipt_inclusion_for_origin(
+        &r0,
+        &proof0,
+        &cp0,
+        "https://seller.example.com/worm",
+        &vk,
+    )?;
+    assert!(
+        CheckpointedMerkleWormLog::verify_receipt_inclusion_for_origin(
+            &r0,
+            &proof0,
+            &cp0,
+            "https://other.example.com/worm",
+            &vk,
+        )
+        .is_err()
+    );
+
+    // 3. DPoP `htu` rejects dot-segments, leading-zero ports, unnormalized `%XX`, and unexpected `ath`.
+    let mut jti_cache = BoundedLruMap::new(2, 600);
+    for bad_htu in [
+        "https://seller.example.com/a2a/../admin",
+        "https://seller.example.com/a2a/./v1",
+        "https://seller.example.com:0443/a2a/v1/rpc",
+        "https://seller.example.com/%612a/v1/rpc",
+        "https://seller.example.com/a2a%2fv1",
+        "https://seller.example.com/a2a//v1",
+    ] {
+        let bad_claims = DpopProofClaims {
+            jti: "jti-bad-htu".to_string(),
+            htm: "POST".to_string(),
+            htu: bad_htu.to_string(),
+            iat: 1_700_000_100,
+            ath: None,
+            nonce: None,
+        };
+        assert!(
+            sign_dpop_proof(&gate_signer, &bad_claims).is_err(),
+            "expected DPoP htu rejection for '{bad_htu}'"
+        );
+    }
+
+    // Unexpected `ath` when `expected_access_token == None` MUST fail closed (`RT2-48`).
+    let unexpected_ath_claims = DpopProofClaims {
+        jti: "jti-unexpected-ath".to_string(),
+        htm: "POST".to_string(),
+        htu: "https://seller.example.com/a2a/v1/rpc".to_string(),
+        iat: 1_700_000_100,
+        ath: Some(compute_dpop_access_token_hash("unsolicited-token")),
+        nonce: None,
+    };
+    let ath_jws = sign_dpop_proof(&gate_signer, &unexpected_ath_claims)?;
+    assert!(
+        verify_dpop_proof(
+            &ath_jws,
+            "POST",
+            "https://seller.example.com/a2a/v1/rpc",
+            None,
+            None,
+            1_700_000_100,
+            60,
+            &mut jti_cache,
+        )
+        .is_err()
+    );
+
+    // Non-evicting `jti_replay_cache` fails closed at capacity instead of evicting live JTIs.
+    for jti in ["jti-1", "jti-2"] {
+        let claims = DpopProofClaims {
+            jti: jti.to_string(),
+            htm: "POST".to_string(),
+            htu: "https://seller.example.com/a2a/v1/rpc".to_string(),
+            iat: 1_700_000_100,
+            ath: None,
+            nonce: None,
+        };
+        let jws = sign_dpop_proof(&gate_signer, &claims)?;
+        verify_dpop_proof(
+            &jws,
+            "POST",
+            "https://seller.example.com/a2a/v1/rpc",
+            None,
+            None,
+            1_700_000_100,
+            60,
+            &mut jti_cache,
+        )?;
+    }
+    let claims3 = DpopProofClaims {
+        jti: "jti-3".to_string(),
+        htm: "POST".to_string(),
+        htu: "https://seller.example.com/a2a/v1/rpc".to_string(),
+        iat: 1_700_000_100,
+        ath: None,
+        nonce: None,
+    };
+    let jws3 = sign_dpop_proof(&gate_signer, &claims3)?;
+    assert!(matches!(
+        verify_dpop_proof(
+            &jws3,
+            "POST",
+            "https://seller.example.com/a2a/v1/rpc",
+            None,
+            None,
+            1_700_000_100,
+            60,
+            &mut jti_cache,
+        ),
+        Err(WebMcpGateError::CapacityExceeded { .. })
+    ));
+
+    Ok(())
+}

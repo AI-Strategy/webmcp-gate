@@ -4,10 +4,13 @@ mod idempotency;
 
 pub use self::checkout::{
     verify_ap2_checkout_gate, verify_ap2_checkout_gate_extended,
-    verify_ap2_checkout_gate_with_cosigner, verify_ap2_checkout_gate_with_witness,
+    verify_ap2_checkout_gate_with_cadence, verify_ap2_checkout_gate_with_cosigner,
+    verify_ap2_checkout_gate_with_witness,
 };
 pub use self::context::{Ap2CheckoutGateInput, Ap2CheckoutSecurityContext, SalesGateOutcome};
-pub use self::idempotency::{IdempotencyLedger, SalesSettlementReceipt};
+pub use self::idempotency::{
+    CreditExposureLedger, IdempotencyLedger, SalesSettlementReceipt, SettledCheckoutRegistry,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,6 +140,38 @@ pub struct SalesGatePolicy {
     /// When `require_webauthn_uv_hitl` is `true`, this set must be non-empty (fail-closed).
     #[serde(default, alias = "allowed_webauthn_rp_origins")]
     pub allowed_webauthn_rp_origins: BTreeSet<CanonicalOrigin>,
+    /// Principal-bound hardware WebAuthn passkey registry keyed by base64url `credential_id` (`RT2-12`).
+    #[serde(default, alias = "webauthn_passkey_records")]
+    pub webauthn_passkey_records: BTreeMap<String, WebAuthnPasskeyRecord>,
+    /// Optional tax-rate corridor `[min_tax_rate_bps, max_tax_rate_bps]` blocking drip-pricing
+    /// fee stuffing inside `CartMandate::tax_minor` (`RT2-32`).
+    #[serde(default, alias = "tax_corridor")]
+    pub tax_corridor: Option<CartTaxCorridorPolicy>,
+    /// Optional Tier-2 per-agent cross-currency single-tx HNP cap in micro-USD (`RT2-15`).
+    #[serde(default, alias = "hnp_agent_max_per_tx_micro_usd")]
+    pub hnp_agent_max_per_tx_micro_usd: Option<u64>,
+    /// Optional Tier-2 per-agent cross-currency rolling HNP cap in micro-USD (`RT2-15`).
+    #[serde(default, alias = "hnp_agent_max_rolling_micro_usd")]
+    pub hnp_agent_max_rolling_micro_usd: Option<u64>,
+    /// Optional Tier-3 company-wide aggregate single-tx HNP cap in micro-USD (`RT2-15`).
+    #[serde(default, alias = "hnp_company_max_per_tx_micro_usd")]
+    pub hnp_company_max_per_tx_micro_usd: Option<u64>,
+    /// Optional Tier-3 company-wide aggregate rolling HNP cap in micro-USD (`RT2-15`).
+    #[serde(default, alias = "hnp_company_max_rolling_micro_usd")]
+    pub hnp_company_max_rolling_micro_usd: Option<u64>,
+    /// Optional absolute open credit limit in micro-USD for `InvoiceNetTerms` (`RT2-14`).
+    #[serde(default, alias = "max_open_net_terms_credit_micro_usd")]
+    pub max_open_net_terms_credit_micro_usd: Option<u64>,
+    /// Credit multiplier in basis points applied to trailing 90-day paid upfront volume for
+    /// `InvoiceNetTerms` bust-out protection (default `20_000` = `2.0x`, `RT2-14`).
+    #[serde(
+        default = "default_net_terms_credit_multiplier_bps",
+        alias = "net_terms_credit_multiplier_bps"
+    )]
+    pub net_terms_credit_multiplier_bps: u32,
+    /// When `true`, enforces strict `>= 22`-char (128-bit) base64url `SD-JWT-VC` disclosure salts (`RT2-48`).
+    #[serde(default, alias = "require_sd_jwt_128bit_salt")]
+    pub require_sd_jwt_128bit_salt: bool,
     #[serde(default, alias = "buyer_key_records")]
     pub buyer_key_records: BTreeMap<String, BuyerKeyRecord>,
     #[serde(default, alias = "merchant_key_records")]
@@ -164,6 +199,15 @@ impl Default for SalesGatePolicy {
             require_hitl_payment_binding: false,
             require_webauthn_uv_hitl: false,
             allowed_webauthn_rp_origins: BTreeSet::new(),
+            webauthn_passkey_records: BTreeMap::new(),
+            tax_corridor: None,
+            hnp_agent_max_per_tx_micro_usd: None,
+            hnp_agent_max_rolling_micro_usd: None,
+            hnp_company_max_per_tx_micro_usd: None,
+            hnp_company_max_rolling_micro_usd: None,
+            max_open_net_terms_credit_micro_usd: None,
+            net_terms_credit_multiplier_bps: default_net_terms_credit_multiplier_bps(),
+            require_sd_jwt_128bit_salt: false,
             buyer_key_records: BTreeMap::new(),
             merchant_key_records: BTreeMap::new(),
             hitl_surface_key_records: BTreeMap::new(),
@@ -195,6 +239,42 @@ impl SalesGatePolicy {
             .insert(record.kid.clone(), record.verifying_key);
         self.hitl_surface_key_records
             .insert(record.kid.clone(), record);
+    }
+
+    /// Registers a principal-bound hardware [`WebAuthnPasskeyRecord`] after validating key
+    /// separation against every registered software [`HitlSurfaceKeyRecord`] (`RT2-12`).
+    pub fn register_webauthn_passkey_record(
+        &mut self,
+        record: WebAuthnPasskeyRecord,
+    ) -> Result<(), WebMcpGateError> {
+        record.validate()?;
+        for surface in self.hitl_surface_key_records.values() {
+            record.validate_separated_from_surface(&surface.verifying_key)?;
+        }
+        self.webauthn_passkey_records
+            .insert(record.credential_id.clone(), record);
+        Ok(())
+    }
+
+    /// Registers a principal-bound [`MerchantKeyRecord`] while rejecting ASCII visual-confusable
+    /// merchant ID collisions (e.g. `acrne-corp` vs `acme-corp`, `RT2-50`).
+    pub fn register_merchant_key_record_checked(
+        &mut self,
+        record: MerchantKeyRecord,
+    ) -> Result<(), WebMcpGateError> {
+        let new_skeleton = ascii_confusable_skeleton(record.merchant_id.as_str());
+        for existing in self.merchant_key_records.values() {
+            if existing.merchant_id != record.merchant_id
+                && ascii_confusable_skeleton(existing.merchant_id.as_str()) == new_skeleton
+            {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "ASCII visual confusable merchant_id collision rejected: '{}' collides with registered merchant '{}' (RT2-50)",
+                    record.merchant_id, existing.merchant_id
+                )));
+            }
+        }
+        self.register_merchant_key_record(record);
+        Ok(())
     }
 
     /// Convenience helper binding a Buyer [`Ed25519Identity`] to `(buyer_company_id, allowed_agent_ids)`.
@@ -487,6 +567,43 @@ impl SalesGatePolicy {
 }
 
 pub(super) const MAX_HNP_WINDOW_EVENTS_PER_BUCKET: usize = 4_096;
+
+pub(super) const fn default_net_terms_credit_multiplier_bps() -> u32 {
+    20_000
+}
+
+/// Computes a deterministic ASCII visual-confusable skeleton folding common typosquatting
+/// digraphs and homoglyphs (`rn` -> `m`, `vv` -> `w`, `1`/`l`/`i` -> `l`, `0`/`o` -> `o`,
+/// `5`/`s` -> `s`, `8`/`b` -> `b`) (`RT2-50`).
+#[must_use]
+pub fn ascii_confusable_skeleton(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'r' && bytes[i + 1] == b'n' {
+            out.push('m');
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'v' && bytes[i + 1] == b'v' {
+            out.push('w');
+            i += 2;
+            continue;
+        }
+        let mapped = match bytes[i] {
+            b'1' | b'i' | b'l' => 'l',
+            b'0' | b'o' => 'o',
+            b'5' | b's' => 's',
+            b'8' | b'b' => 'b',
+            b => b as char,
+        };
+        out.push(mapped);
+        i += 1;
+    }
+    out
+}
 
 pub(super) fn default_unscoped_tenant_id() -> CompanyId {
     CompanyId::unscoped_default()

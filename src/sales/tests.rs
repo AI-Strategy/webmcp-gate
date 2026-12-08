@@ -118,7 +118,7 @@ fn build_signed_triplet(
     let mut cart = CartMandate {
         vct: VCT_CART_MANDATE_V1.to_string(),
         cart_id: "cart-9001".to_string(),
-        quote_id: "quote-9001".to_string(),
+        quote_id: format!("quote-{}", spec.idem_key),
         intent_hash_sha256: intent_hash.clone(),
         merchant_id: "merchant_cloud_01".to_string(),
         merchant_origin: "https://seller.example.com".to_string(),
@@ -750,12 +750,16 @@ fn x402_v1_and_v2_header_codec_verifies_caip2_and_ed25519_signatures() -> Result
             asset_symbol: "USDC".to_string(),
             caip2_network: "eip155:8453".to_string(),
             checkout_hash_sha256: Some("b".repeat(64)),
-            expires_at_unix: 1_700_005_000,
+            expires_at_unix: 1_700_004_000,
             nonce: "x402-nonce-001".to_string(),
         };
         let (chal_hdr, chal_val) = challenge.encode_header()?;
-        assert_eq!(chal_hdr, "PAYMENT-REQUIRED");
-        let decoded_chal = X402Challenge::decode_header(&chal_val, 1_700_001_000)?;
+        let expected_chal_hdr = match version {
+            X402ProtocolVersion::V2 => "PAYMENT-REQUIRED",
+            X402ProtocolVersion::V1 => "X-PAYMENT-REQUIRED",
+        };
+        assert_eq!(chal_hdr, expected_chal_hdr);
+        let decoded_chal = X402Challenge::decode_named_header(&chal_hdr, &chal_val, 1_700_001_000)?;
         assert_eq!(decoded_chal, challenge);
 
         let proof = X402PaymentProof::sign_for_challenge(
@@ -2003,7 +2007,10 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
         signer_kid: String::new(),
         detached_jws: String::new(),
     };
-    let disclosure_ok = SdJwtDisclosure::new_max_amount("salt-sota10-secret", 30_000)?;
+    let disclosure_ok = SdJwtDisclosure::new_max_amount_128bit(
+        crate::attestation::base64url_encode(&[0x42_u8; 16]),
+        30_000,
+    )?;
     let _ = sd_intent.sign_with_sd_disclosure(&actors.buyer, &disclosure_ok)?;
     // Verify JSON wire roundtrip preserves `_sd` commitment and rejects tampered commitment!
     let intent_wire = serde_json::to_value(&sd_intent)
@@ -2068,7 +2075,7 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
     payment.sign_with(&actors.buyer)?;
 
     // 2. Missing or wrong-salt `SdJwtDisclosure` MUST fail closed (`SOTA-10`)!
-    let bad_salt_disc = SdJwtDisclosure::new_max_amount("wrong-salt-128bit", 30_000)?;
+    let bad_salt_disc = SdJwtDisclosure::new_max_amount("wrong-salt-128bit-00001", 30_000)?;
     for bad_discs in [Vec::<SdJwtDisclosure>::new(), vec![bad_salt_disc]] {
         assert!(
             verify_ap2_checkout_gate_extended(
@@ -2224,6 +2231,23 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
     let pre_hash =
         jcs_sha256_hex(&base_ticket.core_claims(actors.hitl_surface.kid(), Some(&scope_for_hash)))?;
 
+    // Register a distinct hardware WebAuthn passkey identity (`RT2-12`: passkey_vk != hitl_surface_vk).
+    let hw_passkey = Ed25519Identity::derive_scoped(
+        "webmcp-gate.test.hw_passkey.v2",
+        "cfo_passkey_01",
+        &[0x88_u8; 32],
+    );
+    let passkey_rec = WebAuthnPasskeyRecord::from_identity(
+        b"cred-cfo-yubikey-01",
+        "cfo_passkey_01",
+        CompanyId::parse("tenant_acme_corp")?,
+        "seller.example.com",
+        &hw_passkey,
+    )?;
+    actors
+        .sales_policy
+        .register_webauthn_passkey_record(passkey_rec)?;
+
     // WebAuthn assertion with `UV=0` (`FLAG_USER_PRESENT` only, `0x01`) MUST be rejected (`SOTA-10`)!
     let uv0_assertion = WebAuthnHitlAssertion::sign_ed25519_passkey_with_flags(
         b"cred-cfo-yubikey-01",
@@ -2231,7 +2255,7 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
         WebAuthnHitlAssertion::FLAG_USER_PRESENT,
         7,
         &pre_hash,
-        &actors.hitl_surface,
+        &hw_passkey,
     )?;
     let allowed_rp_origins =
         BTreeSet::from([CanonicalOrigin::parse("https://seller.example.com")?]);
@@ -2240,7 +2264,7 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
             .verify(
                 &pre_hash,
                 &allowed_rp_origins,
-                Some(&actors.hitl_surface.verifying_key_bytes()),
+                Some(&hw_passkey.verifying_key_bytes()),
                 true
             )
             .is_err()
@@ -2252,12 +2276,12 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
         "https://seller.example.com",
         8,
         &pre_hash,
-        &actors.hitl_surface,
+        &hw_passkey,
     )?;
     let verified_wa = uv1_assertion.verify(
         &pre_hash,
         &allowed_rp_origins,
-        Some(&actors.hitl_surface.verifying_key_bytes()),
+        Some(&hw_passkey.verifying_key_bytes()),
         true,
     )?;
     assert_eq!(verified_wa.sign_count, 8);
@@ -2269,7 +2293,7 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
             .verify(
                 &pre_hash,
                 &wrong_rp_origins,
-                Some(&actors.hitl_surface.verifying_key_bytes()),
+                Some(&hw_passkey.verifying_key_bytes()),
                 true,
             )
             .is_err()
@@ -2289,7 +2313,7 @@ fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_we
         "https://seller.example.com",
         9,
         &partial_pre_hash,
-        &actors.hitl_surface,
+        &hw_passkey,
     )?;
     let partial_th = partial_ticket.sign_for_checkout(
         &sd_intent_rt,
@@ -3025,5 +3049,1076 @@ fn rt38_confused_deputy_metadata_enforces_depth16_cap_and_ssrf_url_guard()
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn rt2_12_webauthn_passkey_key_separation_flags_trailing_bytes_and_non_evicting_sign_count()
+-> Result<(), WebMcpGateError> {
+    let mut actors = setup_actors(false, 0)?;
+    actors.sales_policy.require_webauthn_uv_hitl = true;
+    actors
+        .sales_policy
+        .allowed_webauthn_rp_origins
+        .insert(CanonicalOrigin::parse("https://seller.example.com")?);
+
+    let company = CompanyId::parse("tenant_acme_corp")?;
+    // 1. Key-confusion (`passkey_vk == hitl_surface_vk`) MUST be rejected on registration!
+    let confused_rec = WebAuthnPasskeyRecord::from_identity(
+        b"cred-confused-01",
+        "cfo_approver",
+        company.clone(),
+        "seller.example.com",
+        &actors.hitl_surface,
+    )?;
+    assert!(
+        actors
+            .sales_policy
+            .register_webauthn_passkey_record(confused_rec)
+            .is_err()
+    );
+
+    // 2. Register a separate hardware passkey identity.
+    let hw_passkey = Ed25519Identity::derive_scoped(
+        "webmcp-gate.rt2_12.hw_passkey",
+        "cfo_approver",
+        &[0x91_u8; 32],
+    );
+    let valid_rec = WebAuthnPasskeyRecord::from_identity(
+        b"cred-hw-yubikey-99",
+        "cfo_approver",
+        company.clone(),
+        "seller.example.com",
+        &hw_passkey,
+    )?;
+    actors
+        .sales_policy
+        .register_webauthn_passkey_record(valid_rec.clone())?;
+
+    let ticket_hash = "c".repeat(64);
+    let allowed_origins = BTreeSet::from([CanonicalOrigin::parse("https://seller.example.com")?]);
+
+    // 3. Invalid backup flags `(BE=0, BS=1)` (`0x01 | 0x04 | 0x10 = 0x15`) MUST fail closed.
+    let bad_backup = WebAuthnHitlAssertion::sign_ed25519_passkey_with_flags(
+        b"cred-hw-yubikey-99",
+        "https://seller.example.com",
+        WebAuthnHitlAssertion::FLAG_USER_PRESENT
+            | WebAuthnHitlAssertion::FLAG_USER_VERIFIED
+            | WebAuthnHitlAssertion::FLAG_BACKUP_STATE,
+        10,
+        &ticket_hash,
+        &hw_passkey,
+    )?;
+    assert!(
+        bad_backup
+            .verify_with_passkey_record(
+                &ticket_hash,
+                &allowed_origins,
+                &valid_rec,
+                &actors.hitl_surface.verifying_key_bytes(),
+                "cfo_approver",
+                &company,
+            )
+            .is_err()
+    );
+
+    // 4. Trailing bytes on authenticatorData when `AT=0 && ED=0` MUST fail closed.
+    let mut trailing = WebAuthnHitlAssertion::sign_verified_passkey(
+        b"cred-hw-yubikey-99",
+        "https://seller.example.com",
+        11,
+        &ticket_hash,
+        &hw_passkey,
+    )?;
+    let mut auth_bytes = crate::attestation::base64url_decode(&trailing.authenticator_data)?;
+    auth_bytes.push(0xFF);
+    trailing.authenticator_data = crate::attestation::base64url_encode(&auth_bytes);
+    trailing.signature = None;
+    assert!(
+        trailing
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
+
+    // 5. Non-boolean `crossOrigin` (e.g., `"false"` string or `1`) and padded `clientDataJSON` MUST fail closed.
+    let mut bad_cross = WebAuthnHitlAssertion::sign_verified_passkey(
+        b"cred-hw-yubikey-99",
+        "https://seller.example.com",
+        12,
+        &ticket_hash,
+        &hw_passkey,
+    )?;
+    bad_cross.client_data_json = bad_cross
+        .client_data_json
+        .replace("\"crossOrigin\":false", "\"crossOrigin\":\"false\"");
+    bad_cross.signature = None;
+    assert!(
+        bad_cross
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
+
+    let mut padded_cd = WebAuthnHitlAssertion::sign_verified_passkey(
+        b"cred-hw-yubikey-99",
+        "https://seller.example.com",
+        13,
+        &ticket_hash,
+        &hw_passkey,
+    )?;
+    padded_cd.client_data_json = format!(" {}", padded_cd.client_data_json);
+    assert!(
+        padded_cd
+            .verify(
+                &ticket_hash,
+                &allowed_origins,
+                Some(&hw_passkey.verifying_key_bytes()),
+                true,
+            )
+            .is_err()
+    );
+
+    // 6. Non-evicting `webauthn_sign_counts` fails closed on capacity saturation instead of evicting!
+    let mut small_ledger = IdempotencyLedger::with_max_entries(2);
+    small_ledger.record_webauthn_sign_count(&company, "cred-a", 5, 1_700_000_000)?;
+    small_ledger.record_webauthn_sign_count(&company, "cred-b", 3, 1_700_000_001)?;
+    assert!(matches!(
+        small_ledger.record_webauthn_sign_count(&company, "cred-c", 1, 1_700_000_002),
+        Err(WebMcpGateError::CapacityExceeded { .. })
+    ));
+    // `cred-a` is still intact and rejects replay at sign_count <= 5.
+    assert!(small_ledger.verify_webauthn_sign_count(&company, "cred-a", 5).is_err());
+    Ok(())
+}
+
+#[test]
+fn rt2_13_cross_rail_settled_checkout_registry_blocks_ap2_x402_double_settlement_and_quote_replay()
+-> Result<(), WebMcpGateError> {
+    let actors = setup_actors(true, 50_000)?;
+    let mut ledger = IdempotencyLedger::new();
+    let mut x402_ledger = X402ReplayLedger::new();
+    let company = CompanyId::parse("tenant_acme_corp")?;
+    let now_unix = 1_700_000_100_u64;
+
+    // 1. Settle Cart #1 via AP2 CardNetworkAp2.
+    let (i1, c1, p1, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 10_000,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-13-a",
+            idem_key: "idem-rt2-13-a",
+        },
+    )?;
+    let checkout_hash_1 = c1.compute_checkout_hash_sha256()?;
+    let out = verify_ap2_checkout_gate(
+        &Ap2CheckoutGateInput {
+            caller_id: "buyer_sales_agent",
+            caller_company_id: "tenant_acme_corp",
+            tool_name: "complete_checkout",
+            expected_state_version: 1,
+            ucp_security_locked: true,
+            intent: &i1,
+            cart: &c1,
+            payment: &p1,
+            hitl_ticket: None,
+            extra_arguments: None,
+            now_unix,
+            previous_receipt_hash: None,
+        },
+        &actors.webmcp_policy,
+        &actors.sales_policy,
+        &mut ledger,
+        &actors.gate,
+    )?;
+    assert!(matches!(out, SalesGateOutcome::Authorized { .. }));
+
+    // 2. Attempting to settle the SAME `checkout_hash_1` via `x402` MUST fail closed (`RT2-13`)!
+    let x402_chal = X402Challenge {
+        version: X402ProtocolVersion::V2,
+        challenge_id: "x402-double-01".to_string(),
+        resource_uri: "https://seller.example.com/a2a/v1/checkout".to_string(),
+        payee_address: "0x1111222233334444555566667777888899990000".to_string(),
+        amount_minor: c1.total_amount_minor,
+        asset_symbol: "USDC".to_string(),
+        caip2_network: "eip155:8453".to_string(),
+        checkout_hash_sha256: Some(checkout_hash_1),
+        expires_at_unix: now_unix + 900,
+        nonce: "nonce-x402-double-01".to_string(),
+    };
+    let x402_proof = X402PaymentProof::sign_for_challenge(
+        &x402_chal,
+        "buyer_sales_agent",
+        now_unix,
+        now_unix + 600,
+        &actors.buyer,
+    )?;
+    assert!(matches!(
+        x402_ledger.verify_and_record_proof_with_cross_rail(
+            &company,
+            &x402_proof,
+            &x402_chal,
+            &actors.buyer.verifying_key_bytes(),
+            c1.total_amount_minor,
+            "0x1111222233334444555566667777888899990000",
+            "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bdA02913",
+            now_unix,
+            ledger.settled_checkouts_mut(),
+        ),
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    ));
+
+    // 3. Re-billing the same `(merchant_id, quote_id)` under a fresh `IntentMandate` + `idempotency_key` MUST fail closed!
+    let (i_rebill, mut c_rebill, mut p_rebill, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 10_000,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-13-rebill",
+            idem_key: "idem-rt2-13-rebill",
+        },
+    )?;
+    c_rebill.quote_id = c1.quote_id.clone();
+    let ch_rebill = c_rebill.sign_dual(&actors.merchant, &actors.buyer)?;
+    p_rebill.checkout_hash_sha256 = ch_rebill;
+    p_rebill.transaction_id = c_rebill.transaction_id()?;
+    p_rebill.sign_with(&actors.buyer)?;
+    assert!(matches!(
+        verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i_rebill,
+                cart: &c_rebill,
+                payment: &p_rebill,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        ),
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    ));
+
+    // 4. Reverse direction (`x402` -> AP2): settle Cart #2 via `x402` first, then AP2 MUST fail closed!
+    let (i2, c2, p2, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 5_000,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-13-b",
+            idem_key: "idem-rt2-13-b",
+        },
+    )?;
+    let ch2 = c2.compute_checkout_hash_sha256()?;
+    let x402_chal2 = X402Challenge {
+        version: X402ProtocolVersion::V2,
+        challenge_id: "x402-first-02".to_string(),
+        resource_uri: "https://seller.example.com/a2a/v1/checkout".to_string(),
+        payee_address: "0x1111222233334444555566667777888899990000".to_string(),
+        amount_minor: c2.total_amount_minor,
+        asset_symbol: "USDC".to_string(),
+        caip2_network: "eip155:8453".to_string(),
+        checkout_hash_sha256: Some(ch2),
+        expires_at_unix: now_unix + 900,
+        nonce: "nonce-x402-first-02".to_string(),
+    };
+    let x402_proof2 = X402PaymentProof::sign_for_challenge(
+        &x402_chal2,
+        "buyer_sales_agent",
+        now_unix,
+        now_unix + 600,
+        &actors.buyer,
+    )?;
+    let (_, witness) = x402_ledger.verify_and_record_proof_with_cross_rail(
+        &company,
+        &x402_proof2,
+        &x402_chal2,
+        &actors.buyer.verifying_key_bytes(),
+        c2.total_amount_minor,
+        "0x1111222233334444555566667777888899990000",
+        "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bdA02913",
+        now_unix,
+        ledger.settled_checkouts_mut(),
+    )?;
+    assert_eq!(witness.amount_minor(), c2.total_amount_minor);
+
+    assert!(matches!(
+        verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i2,
+                cart: &c2,
+                payment: &p2,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        ),
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rt2_14_credit_exposure_ledger_blocks_net60_bustout_and_missing_negotiated_terms()
+-> Result<(), WebMcpGateError> {
+    let mut actors = setup_actors(true, 500_000)?;
+    // Policy cap: $1,000 open credit (`1_000_000_000` micro-USD), 2.0x trailing 90d paid upfront.
+    actors.sales_policy.max_open_net_terms_credit_micro_usd = Some(1_000_000_000);
+    actors.sales_policy.net_terms_credit_multiplier_bps = 20_000;
+
+    let mut ledger = IdempotencyLedger::new();
+    let company = CompanyId::parse("tenant_acme_corp")?;
+    let merchant = PrincipalId::parse("merchant_cloud_01")?;
+    let now_unix = 1_700_000_100_u64;
+
+    // 1. Seed $100 (`100_000_000` micro-USD) paid upfront -> earned cap = 2x = $200 (`200_000_000` micro-USD).
+    ledger
+        .credit_exposure_mut()
+        .record_paid_upfront_settlement(&company, 100_000_000, now_unix)?;
+
+    // 2. InvoiceNetTerms with `negotiated_terms: None` MUST fail closed (`RT2-14`)!
+    let (i_none, c_none, mut p_none, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 5_000,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-14-none",
+            idem_key: "idem-rt2-14-none",
+        },
+    )?;
+    p_none.payment_rail = SalesPaymentRail::InvoiceNetTerms;
+    p_none.sign_with(&actors.buyer)?;
+    assert!(
+        verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i_none,
+                cart: &c_none,
+                payment: &p_none,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )
+        .is_err()
+    );
+
+    // 3. Net-60 order of $150 (`15_000` cents = `150_000_000` micro-USD <= $200 earned cap) succeeds!
+    let (i_ok, mut c_ok, mut p_ok, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 15_250,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-14-ok",
+            idem_key: "idem-rt2-14-ok",
+        },
+    )?;
+    c_ok.negotiated_terms = Some(NegotiatedCommercialTerms {
+        negotiation_id: Some("neg-rt2-14".to_string()),
+        governance_policy_hash: None,
+        payment_net_days: 60,
+        delivery_sla_days: 5,
+        warranty_months: 12,
+    });
+    let ch_ok = c_ok.sign_dual(&actors.merchant, &actors.buyer)?;
+    p_ok.checkout_hash_sha256 = ch_ok;
+    p_ok.transaction_id = c_ok.transaction_id()?;
+    p_ok.payment_rail = SalesPaymentRail::InvoiceNetTerms;
+    p_ok.sign_with(&actors.buyer)?;
+    let out_ok = verify_ap2_checkout_gate(
+        &Ap2CheckoutGateInput {
+            caller_id: "buyer_sales_agent",
+            caller_company_id: "tenant_acme_corp",
+            tool_name: "complete_checkout",
+            expected_state_version: 1,
+            ucp_security_locked: true,
+            intent: &i_ok,
+            cart: &c_ok,
+            payment: &p_ok,
+            hitl_ticket: None,
+            extra_arguments: None,
+            now_unix,
+            previous_receipt_hash: None,
+        },
+        &actors.webmcp_policy,
+        &actors.sales_policy,
+        &mut ledger,
+        &actors.gate,
+    )?;
+    assert!(matches!(out_ok, SalesGateOutcome::Authorized { .. }));
+    assert_eq!(
+        ledger.credit_exposure().global_open_credit(&company),
+        150_000_000
+    );
+
+    // 4. Second Net-60 bust-out order of $100 pushes open credit to $250 > $200 earned cap -> REJECTED!
+    let (i_bust, mut c_bust, mut p_bust, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 10_250,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-14-bust",
+            idem_key: "idem-rt2-14-bust",
+        },
+    )?;
+    c_bust.negotiated_terms = c_ok.negotiated_terms.clone();
+    let ch_bust = c_bust.sign_dual(&actors.merchant, &actors.buyer)?;
+    p_bust.checkout_hash_sha256 = ch_bust;
+    p_bust.transaction_id = c_bust.transaction_id()?;
+    p_bust.payment_rail = SalesPaymentRail::InvoiceNetTerms;
+    p_bust.sign_with(&actors.buyer)?;
+    assert!(
+        verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i_bust,
+                cart: &c_bust,
+                payment: &p_bust,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )
+        .is_err()
+    );
+
+    // 5. Repaying the $150 invoice frees open credit and raises trailing 90d paid to $250 (cap $500).
+    ledger
+        .credit_exposure_mut()
+        .record_net_terms_repayment(&company, &merchant, 150_000_000, now_unix + 10)?;
+    assert_eq!(ledger.credit_exposure().global_open_credit(&company), 0);
+    assert_eq!(
+        ledger
+            .credit_exposure()
+            .trailing_90d_paid_upfront(&company, now_unix + 10)?,
+        250_000_000
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_15_three_tier_per_tenant_hnp_blocks_multi_agent_and_cross_currency_structuring()
+-> Result<(), WebMcpGateError> {
+    let mut actors = setup_actors(true, 0)?;
+    // Authorize two agents (`buyer_sales_agent` & `buyer_agent_beta`) for `tenant_acme_corp`.
+    let co_acme = CompanyId::parse("tenant_acme_corp")?;
+    let agent_a = PrincipalId::parse("buyer_sales_agent")?;
+    let agent_b = PrincipalId::parse("buyer_agent_beta")?;
+    actors.sales_policy.bind_buyer_identity(
+        &actors.buyer,
+        co_acme.clone(),
+        BTreeSet::from([agent_a.clone(), agent_b.clone()]),
+    );
+    // Tier-1 per-currency caps: $150 USD and €150 EUR each.
+    actors
+        .sales_policy
+        .set_hnp_currency_budget(HnpCurrencyBudget::new(
+            CurrencyCode::USD,
+            15_000,
+            25_000,
+            3_600,
+        )?)?;
+    actors
+        .sales_policy
+        .set_hnp_currency_budget(HnpCurrencyBudget::new(
+            CurrencyCode::EUR,
+            15_000,
+            25_000,
+            3_600,
+        )?)?;
+    // Tier-2 agent cross-currency cap: $180 (`180_000_000` micro-USD); Tier-3 company cap: $200 (`200_000_000` micro-USD).
+    actors.sales_policy.hnp_agent_max_per_tx_micro_usd = Some(180_000_000);
+    actors.sales_policy.hnp_agent_max_rolling_micro_usd = Some(180_000_000);
+    actors.sales_policy.hnp_company_max_per_tx_micro_usd = Some(200_000_000);
+    actors.sales_policy.hnp_company_max_rolling_micro_usd = Some(200_000_000);
+
+    let mut ledger = IdempotencyLedger::new();
+    let now_unix = 1_700_000_100_u64;
+
+    // 1. Agent A spends $120 USD (`12_000` cents = `120_000_000` micro-USD) -> Authorized.
+    let (i1, c1, p1, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 12_250,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-15-usd",
+            idem_key: "idem-rt2-15-usd",
+        },
+    )?;
+    let out1 = verify_ap2_checkout_gate(
+        &Ap2CheckoutGateInput {
+            caller_id: "buyer_sales_agent",
+            caller_company_id: "tenant_acme_corp",
+            tool_name: "complete_checkout",
+            expected_state_version: 1,
+            ucp_security_locked: true,
+            intent: &i1,
+            cart: &c1,
+            payment: &p1,
+            hitl_ticket: None,
+            extra_arguments: None,
+            now_unix,
+            previous_receipt_hash: None,
+        },
+        &actors.webmcp_policy,
+        &actors.sales_policy,
+        &mut ledger,
+        &actors.gate,
+    )?;
+    assert!(matches!(out1, SalesGateOutcome::Authorized { .. }));
+
+    // 2. Cross-currency structuring: Agent A tries €100 EUR (`10_000` cents = `108_000_000` micro-USD).
+    //    Tier-1 EUR is 0 + 10_000 <= 25_000, BUT Tier-2 agent total = $228 > $180 -> MUST PauseForHitl!
+    let (mut i_eur, mut c_eur, mut p_eur, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 10_250,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-15-eur",
+            idem_key: "idem-rt2-15-eur",
+        },
+    )?;
+    i_eur.currency = "EUR".to_string();
+    let ih_eur = i_eur.sign_with(&actors.buyer)?;
+    c_eur.intent_hash_sha256 = ih_eur.clone();
+    c_eur.currency = "EUR".to_string();
+    let ch_eur = c_eur.sign_dual(&actors.merchant, &actors.buyer)?;
+    p_eur.intent_hash_sha256 = ih_eur;
+    p_eur.checkout_hash_sha256 = ch_eur;
+    p_eur.transaction_id = c_eur.transaction_id()?;
+    p_eur.currency = "EUR".to_string();
+    p_eur.sign_with(&actors.buyer)?;
+    let out_eur = verify_ap2_checkout_gate(
+        &Ap2CheckoutGateInput {
+            caller_id: "buyer_sales_agent",
+            caller_company_id: "tenant_acme_corp",
+            tool_name: "complete_checkout",
+            expected_state_version: 1,
+            ucp_security_locked: true,
+            intent: &i_eur,
+            cart: &c_eur,
+            payment: &p_eur,
+            hitl_ticket: None,
+            extra_arguments: None,
+            now_unix,
+            previous_receipt_hash: None,
+        },
+        &actors.webmcp_policy,
+        &actors.sales_policy,
+        &mut ledger,
+        &actors.gate,
+    )?;
+    assert!(matches!(out_eur, SalesGateOutcome::PauseForHitl { .. }));
+
+    // 3. Multi-agent structuring: Agent B of same company tries $100 USD (`100_000_000` micro-USD).
+    //    Agent B Tier-1 & Tier-2 are 0, BUT Tier-3 company total = $220 > $200 -> MUST PauseForHitl!
+    let (mut i_b, mut c_b, mut p_b, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 10_250,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-15-agentb",
+            idem_key: "idem-rt2-15-agentb",
+        },
+    )?;
+    i_b.buyer_agent_id = "buyer_agent_beta".to_string();
+    let ih_b = i_b.sign_with(&actors.buyer)?;
+    c_b.intent_hash_sha256 = ih_b.clone();
+    let ch_b = c_b.sign_dual(&actors.merchant, &actors.buyer)?;
+    p_b.intent_hash_sha256 = ih_b;
+    p_b.checkout_hash_sha256 = ch_b;
+    p_b.transaction_id = c_b.transaction_id()?;
+    p_b.sign_with(&actors.buyer)?;
+    let out_b = verify_ap2_checkout_gate(
+        &Ap2CheckoutGateInput {
+            caller_id: "buyer_agent_beta",
+            caller_company_id: "tenant_acme_corp",
+            tool_name: "complete_checkout",
+            expected_state_version: 1,
+            ucp_security_locked: true,
+            intent: &i_b,
+            cart: &c_b,
+            payment: &p_b,
+            hitl_ticket: None,
+            extra_arguments: None,
+            now_unix,
+            previous_receipt_hash: None,
+        },
+        &actors.webmcp_policy,
+        &actors.sales_policy,
+        &mut ledger,
+        &actors.gate,
+    )?;
+    assert!(matches!(out_b, SalesGateOutcome::PauseForHitl { .. }));
+
+    // 4. Cross-tenant isolation: flooding Tenant B cannot evict Tenant A's rolling HNP spend!
+    let mut tiny_ledger = IdempotencyLedger::with_max_entries(2);
+    let co_victim = CompanyId::parse("tenant_victim")?;
+    let co_attacker = CompanyId::parse("tenant_attacker")?;
+    tiny_ledger.record_hnp_spend(
+        co_victim.clone(),
+        agent_a.clone(),
+        CurrencyCode::USD,
+        3_600,
+        now_unix,
+        10_000,
+    )?;
+    tiny_ledger.record_hnp_spend(
+        co_attacker.clone(),
+        agent_a.clone(),
+        CurrencyCode::USD,
+        3_600,
+        now_unix,
+        5_000,
+    )?;
+    tiny_ledger.record_hnp_spend(
+        co_attacker.clone(),
+        agent_b.clone(),
+        CurrencyCode::USD,
+        3_600,
+        now_unix,
+        5_000,
+    )?;
+    // Third distinct bucket in attacker tenant fails closed rather than evicting!
+    assert!(matches!(
+        tiny_ledger.record_hnp_spend(
+            co_attacker,
+            agent_a.clone(),
+            CurrencyCode::EUR,
+            3_600,
+            now_unix,
+            5_000,
+        ),
+        Err(WebMcpGateError::CapacityExceeded { .. })
+    ));
+    assert_eq!(
+        tiny_ledger.rolling_hnp_spent_minor(
+            &co_victim,
+            &agent_a,
+            CurrencyCode::USD,
+            3_600,
+            now_unix
+        )?,
+        10_000
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_28_enforces_24h_mandate_ttl_cap_across_intent_cart_and_payment_mandates()
+-> Result<(), WebMcpGateError> {
+    let actors = setup_actors(true, 50_000)?;
+    let (mut intent, mut cart, mut payment, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 5_000,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-28",
+            idem_key: "idem-rt2-28",
+        },
+    )?;
+
+    // Exact 24h (86_400s) TTL passes.
+    intent.issued_at_unix = 1_700_000_000;
+    intent.expires_at_unix = 1_700_000_000 + MAX_MANDATE_TTL_SECS;
+    intent.sign_with(&actors.buyer)?;
+    assert!(
+        intent
+            .verify_and_hash(&actors.buyer.verifying_key_bytes(), 1_700_000_100)
+            .is_ok()
+    );
+
+    // 24h + 1s (86_401s) TTL MUST fail closed on IntentMandate!
+    intent.expires_at_unix = 1_700_000_000 + MAX_MANDATE_TTL_SECS + 1;
+    intent.sign_with(&actors.buyer)?;
+    assert!(
+        intent
+            .verify_and_hash(&actors.buyer.verifying_key_bytes(), 1_700_000_100)
+            .is_err()
+    );
+
+    // 24h + 1s remaining horizon MUST fail closed on CartMandate!
+    cart.expires_at_unix = 1_700_000_100 + MAX_MANDATE_TTL_SECS + 1;
+    cart.sign_dual(&actors.merchant, &actors.buyer)?;
+    assert!(
+        cart.verify_dual_signatures_and_hash(
+            &actors.merchant.verifying_key_bytes(),
+            &actors.buyer.verifying_key_bytes(),
+            1_700_000_100,
+        )
+        .is_err()
+    );
+
+    // 24h + 1s TTL MUST fail closed on PaymentMandate!
+    cart.expires_at_unix = 1_700_000_100 + 3_600;
+    let ch = cart.sign_dual(&actors.merchant, &actors.buyer)?;
+    payment.checkout_hash_sha256 = ch;
+    payment.transaction_id = cart.transaction_id()?;
+    payment.issued_at_unix = 1_700_000_000;
+    payment.expires_at_unix = 1_700_000_000 + MAX_MANDATE_TTL_SECS + 1;
+    payment.sign_with(&actors.buyer)?;
+    assert!(
+        payment
+            .verify_against_cart(&cart, &actors.buyer.verifying_key_bytes(), 1_700_000_100)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_32_enforces_tax_corridor_recurring_hitl_and_extended_camel_provenance_pin()
+-> Result<(), WebMcpGateError> {
+    let mut actors = setup_actors(true, 50_000)?;
+    // Tax corridor: 5.00%..=10.00% (`500..=1_000` bps).
+    actors.sales_policy.tax_corridor = Some(CartTaxCorridorPolicy::new(500, 1_000)?);
+    let mut ledger = IdempotencyLedger::new();
+    let now_unix = 1_700_000_100_u64;
+
+    // 1. Drip-pricing tax inflation (25% tax = 2_500 on 10_000 subtotal) MUST fail closed!
+    let (i1, mut c1, mut p1, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 10_500,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-32-drip",
+            idem_key: "idem-rt2-32-drip",
+        },
+    )?;
+    c1.tax_minor = 2_500; // 25% of 10_000 taxable subtotal
+    c1.total_amount_minor = 12_500;
+    let ch1 = c1.sign_dual(&actors.merchant, &actors.buyer)?;
+    p1.checkout_hash_sha256 = ch1;
+    p1.transaction_id = c1.transaction_id()?;
+    p1.payment_amount_minor = 12_500;
+    p1.sign_with(&actors.buyer)?;
+    assert!(
+        verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i1,
+                cart: &c1,
+                payment: &p1,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )
+        .is_err()
+    );
+
+    // 2. Valid 8% tax (`800` on `10_000` taxable subtotal) + recurring cadence MUST force PauseForHitl!
+    c1.tax_minor = 800;
+    c1.total_amount_minor = 10_800;
+    let ch_valid = c1.sign_dual(&actors.merchant, &actors.buyer)?;
+    p1.checkout_hash_sha256 = ch_valid;
+    p1.transaction_id = c1.transaction_id()?;
+    p1.payment_amount_minor = 10_800;
+    p1.sign_with(&actors.buyer)?;
+
+    let base_prov = ProvenanceRecord::seal(
+        "prov-rt2-32",
+        CanonicalOrigin::parse("https://seller.example.com")?,
+        "sales.quote.configure",
+        &c1.quote_id,
+        "SKU-ENT-SEAT",
+        10_500,
+        CurrencySpec::from_code(CurrencyCode::USD),
+        1,
+    )?;
+    let recurring_cadence = CartBillingCadence {
+        is_recurring: true,
+        auto_renew: true,
+        billing_interval_days: Some(30),
+    };
+    let ext_prov = ExtendedQuoteProvenancePin::seal(
+        base_prov.clone(),
+        800,
+        500,
+        10_800,
+        recurring_cadence,
+    )?;
+
+    // Extended provenance mismatch (pinned one-time vs observed recurring) MUST fail closed!
+    let one_time_prov = ExtendedQuoteProvenancePin::seal(
+        base_prov,
+        800,
+        500,
+        10_800,
+        CartBillingCadence {
+            is_recurring: false,
+            auto_renew: false,
+            billing_interval_days: None,
+        },
+    )?;
+    assert!(
+        verify_ap2_checkout_gate_with_cadence(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i1,
+                cart: &c1,
+                payment: &p1,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix,
+                previous_receipt_hash: None,
+            },
+            &Ap2CheckoutSecurityContext::new(),
+            recurring_cadence,
+            Some(&one_time_prov),
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            None,
+            &actors.gate,
+        )
+        .is_err()
+    );
+
+    // Matching recurring extended provenance escalates to `PauseForHitl` (never autonomous HNP)!
+    let (recurring_out, _) = verify_ap2_checkout_gate_with_cadence(
+        &Ap2CheckoutGateInput {
+            caller_id: "buyer_sales_agent",
+            caller_company_id: "tenant_acme_corp",
+            tool_name: "complete_checkout",
+            expected_state_version: 1,
+            ucp_security_locked: true,
+            intent: &i1,
+            cart: &c1,
+            payment: &p1,
+            hitl_ticket: None,
+            extra_arguments: None,
+            now_unix,
+            previous_receipt_hash: None,
+        },
+        &Ap2CheckoutSecurityContext::new(),
+        recurring_cadence,
+        Some(&ext_prov),
+        &actors.webmcp_policy,
+        &actors.sales_policy,
+        &mut ledger,
+        None,
+        &actors.gate,
+    )?;
+    assert!(matches!(
+        recurring_out,
+        SalesGateOutcome::PauseForHitl { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn rt2_48_rt2_50_hardens_sd_jwt_128bit_salt_extra_args_caip19_x402_receipt_and_confusable_merchants()
+-> Result<(), WebMcpGateError> {
+    // 1. SD-JWT-VC brute-forceable short salts rejected; 128-bit (>= 22 base64url) accepted.
+    assert!(SdJwtDisclosure::new_max_amount("short8ch", 10_000).is_err());
+    assert!(SdJwtDisclosure::new_max_amount_128bit("only_20_chars_long01", 10_000).is_err());
+    assert!(SdJwtDisclosure::new_max_amount_128bit("not valid base64url!!!", 10_000).is_err());
+    let strong_disc = SdJwtDisclosure::new_max_amount_128bit(
+        crate::attestation::base64url_encode(&[0x24_u8; 16]),
+        50_000,
+    )?;
+    strong_disc.validate_128bit()?;
+
+    // 2. CAIP-19 asset validation & CAIP-2 network matching.
+    assert!(
+        validate_caip19_matches_caip2(
+            "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bdA02913",
+            "eip155:8453",
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_caip19_matches_caip2(
+            "eip155:1/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bdA02913",
+            "eip155:8453",
+        )
+        .is_err()
+    );
+    assert!(validate_caip19_asset_id("eip155:8453").is_err());
+    assert!(validate_caip19_asset_id("eip155:8453/ERC20:0x123").is_err());
+
+    // 3. X402Challenge > 3_600s TTL rejected, and X402SettlementReceipt binds payee_address + checkout_hash.
+    let payer = Ed25519Identity::from_secret_bytes("vk:ed25519:rt248-payer", [0x41_u8; 32]);
+    let merchant = Ed25519Identity::from_secret_bytes("vk:ed25519:rt248-merch", [0x42_u8; 32]);
+    let now = 1_700_000_000_u64;
+    let long_chal = X402Challenge {
+        version: X402ProtocolVersion::V2,
+        challenge_id: "chal-long".to_string(),
+        resource_uri: "https://seller.example.com/a2a/v1".to_string(),
+        payee_address: "0xaaaa000011112222333344445555666677778888".to_string(),
+        amount_minor: 100_000,
+        asset_symbol: "USDC".to_string(),
+        caip2_network: "eip155:8453".to_string(),
+        checkout_hash_sha256: Some("e".repeat(64)),
+        expires_at_unix: now + MAX_X402_CHALLENGE_TTL_SECS + 1,
+        nonce: "nonce-long".to_string(),
+    };
+    assert!(long_chal.validate(now).is_err());
+
+    let mut ok_chal = long_chal;
+    ok_chal.expires_at_unix = now + 900;
+    let proof =
+        X402PaymentProof::sign_for_challenge(&ok_chal, "buyer_x402", now, now + 600, &payer)?;
+    let receipt = X402SettlementReceipt::seal_and_sign(
+        &proof,
+        &ok_chal,
+        &payer.verifying_key_bytes(),
+        "0xtx_rt248",
+        now + 10,
+        &merchant,
+    )?;
+    receipt.verify_against_challenge(&ok_chal, &merchant.verifying_key_bytes())?;
+    let mut wrong_payee_chal = ok_chal;
+    wrong_payee_chal.payee_address = "0xbbbb000011112222333344445555666677778888".to_string();
+    assert!(
+        receipt
+            .verify_against_challenge(&wrong_payee_chal, &merchant.verifying_key_bytes())
+            .is_err()
+    );
+
+    // 4. Reject caller-injected security context keys inside `extra_arguments` (`RT2-48`).
+    let mut actors = setup_actors(true, 50_000)?;
+    let mut ledger = IdempotencyLedger::new();
+    let (i1, c1, p1, _) = build_signed_triplet(
+        &actors,
+        &TripletSpec {
+            human_present: false,
+            max_intent_minor: 50_000,
+            unit_price_minor: 5_000,
+            quantity: 1,
+            state_version: 1,
+            nonce: "nonce-rt2-48-extra",
+            idem_key: "idem-rt2-48-extra",
+        },
+    )?;
+    let poisoned_extra = json!({
+        "sdDisclosures": [strong_disc],
+    });
+    assert!(
+        verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i1,
+                cart: &c1,
+                payment: &p1,
+                hitl_ticket: None,
+                extra_arguments: Some(&poisoned_extra),
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )
+        .is_err()
+    );
+
+    // 5. ASCII visual confusable merchant registration collision (`acrne-corp` vs `acme-corp`, `RT2-50`).
+    let m1 = Ed25519Identity::from_secret_bytes("vk:ed25519:m-acme", [0x51_u8; 32]);
+    let m2 = Ed25519Identity::from_secret_bytes("vk:ed25519:m-acrne", [0x52_u8; 32]);
+    let origin = CanonicalOrigin::parse("https://acme.example.com")?;
+    actors.sales_policy.register_merchant_key_record_checked(MerchantKeyRecord {
+        kid: m1.kid().to_string(),
+        verifying_key: m1.verifying_key_bytes(),
+        merchant_id: PrincipalId::parse("acme-corp")?,
+        allowed_origins: BTreeSet::from([origin.clone()]),
+    })?;
+    assert!(
+        actors
+            .sales_policy
+            .register_merchant_key_record_checked(MerchantKeyRecord {
+                kid: m2.kid().to_string(),
+                verifying_key: m2.verifying_key_bytes(),
+                merchant_id: PrincipalId::parse("acrne-corp")?,
+                allowed_origins: BTreeSet::from([origin]),
+            })
+            .is_err()
+    );
     Ok(())
 }

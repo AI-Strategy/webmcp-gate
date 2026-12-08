@@ -65,6 +65,7 @@
 use serde_json::Value;
 
 pub use crate::a2a::{MidChainFailureTaint, validate_external_https_url};
+pub use crate::attestation::WebAuthnPasskeyRecord;
 use crate::error::WebMcpGateError;
 use crate::types::{CanonicalHex64, CurrencySpec};
 use crate::verified_kernel::tokenize_tool_identifier;
@@ -110,6 +111,15 @@ pub const MAX_X402_REPLAY_ENTRIES: usize = 16_384;
 
 /// Maximum tolerated forward clock skew (`30` seconds) on `issued_at_unix` claims (`RT-36`).
 pub const MAX_X402_CLOCK_SKEW_SECS: u64 = 30;
+
+/// Strict maximum TTL (`24` hours = `86_400` seconds) for AP2 Intent/Cart/Payment mandates (`RT2-28`).
+pub const MAX_MANDATE_TTL_SECS: u64 = 86_400;
+
+/// Strict maximum TTL (`1` hour = `3_600` seconds) for `X402Challenge` and `X402PaymentProof` (`RT2-48`).
+pub const MAX_X402_CHALLENGE_TTL_SECS: u64 = 3_600;
+
+/// Minimum base64url character count for 128-bit `SD-JWT-VC` disclosure salts (`ceil(16 * 4 / 3) = 22`, `RT2-48`).
+pub const MIN_SD_JWT_SALT_128BIT_B64URL_LEN: usize = 22;
 
 /// Maximum byte length of a printable non-whitespace ASCII idempotency/nonce token (`RT-37`).
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
