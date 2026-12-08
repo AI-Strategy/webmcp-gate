@@ -11,6 +11,7 @@ All project documentation is organized under `docs/` by domain. Standard GitHub 
 - **[`ARCHITECTURE_v1.0.md`](./architecture/ARCHITECTURE_v1.0.md)** — Historical `v0.1.0` baseline architecture.
 
 ## 2. Security Audits & Hardening ([`docs/security/`](./security))
+- **[`OWASP_GENAI_COVERAGE_AND_PLAN_v0.5.0.md`](./security/OWASP_GENAI_COVERAGE_AND_PLAN_v0.5.0.md)** — OWASP GenAI 2026 (`LLM01`–`LLM10` & `ASI01`–`ASI10`) coverage matrix and `OWASP-01`–`OWASP-05` hardening implementation (`19/19` applicable controls STRONG).
 - **[`POST_REMEDIATION_AUDIT_v0.4.0.md`](./security/POST_REMEDIATION_AUDIT_v0.4.0.md)** — Independent 5-axis post-remediation security audit and `v0.4.0` release sign-off (`49/49` findings closed, `12/12` SOTA upgrades wired, `8/8` RC runtime gaps remediated).
 - **[`REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)** — 49-finding remediation blueprint and 12 net-new 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12`).
 - **[`RED_TEAM_AUDIT_v0.3.0.md`](./security/RED_TEAM_AUDIT_v0.3.0.md)** — Pre-remediation 5-track adversarial red-team audit report (`RT-01`–`RT-49`) and 5 cross-module attack chains.
@@ -30,6 +31,7 @@ All project documentation is organized under `docs/` by domain. Standard GitHub 
 - **[`LEAN4_VERIFICATION_GUIDE.md`](./guides/LEAN4_VERIFICATION_GUIDE.md)** — Lean 4, Charon/Aeneas, and Kani formal verification guide.
 
 ## 5. Configuration & Intake Forms ([`docs/forms/`](./forms))
+- **[`OWASP_SECURITY_SETTINGS_FORM.md`](./forms/OWASP_SECURITY_SETTINGS_FORM.md)** — Editable Markdown default settings page for OWASP GenAI guards (`rate_limit`, `circuit_breaker`, `rogue_watchdog`, `WYSIWYS`, `tainted_memory`, `calibration`).
 - **[`AGENT_CONFIG_FORM.md`](./forms/AGENT_CONFIG_FORM.md)** — Sales Agent configuration form.
 - **[`CLIENT_SALES_RULES_FORM.md`](./forms/CLIENT_SALES_RULES_FORM.md)** — Editable client sales governance intake form.
 - **[`GEMINI_DECISION_RULES_FORM.md`](./forms/GEMINI_DECISION_RULES_FORM.md)** — Google `gemini-decision-1` (`noul` / `choice` / `score`) confidence-band configuration form.

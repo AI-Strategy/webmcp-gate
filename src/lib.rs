@@ -27,6 +27,7 @@ pub mod jcs;
 pub mod lean_cosigner;
 #[cfg(feature = "negotiation")]
 pub mod negotiation;
+pub mod owasp_guard;
 pub mod policy;
 #[cfg(feature = "producer")]
 pub mod producer;
