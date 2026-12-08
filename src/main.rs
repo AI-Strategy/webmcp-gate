@@ -72,8 +72,8 @@ use webmcp_gate::negotiation::{
     PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger,
 };
 use webmcp_gate::owasp_guard::{
-    CallerRateLimiter, OwaspGuardSettings, RogueAgentWatchdog, SecurityCircuitBreaker,
-    SecurityViolationKind,
+    CallerRateLimiter, CircuitState, OwaspGuardSettings, RogueAgentWatchdog,
+    SecurityCircuitBreaker, SecurityViolationKind,
 };
 use webmcp_gate::policy::{
     PinnedToolRegistry, ProjectedWebMcpTool, ToolSearchDetailLevel, WebMcpCapabilityToken,
@@ -3383,17 +3383,48 @@ fn dispatch_mcp_tool(
                     _ => None,
                 };
                 if let Some(kind) = security_kind {
-                    let _ = session.owasp_circuit_breaker.record_security_failure(
+                    let caller_str = owasp_caller_id
+                        .as_ref()
+                        .map_or("anonymous-mcp-caller", CanonicalCallerId::as_str);
+                    if let Ok(CircuitState::Open {
+                        opened_at_unix,
+                        reason,
+                    }) = session.owasp_circuit_breaker.record_security_failure(
                         owasp_scope,
                         owasp_now_unix,
                         err.to_string(),
-                    );
-                    if let Some(ref caller_id) = owasp_caller_id {
-                        let _ = session.owasp_rogue_watchdog.record_violation(
-                            caller_id,
-                            tool_name,
-                            kind,
+                    ) {
+                        let _ = session.worm_log.append_json_and_sign(
+                            "owasp.circuit_breaker.opened",
+                            caller_str,
+                            owasp_scope,
+                            Some(tool_name),
+                            policy.read_only_only_mvp,
+                            false,
+                            &json!({
+                                "scope": owasp_scope,
+                                "opened_at_unix": opened_at_unix,
+                                "reason": reason,
+                            }),
                             owasp_now_unix,
+                            &session.gate_signer,
+                        );
+                    }
+                    if let Some(ref caller_id) = owasp_caller_id
+                        && let Ok(Some(quarantine_ev)) = session
+                            .owasp_rogue_watchdog
+                            .record_violation(caller_id, tool_name, kind, owasp_now_unix)
+                    {
+                        let _ = session.worm_log.append_json_and_sign(
+                            "owasp.rogue_watchdog.quarantined",
+                            caller_id.as_str(),
+                            owasp_scope,
+                            Some(tool_name),
+                            policy.read_only_only_mvp,
+                            false,
+                            &quarantine_ev,
+                            owasp_now_unix,
+                            &session.gate_signer,
                         );
                     }
                 }

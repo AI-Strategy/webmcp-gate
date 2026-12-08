@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use webmcp_gate::error::WebMcpGateError;
@@ -336,5 +338,135 @@ fn rt_owasp02_to_10_redteam_hardening_regressions() -> Result<(), Box<dyn std::e
     // RT-OWASP-10: CI formal-assurance workflow must NOT ignore OWASP_SECURITY_SETTINGS_FORM.md.
     let ci_yaml = fs::read_to_string(".github/workflows/formal-assurance.yml")?;
     assert!(ci_yaml.contains("!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md"));
+
+    // OWASP-02: WYSIWYS MCP 2025-11-25 elicitation/create payload carries plain prompt & const digest.
+    let summary = WysiwysHitlSummary::new(
+        "merchant-acme",
+        "SKU-SERVER-1",
+        3,
+        450_000,
+        "USD",
+        "stripe_ap2",
+        500,
+        vec!["above_hnp_ceiling".to_string()],
+    )?;
+    let elicitation = summary.to_mcp_elicitation_create_request("elicit-1")?;
+    assert_eq!(elicitation["method"], "elicitation/create");
+    assert_eq!(
+        elicitation["params"]["requestedSchema"]["properties"]["bindingDigestBlake3"]["const"],
+        summary.canonical_digest_hex()?
+    );
+    Ok(())
+}
+
+#[test]
+fn live_mcp_subprocess_enforces_owasp_rate_limit_from_markdown_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let settings_path =
+        std::env::temp_dir().join(format!("webmcp_owasp_e2e_{}.md", std::process::id()));
+    fs::write(
+        &settings_path,
+        "```yaml\nrate_limit_max_calls_per_window: 2\nrate_limit_window_secs: 60\n```\n",
+    )?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_webmcp-gate"))
+        .arg("mcp")
+        .env("WEBMCP_GATE_OWASP_SETTINGS_MD", &settings_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let mut stdin = child.stdin.take().ok_or("failed to open child stdin")?;
+    let stdout = child.stdout.take().ok_or("failed to open child stdout")?;
+    let mut reader = BufReader::new(stdout);
+
+    let send = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                req: serde_json::Value|
+     -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let line = serde_json::to_string(&req)?;
+        writeln!(stdin, "{line}")?;
+        stdin.flush()?;
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line)?;
+        Ok(serde_json::from_str(&resp_line)?)
+    };
+
+    // 1. Initialize MCP session
+    let init = send(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "owasp-e2e", "version": "1.0" } }
+        }),
+    )?;
+    assert!(init.get("result").is_some());
+
+    // 2. First 2 tool calls succeed under rate_limit_max_calls_per_window = 2
+    for id in [2, 3] {
+        let resp = send(
+            &mut stdin,
+            &mut reader,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "webmcp_search_tools",
+                    "arguments": { "caller_id": "owasp-live-agent", "query": "" }
+                }
+            }),
+        )?;
+        assert_eq!(
+            resp.pointer("/result/isError"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    // 3. Third tool call in same window MUST fail closed with RateLimitExceeded!
+    let blocked = send(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "webmcp_search_tools",
+                "arguments": { "caller_id": "owasp-live-agent", "query": "" }
+            }
+        }),
+    )?;
+    let blocked_str = blocked.to_string();
+    assert!(
+        blocked_str.contains("RateLimitExceeded"),
+        "expected RateLimitExceeded on 3rd call, got: {blocked_str}"
+    );
+
+    drop(stdin);
+    let _ = child.wait()?;
+    Ok(())
+}
+
+/// Opt-in live Google AI Studio smoke test (`gemini-decision-1` on `v1beta/decisions`).
+///
+/// Strictly reads `GEMINI_API_KEY` from the host environment at runtime (zero keys in source/repo).
+/// Run manually with:
+/// `cargo test --features gemini-decisions --test owasp_genai_hardening live_gemini_decision_1_smoke_test -- --ignored`
+#[cfg(feature = "gemini-decisions")]
+#[test]
+#[ignore = "Opt-in live Google AI Studio smoke test; reads GEMINI_API_KEY from environment only"]
+fn live_gemini_decision_1_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
+    let http = webmcp_gate::gemini_decision::GeminiDecisionsHttpTransport::from_env()?;
+    let budgeted = BudgetedGeminiDecisionTransport::new(http, 2);
+    let classifier = GeminiDecisionClassifier::new(budgeted).with_timeout(Duration::from_secs(5));
+    let assessment =
+        classifier.try_assess_text("Proposing 10 units at Net-30 standard commercial terms.")?;
+    assert!(assessment.reservation_leak_prob_bps <= 10_000);
+    assert!(assessment.injection_risk_prob_bps <= 10_000);
     Ok(())
 }

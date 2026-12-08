@@ -721,6 +721,41 @@ impl WysiwysHitlSummary {
         }
         Ok(())
     }
+
+    /// Builds a normative MCP `2025-11-25` `elicitation/create` JSON-RPC 2.0 request carrying
+    /// strictly the gate-authored WYSIWYS plain-text summary (zero LLM prose) and binding the
+    /// human confirmation schema to `bindingDigestBlake3` (`OWASP-02` / `ASI09`).
+    pub fn to_mcp_elicitation_create_request(
+        &self,
+        request_id: &str,
+    ) -> Result<serde_json::Value, WebMcpGateError> {
+        let prompt = self.render_plain_prompt()?;
+        let digest = self.canonical_digest_hex()?;
+        Ok(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "elicitation/create",
+            "params": {
+                "message": prompt,
+                "requestedSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["approved", "bindingDigestBlake3"],
+                    "properties": {
+                        "approved": {
+                            "type": "boolean",
+                            "description": "Explicit human approval of the exact WYSIWYS terms shown above."
+                        },
+                        "bindingDigestBlake3": {
+                            "type": "string",
+                            "const": digest,
+                            "description": "Canonical BLAKE3 digest binding this approval to the exact WYSIWYS summary."
+                        }
+                    }
+                }
+            }
+        }))
+    }
 }
 
 // ============================================================================
@@ -1084,11 +1119,13 @@ mod tests {
 
     #[test]
     fn owasp01_rate_limiter_budget_and_circuit_breaker_fail_closed() {
-        let mut settings = OwaspGuardSettings::default();
-        settings.rate_limit_max_calls_per_window = 2;
-        settings.rate_limit_window_secs = 60;
-        settings.circuit_breaker_consecutive_failures = 2;
-        settings.gemini_decision_max_calls_per_session = 2;
+        let settings = OwaspGuardSettings {
+            rate_limit_max_calls_per_window: 2,
+            rate_limit_window_secs: 60,
+            circuit_breaker_consecutive_failures: 2,
+            gemini_decision_max_calls_per_session: 2,
+            ..Default::default()
+        };
 
         let caller = CanonicalCallerId::parse("agent-alpha");
         assert!(caller.is_ok());
@@ -1170,8 +1207,10 @@ mod tests {
 
     #[test]
     fn owasp03_rogue_agent_watchdog_auto_quarantines_cross_tool_probing() {
-        let mut settings = OwaspGuardSettings::default();
-        settings.rogue_watchdog_violation_threshold = 5;
+        let settings = OwaspGuardSettings {
+            rogue_watchdog_violation_threshold: 5,
+            ..Default::default()
+        };
         let mut watchdog = RogueAgentWatchdog::from_settings(&settings);
         let caller = CanonicalCallerId::parse("drifted-agent");
         assert!(caller.is_ok());
