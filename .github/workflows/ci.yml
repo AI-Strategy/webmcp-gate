@@ -1,0 +1,78 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-plugin-matrix:
+    name: Build, Test & CLI Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across all targets (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit, integration, E2E & security regression tests
+        run: cargo test --all-targets
+
+      - name: Validate Antigravity plugin JSON & descriptor-pinned Node launcher
+        shell: bash
+        run: |
+          node --check plugin/scripts/webmcp-gate-launcher.mjs
+          node -e '
+            const fs = require("node:fs");
+            for (const f of [
+              "plugin/plugin.json",
+              "plugin/mcp_config.json",
+              "plugin/bin/webmcp-gate-manifest.json"
+            ]) {
+              JSON.parse(fs.readFileSync(f, "utf8"));
+              console.log("Valid JSON:", f);
+            }
+          '
+
+      - name: Build release binary & run deterministic CLI smoke gates
+        shell: bash
+        run: |
+          cargo build --release
+          BIN="target/release/webmcp-gate"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            BIN="target/release/webmcp-gate.exe"
+          fi
+          "$BIN" doctor
+          "$BIN" lint
+          "$BIN" eval
+          "$BIN" agent-card > /dev/null
+          "$BIN" simulate all > /dev/null

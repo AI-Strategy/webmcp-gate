@@ -1,0 +1,158 @@
+name: Release Binaries & Manifest
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-binaries:
+    name: Build (${{ matrix.target_key }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            target_key: linux-x64
+            bin_name: webmcp-gate
+            ext: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            target_key: darwin-arm64
+            bin_name: webmcp-gate
+            ext: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            target_key: darwin-x64
+            bin_name: webmcp-gate
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            target_key: win32-x64
+            bin_name: webmcp-gate.exe
+            ext: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage binary, archive & per-target metadata
+        shell: bash
+        run: |
+          mkdir -p dist
+          SRC="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          cp "$SRC" "dist/${{ matrix.bin_name }}"
+
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Force -Path 'dist/${{ matrix.bin_name }}','LICENSE','NOTICE','README.md' -DestinationPath 'dist/webmcp-gate-${{ matrix.target_key }}.zip'"
+          else
+            tar -czf "dist/webmcp-gate-${{ matrix.target_key }}.tar.gz" -C dist "${{ matrix.bin_name }}" -C .. LICENSE NOTICE README.md
+          fi
+
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const buf = fs.readFileSync("dist/${{ matrix.bin_name }}");
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+            fs.writeFileSync(
+              "dist/meta-${{ matrix.target_key }}.json",
+              JSON.stringify({
+                targetKey: "${{ matrix.target_key }}",
+                binary: "${{ matrix.bin_name }}",
+                sha256,
+                sizeBytes: buf.length
+              }, null, 2) + "\n"
+            );
+          '
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_key }}
+          path: |
+            dist/webmcp-gate-${{ matrix.target_key }}.${{ matrix.ext }}
+            dist/meta-${{ matrix.target_key }}.json
+          if-no-files-found: error
+
+  publish-release:
+    name: Assemble Manifest & Publish GitHub Release
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate webmcp-gate-manifest.json and SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp artifacts/webmcp-gate-* release-assets/
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const manifest = JSON.parse(
+              fs.readFileSync("plugin/bin/webmcp-gate-manifest.json", "utf8")
+            );
+            const tag = (process.env.GITHUB_REF_NAME || "").replace(/^v/, "");
+            if (tag) manifest.packageVersion = tag;
+            for (const f of fs.readdirSync("artifacts")) {
+              if (!f.startsWith("meta-") || !f.endsWith(".json")) continue;
+              const meta = JSON.parse(fs.readFileSync(path.join("artifacts", f), "utf8"));
+              manifest.targets[meta.targetKey] = {
+                binary: meta.binary,
+                sha256: meta.sha256,
+                sizeBytes: meta.sizeBytes
+              };
+            }
+            fs.writeFileSync(
+              "release-assets/webmcp-gate-manifest.json",
+              JSON.stringify(manifest, null, 2) + "\n"
+            );
+          '
+
+          (cd release-assets && sha256sum webmcp-gate-*.tar.gz webmcp-gate-*.zip webmcp-gate-manifest.json > SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/webmcp-gate-*.tar.gz
+            release-assets/webmcp-gate-*.zip
+            release-assets/webmcp-gate-manifest.json
+            release-assets/SHA256SUMS.txt

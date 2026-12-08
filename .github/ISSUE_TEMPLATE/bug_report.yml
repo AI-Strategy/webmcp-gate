@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a non-security defect in webmcp-gate, the MCP server, Lean 4 proofs, or the Antigravity plugin
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Reporting a security vulnerability?** Please stop and use [GitHub Private Vulnerability Reporting](https://github.com/AI-Strategy/webmcp-gate/security/advisories/new) instead of opening a public issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Chrome WebMCP Consumer / Loopback CDP
+        - Chrome WebMCP Seller Producer
+        - AST Sanitizer / Spotlighting / Safe YAML
+        - MCP Server / SEP-2640 Skills
+        - Google A2A v1.0 / DPoP / UCP / AP2 / x402
+        - Behavioral-DP Negotiation Arbiter
+        - KYA / ERC-8004 Dinic Max-Flow Reputation
+        - Verified Security Kernel / Lean 4 Proofs / Kani
+        - Antigravity Plugin / Descriptor-Pinned Launcher
+        - Documentation / CI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of what happened and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Commands, JSON inputs, or test snippet (never include real API keys, PANs, private keys, or PII).
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust version, Node version, and Chrome version (if applicable).
+      placeholder: "e.g. macOS 15, rustc 1.100.1, node v22.x, Chrome 160"
+    validations:
+      required: true

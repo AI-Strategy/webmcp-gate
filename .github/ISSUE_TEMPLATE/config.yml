@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/AI-Strategy/webmcp-gate/security/advisories/new
+    about: Please report security bugs privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Antigravity Plugin Setup Guide
+    url: https://github.com/AI-Strategy/webmcp-gate/blob/main/plugin/README.md
+    about: Step-by-step instructions for installing and pinning the webmcp-gate Antigravity plugin.

@@ -1,5 +1,10 @@
 # `webmcp-gate` (`v0.4.0`) — Zero-Trust Chrome WebMCP Bridge, Verified Security Kernel, Progressive MCP Skills Server, Google A2A v1.0 / UCP / AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
 
+[![Formal Assurance](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml)
+[![Cross-Platform CI](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-green.svg)](./SECURITY.md)
+
 `webmcp-gate` is a pure-Rust standalone crate and cross-project MCP plugin (`https://github.com/AI-Strategy/webmcp-gate`) that bridges **Chrome 149–162 `document.modelContext` (WebMCP)** consumer/producer surfaces with **Anthropic `SEP-2640` MCP Skills**, **epoch-bound progressive tool disclosure + isolated-world rug-pull pinning**, a **Google A2A v1.0 + UCP (`UCP-E-000006`) + FIDO AP2 v0.2 + `x402` v1/v2 cryptographic sales gate**, a **Server-Sealed Behavioral-DP Two-Brain Negotiation Arbiter**, a **KYA / ERC-8004 Dinic Max-Flow Receipt-Backed Reputation Engine**, and a **252-theorem Lean 4 Verified Security Kernel**.
 
 - **Two-Stage Complete-Mediation Reference Monitor (`SOTA-01`):** Every side-effecting transition (live CDP execution, output spotlighting, A2A task completion, AP2 settlement sealing, stateful negotiation signing, split-key bilateral deal compilation, and reputation ledger mutation) requires an unforgeable compile-time capability witness (`verified_kernel::capabilities::*`) minted solely inside [`src/verified_kernel.rs`](./src/verified_kernel.rs).
@@ -191,6 +196,12 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 - **[`docs/ARCHITECTURE_v2.0.md`](./docs/ARCHITECTURE_v2.0.md)**, **[`docs/TEST_LOG_v2.0.md`](./docs/TEST_LOG_v2.0.md)**, **[`docs/A2A_COMMERCE_INTEGRATION_REPORT.md`](./docs/A2A_COMMERCE_INTEGRATION_REPORT.md)**, **[`docs/security/WEBMCP_COMPLIANCE_AUDIT.md`](./docs/security/WEBMCP_COMPLIANCE_AUDIT.md)**, and **[`docs/ARCHITECTURE_v1.0.md`](./docs/ARCHITECTURE_v1.0.md)** — Historical `v0.1.0`–`v0.2.0` architecture and protocol compliance records.
 
 ---
+
+## Security, Contributing & Changelog
+
+- **Security Policy & Private Vulnerability Reporting:** See [`SECURITY.md`](./SECURITY.md) (do not report vulnerabilities in public issues).
+- **Contributing Guidelines:** See [`CONTRIBUTING.md`](./CONTRIBUTING.md) (`#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`, checked integer math, Apache-2.0 Section 5).
+- **Release History:** See [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## Authors
 

@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new capability, protocol integration, or formal-assurance improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow, protocol requirement, or security boundary are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the expected CLI, MCP tool, Rust API, or plugin behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & Zero-Trust Considerations
+      description: How does this preserve fail-closed defaults, zero unsafe/panic, checked integer math, and complete mediation?
+    validations:
+      required: false
