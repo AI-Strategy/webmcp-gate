@@ -1,11 +1,11 @@
 # `webmcp-gate` Architecture, Decision Rationale & Formal Assurance Guide (`v4.0`)
 
-- **Document Version:** `v4.0` (targeting crate `webmcp-gate v0.4.0`, commit `9667cc7`)
+- **Document Version:** `v4.0` (targeting crate `webmcp-gate v0.4.0`)
 - **Date:** `2026-12-08`
 - **Standalone Repository:** `https://github.com/AI-Strategy/webmcp-gate` (Edition `2024`, MSRV `1.100`, `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`)
 - **Direct Dependency Footprint:** **12 direct pure-Rust crates** (`base64`, `blake3` `[pure, std]`, `ed25519-dalek` `[fast, std, zeroize]`, `getrandom`, `hex`, `serde`, `serde_json` `[float_roundtrip]`, `sha2`, `thiserror`, `unicode-normalization`, `unicode-security`, `zeroize`) + dev-only `proptest` — zero `tokio`, zero `rustls`/OpenSSL, zero C/ASM build scripts, zero `serde_yaml`, zero floats in financial, governance, or reputation scoring paths.
 - **Formal Verification & Differential Assurance:** [`proofs/`](../proofs/README.md) (**252 zero-`sorry` Lean 4 theorems** on `leanprover/lean4:v4.20.0`, pure `Init` stdlib, zero Mathlib, zero custom axioms) + **10,500+ `proptest` JSONL differential oracle vectors** ([`tests/lean_differential_oracle.rs`](../tests/lean_differential_oracle.rs)) + **8 `#[cfg(kani)]` bit-precise CBMC harnesses** ([`src/verified_kernel.rs`](../src/verified_kernel.rs)).
-- **Security Audit & Verification Ledger:** Closes **49/49** canonical red-team findings (`RT-01`–`RT-49` from [`docs/RED_TEAM_AUDIT_v0.3.0.md`](./RED_TEAM_AUDIT_v0.3.0.md)) and enforces **12/12** 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12` from [`docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)), verified by **293/293 passing Cargo tests** across 10 targets in [`docs/TEST_LOG_v4.0.md`](./TEST_LOG_v4.0.md).
+- **Security Audit & Verification Ledger:** Closes **49/49** canonical red-team findings (`RT-01`–`RT-49` from [`docs/RED_TEAM_AUDIT_v0.3.0.md`](./RED_TEAM_AUDIT_v0.3.0.md)) and enforces **12/12** 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12` from [`docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)), verified by **299/299 passing Cargo tests** across 10 targets (`55/55` in `security_regression_v040`) in [`docs/TEST_LOG_v4.0.md`](./TEST_LOG_v4.0.md).
 - **Extends & Supersedes:** [`docs/ARCHITECTURE_v3.0.md`](./ARCHITECTURE_v3.0.md) (`ADR-11`–`ADR-15`), [`docs/ARCHITECTURE_v2.0.md`](./ARCHITECTURE_v2.0.md) (`ADR-01`–`ADR-10`), and [`docs/ARCHITECTURE_v1.0.md`](./ARCHITECTURE_v1.0.md).
 
 ---
@@ -144,11 +144,11 @@ flowchart TD
 | [`proofs/WebMcpKernel/OracleMain.lean`](../proofs/WebMcpKernel/OracleMain.lean) + [`proofs/WebMcpKernel.lean`](../proofs/WebMcpKernel.lean) + [`proofs/lakefile.lean`](../proofs/lakefile.lean) | `1,170` | *(exe)* | Lake package (`warningAsError=true`, `autoImplicit=false`) and `webmcp-spec-oracle --batch-jsonl` executable with pure FIPS 180-4 SHA-256 `decision_digest_hex` commitments across all 7 request domains (`health`, `types_probe`, `tool_guard`, `sanitizer`, `mandate_a2a`, `negotiation`, `reputation`). |
 | [`scripts/verify_zero_axioms.py`](../scripts/verify_zero_axioms.py) | `479` | *(gate)* | Lexical banned-token scanner (`sorry`, `sorryAx`, `admit`, `axiom`, `partial`, `unsafe`, `native_decide`) + fresh `lean --stdin` `#print axioms` auditor across all `252` exported theorems. |
 
-### 3.3 Integration & Differential Test Suites (`tests/*.rs` — 8 Suites, `18,418` Lines)
+### 3.3 Integration & Differential Test Suites (`tests/*.rs` — 8 Suites, `19,622` Lines)
 
 | Test Target | Lines | Tests | Verification Focus |
 | :--- | ---: | ---: | :--- |
-| [`tests/security_regression_v040.rs`](../tests/security_regression_v040.rs) *(new)* | `7,480` | `49` | Dedicated negative-path exploit regression suite (`rt01_...` through `rt49_...`) exercising live crate APIs, stdio MCP subprocesses, Node launcher subprocesses, and RFC 6455 loopback CDP sockets (`RT-01`–`RT-49`). |
+| [`tests/security_regression_v040.rs`](../tests/security_regression_v040.rs) *(new)* | `8,670` | `55` | Dedicated negative-path exploit & post-audit runtime wiring regression suite (`rt01_...` through `rt49_...` + `gap1_...` through `gap6_...`) exercising live crate APIs, stdio MCP subprocesses, Node launcher subprocesses, live `LeanSpecSidecar`, and RFC 6455 loopback CDP sockets (`RT-01`–`RT-49`, `SOTA-01`–`SOTA-09`). |
 | [`tests/lean_differential_oracle.rs`](../tests/lean_differential_oracle.rs) *(new)* | `1,341` | `4` | **10,500+ randomized & boundary `proptest` JSONL vectors** verifying 100% bit-for-bit parity against `webmcp-spec-oracle --batch-jsonl`, plus SHA-256 sidecar co-evaluation and RFC 7493 I-JSON differential checks (`SOTA-01`, `SOTA-05`). |
 | [`tests/a2a_stress_simulation_matrix.rs`](../tests/a2a_stress_simulation_matrix.rs) | `2,950` | `1` | 32-scenario A2A purchase, negotiation, mid-chain failure, payment failure, security breach, and Sybil matrix using production `evaluate_system1_one_way_ratchet` (`RT-49`). |
 | [`tests/mcp_protocol_e2e.rs`](../tests/mcp_protocol_e2e.rs) | `2,104` | `4` | End-to-end stdio JSON-RPC 2.0 server verification across MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, all 15 tools, 3 `SEP-2640` skills, loopback mock CDP rug-pull blocking, and signed A2A/AP2 checkouts (`RT-49`). |
@@ -314,6 +314,6 @@ flowchart TD
 | `WEBMCP_GATE_NEGOTIATION_PROFILES_FILE` / `_JSON` | *(built-in USD profiles)* | Server-sealed `SealedNegotiationProfile` definitions (`BATNA`, `CurrencySpec`, `allowed_skus`, Safe YAML governance, `RT-03`). |
 | `WEBMCP_GATE_SALES_KEYS_JSON` | *(session defaults)* | Principal-bound `BuyerKeyRecord`, `MerchantKeyRecord`, and `HitlSurfaceKeyRecord` registries (`RT-02`). |
 | `WEBMCP_GATE_KYA_BINDINGS_JSON` / `WEBMCP_GATE_TRUSTED_GATE_VKS` | *(gate signer vk)* | Pre-registered KYA `AgentPrincipalBinding` records and trusted gate Ed25519 verifying keys for `ReputationLedger` (`RT-05`). |
-| `WEBMCP_GATE_LEAN_COSIGNER_MODE` / `WEBMCP_GATE_COSIGN_THRESHOLD_MINOR` | `off` / `1000000` | Optional runtime Lean 4 sidecar mode (`off`, `shadow_log`, `enforce_high_value`) and minor-unit threshold (`SOTA-01`). |
+| `WEBMCP_GATE_LEAN_COSIGNER_MODE` / `WEBMCP_GATE_COSIGN_THRESHOLD_MINOR` / `WEBMCP_GATE_LEAN_ORACLE_BIN` / `WEBMCP_GATE_LEAN_ORACLE_SHA256` | `off` / `1000000` | Optional runtime Lean 4 sidecar mode (`off`, `shadow_log`, `enforce_high_value`), minor-unit threshold, and explicit oracle binary path + 64-hex SHA-256 pin (`SOTA-01`). |
 | `WEBMCP_GATE_PINNED_BINARY_PATH` / `WEBMCP_GATE_EXPECTED_SHA256` | `${PLUGIN_ROOT}/bin/...` | Explicit absolute binary override paired with mandatory 64-hex SHA-256 digest for the descriptor-pinned Node launcher (`RT-15`). |
 | `WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM` / `WEBMCP_GATE_REQUIRE_MANIFEST_SIGNATURE` | *(manifest key / `0`)* | Ed25519 public key PEM and strict signature enforcement flag for `plugin/bin/webmcp-gate-manifest.json` (`RT-15`). |

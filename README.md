@@ -7,7 +7,7 @@
 - **Lean 19-Module Pure-Rust Footprint:** Synchronous `std::net::TcpStream` loopback RFC 6455 CDP client and `4 MiB`-bounded `stdio` JSON-RPC 2.0 MCP server across **19 domain modules** with only **12 direct pure-Rust crates** (`base64`, `blake3`, `ed25519-dalek`, `getrandom`, `hex`, `serde`, `serde_json`, `sha2`, `thiserror`, `unicode-normalization`, `unicode-security`, `zeroize`) — zero `tokio`, zero `rustls`/OpenSSL, zero C/ASM build scripts, zero `serde_yaml`.
 - **4-Version MCP Backward Compatibility:** Dynamically negotiates and version-gates wire fields across MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (`elicitation/create` HITL bridge + `SEP-2640` `io.modelcontextprotocol/skills`).
 - **252-Theorem Lean 4 Kernel + 10,500-Vector Differential Oracle + 8 Kani Harnesses:** [`proofs/`](./proofs/README.md) mechanizes **252 zero-`sorry`, zero-axiom Lean 4.20 theorems** (pure `Init` stdlib, zero Mathlib) compiled into `webmcp-spec-oracle --batch-jsonl`, verified against Rust across **10,500+ `proptest` JSONL vectors** ([`tests/lean_differential_oracle.rs`](./tests/lean_differential_oracle.rs)) and **8 `#[cfg(kani)]` bit-precise CBMC harnesses**, plus an optional live high-value Lean 4 co-signer ([`src/lean_cosigner.rs`](./src/lean_cosigner.rs)).
-- **Verified Release Gate (`v0.4.0`):** Closes **49/49 red-team findings** (`RT-01`–`RT-49`) and enforces **12/12 SOTA upgrades** (`SOTA-01`–`SOTA-12`), passing `lake --dir proofs build`, `python scripts/verify_zero_axioms.py` (`252/252`), `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (`0` warnings), and `WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets` (**`293/293` passed, `0` failed** across 10 targets including `49/49` [`tests/security_regression_v040.rs`](./tests/security_regression_v040.rs); see [`docs/TEST_LOG_v4.0.md`](./docs/TEST_LOG_v4.0.md)).
+- **Verified Release Gate (`v0.4.0`):** Closes **49/49 red-team findings** (`RT-01`–`RT-49`) and enforces **12/12 SOTA upgrades** (`SOTA-01`–`SOTA-12`), passing `lake --dir proofs build`, `python scripts/verify_zero_axioms.py` (`252/252`), `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (`0` warnings), and `WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets` (**`299/299` passed, `0` failed** across 10 targets including `55/55` [`tests/security_regression_v040.rs`](./tests/security_regression_v040.rs) [`49` `RT-01`..`RT-49` + `6` `GAP-1`..`GAP-6` runtime wiring gates]; see [`docs/TEST_LOG_v4.0.md`](./docs/TEST_LOG_v4.0.md)).
 
 ---
 
@@ -40,7 +40,7 @@ cd webmcp-gate
 lake --dir proofs build
 python3 scripts/verify_zero_axioms.py
 
-# 2. Run Rust formatting, Clippy (-D warnings), and all 293 tests + 10,500-vector Lean 4 differential oracle
+# 2. Run Rust formatting, Clippy (-D warnings), and all 299 tests + 10,500-vector Lean 4 differential oracle
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets
@@ -94,7 +94,7 @@ webmcp-gate mcp
 | `WEBMCP_GATE_NEGOTIATION_PROFILES_FILE` / `_JSON` | *(built-in USD profiles)* | Server-sealed `SealedNegotiationProfile` definitions (`BATNA`, `CurrencySpec`, `allowed_skus`, Safe YAML governance) referenced by `policy_profile_id`. |
 | `WEBMCP_GATE_SALES_KEYS_JSON` | *(session defaults)* | Principal-bound `BuyerKeyRecord`, `MerchantKeyRecord`, and `HitlSurfaceKeyRecord` registries. |
 | `WEBMCP_GATE_KYA_BINDINGS_JSON` / `WEBMCP_GATE_TRUSTED_GATE_VKS` | *(gate signer vk)* | Pre-registered KYA `AgentPrincipalBinding` records and trusted gate Ed25519 verifying keys for `ReputationLedger`. |
-| `WEBMCP_GATE_LEAN_COSIGNER_MODE` / `WEBMCP_GATE_COSIGN_THRESHOLD_MINOR` | `off` / `1000000` | Optional runtime Lean 4 sidecar mode (`off`, `shadow_log`, `enforce_high_value`) and minor-unit threshold (`$10,000.00` default). |
+| `WEBMCP_GATE_LEAN_COSIGNER_MODE` / `WEBMCP_GATE_COSIGN_THRESHOLD_MINOR` / `WEBMCP_GATE_LEAN_ORACLE_BIN` / `WEBMCP_GATE_LEAN_ORACLE_SHA256` | `off` / `1000000` | Optional runtime Lean 4 sidecar mode (`off`, `shadow_log`, `enforce_high_value`), minor-unit threshold (`$10,000.00` default), and explicit oracle binary path + 64-hex SHA-256 pin (`SOTA-01`). |
 | `WEBMCP_GATE_PINNED_BINARY_PATH` / `WEBMCP_GATE_EXPECTED_SHA256` | `${PLUGIN_ROOT}/bin/...` | Optional absolute binary override paired with mandatory 64-hex SHA-256 digest for the `O_NOFOLLOW` descriptor-pinned Node launcher (`WEBMCP_GATE_BIN` is retired). |
 
 ---
@@ -173,7 +173,7 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 
 ### Core `v0.4.0` Architecture, Security Audit, Formal Proofs & Verification Ledger
 - **[`docs/ARCHITECTURE_v4.0.md`](./docs/ARCHITECTURE_v4.0.md)** — `v0.4.0` Two-Stage Imperative Cryptographic Shell + Pure Verified Security Kernel architecture, full 21-module / 252-theorem / 10-target inventory, formal Architecture Decision Records **`ADR-16` through `ADR-22`**, and `v0.3.0 -> v0.4.0` breaking migration guide.
-- **[`docs/TEST_LOG_v4.0.md`](./docs/TEST_LOG_v4.0.md)** — Formal `v0.4.0` verification & execution ledger (`252/252` `#print axioms`-audited Lean 4 theorems, `293/293` Cargo tests across 10 targets, `10,500` Rust-vs-Lean JSONL differential vectors, and the 49-row `RT-01`..`RT-49` regression traceability matrix).
+- **[`docs/TEST_LOG_v4.0.md`](./docs/TEST_LOG_v4.0.md)** — Formal `v0.4.0` verification & execution ledger (`252/252` `#print axioms`-audited Lean 4 theorems, `299/299` Cargo tests across 10 targets, `10,500` Rust-vs-Lean JSONL differential vectors, and the `RT-01`..`RT-49` + `GAP-1`..`GAP-6` regression traceability matrices).
 - **[`proofs/README.md`](./proofs/README.md)** — Complete 252-theorem Lean 4 (`leanprover/lean4:v4.20.0`) reference monitor inventory (`proofs/WebMcpKernel/*.lean` + `proofs/ArbiterInvariants.lean`), `webmcp-spec-oracle --batch-jsonl` DRT workflow, and 8 Kani CBMC bit-precise harnesses.
 - **[`docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./docs/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)** — Comprehensive 49-finding remediation specification and 12 net-new 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12`).
 - **[`docs/RED_TEAM_AUDIT_v0.3.0.md`](./docs/RED_TEAM_AUDIT_v0.3.0.md)** — Pre-remediation 5-track adversarial red-team audit report documenting the 49 canonical `v0.3.0` findings (`RT-01`–`RT-49`) and 5 compound cross-module attack chains closed in `v0.4.0`.

@@ -1,9 +1,9 @@
-# `webmcp-gate v0.4.0` — Formal Verification, 10,500-Vector Differential Oracle & 49-Finding Security Regression Ledger
+# `webmcp-gate v0.4.0` — Formal Verification, 10,500-Vector Differential Oracle & 55-Test Security Regression Ledger
 
 - **Repository:** `https://github.com/AI-Strategy/webmcp-gate`
-- **Verified Commit:** `9667cc7` (`9667cc728d72b8cb7f73aa83785486652f437f06` — `feat(v0.4.0-w4): wire 5-domain Lean 4 differential oracle, 10.5k proptest DRT & formal-assurance CI (W4-C)`)
+- **Verified Release Candidate Baseline:** `webmcp-gate v0.4.0` (`main`, post-Wave-5A/5B integration of `8da23a5` & `f7a3fd0`)
 - **Verification Date:** `2026-12-08`
-- **Overall Release Gate Verdict:** **PASS (`9/9` verification gates exit `0`, `293/293` Cargo tests passed across `10` targets, `0` failed, `0` ignored, `49/49` adversarial red-team regressions green, `10,500/10,500` Rust-vs-Lean JSONL differential vectors at 100% parity, `252/252` Lean 4 theorems zero-`sorry` & `#print axioms` audited, `0` Clippy warnings, `0` rustfmt diffs)**
+- **Overall Release Gate Verdict:** **PASS (`9/9` verification gates exit `0`, `299/299` Cargo tests passed across `10` targets, `0` failed, `0` ignored, `55/55` adversarial red-team & post-audit runtime wiring regressions green [`49/49` `RT-01`..`RT-49` + `6/6` `GAP-1`..`GAP-6`], `10,500/10,500` Rust-vs-Lean JSONL differential vectors at 100% parity, `252/252` Lean 4 theorems zero-`sorry` & `#print axioms` audited, `0` Clippy warnings, `0` rustfmt diffs, `0` public-release leak hits)**
 
 ---
 
@@ -22,7 +22,7 @@
 
 ## 2. Master Verification Gate Matrix
 
-All mandatory `v0.4.0` formal, static, unit, integration, differential, and CLI gates were executed cleanly against commit `9667cc7`:
+All mandatory `v0.4.0` formal, static, unit, integration, differential, and CLI gates were executed cleanly on `main`:
 
 | # | Portable Verification Command | Exit Code | Verified Outcome |
 | -: | :--- | :---: | :--- |
@@ -31,7 +31,7 @@ All mandatory `v0.4.0` formal, static, unit, integration, differential, and CLI 
 | 3 | `node --check plugin/scripts/webmcp-gate-launcher.mjs` | `0` | Valid Node ESM syntax on `O_NOFOLLOW` descriptor-pinned Ed25519 + SHA-256 launcher. |
 | 4 | `lake --dir proofs build` | `0` | Built all 7 Lean 4 proof modules (`21/21` Lake targets) + `proofs/.lake/build/bin/webmcp-spec-oracle`. |
 | 5 | `python scripts/verify_zero_axioms.py` | `0` | **252/252 theorems** (`0` `sorry` / `sorryAx` / banned tokens, `0` non-standard axioms under `#print axioms`). |
-| 6 | `WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets` | `0` | **293/293 passed**, `0` failed, `0` ignored across all **10 Cargo test targets** (including `49/49` `RT-01`..`RT-49` & `10,500` DRT vectors). |
+| 6 | `WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets` | `0` | **299/299 passed**, `0` failed, `0` ignored across all **10 Cargo test targets** (including `55/55` `RT-01`..`RT-49` + `GAP-1`..`GAP-6` & `10,500` DRT vectors). |
 | 7 | `cargo run --quiet -- doctor` | `0` | `version: "0.4.0"`, `cdp_endpoint_valid: true`, `forbidden_callers_enforced: true`. |
 | 8 | `cargo run --quiet -- lint` | `0` | `passed: true`, `toolCount: 5`, `errorCount: 0`, `warningCount: 0`, `reportBlake3Hex: d53d18c2...bbd5ab`. |
 | 9 | `cargo run --quiet -- simulate all` | `0` | `allPassed: true`, **`4/4` scenarios (`17/17` steps)**, `summaryBlake3Hex: 5cd80e2f...1a0c2f945`. |
@@ -100,7 +100,7 @@ $ python scripts/verify_zero_axioms.py
 
 ---
 
-## 4. Per-Target Cargo Test Breakdown (`293 / 293` Passed Across 10 Targets)
+## 4. Per-Target Cargo Test Breakdown (`299 / 299` Passed Across 10 Targets)
 
 ### 4.1 Summary by Cargo Test Target (10 Targets)
 
@@ -114,9 +114,9 @@ $ python scripts/verify_zero_axioms.py
 | 6 | `mcp_protocol_e2e` | `tests/mcp_protocol_e2e.rs` | `4` | `0` | `0` | `2.55s` | 4-version MCP matrix (`2024-11-05`–`2025-11-25`), 15 tools, 3 `SEP-2640` skills, loopback mock CDP rug-pull defense. |
 | 7 | `negotiation_agent_stress_suite` | `tests/negotiation_agent_stress_suite.rs` | `8` | `0` | `0` | `38.94s` | 800-session concurrent throughput, 500-run Monte Carlo sweep, overflow bounds, OWASP ASI07 & DLP probes. |
 | 8 | `negotiation_reputation_integration` | `tests/negotiation_reputation_integration.rs` | `4` | `0` | `0` | `1.60s` | Safe YAML governance -> multi-round ZK negotiation -> split-key `CartMandate` -> AP2 -> gate-verified KYA reputation. |
-| 9 | `security_regression_v040` | `tests/security_regression_v040.rs` | `49` | `0` | `0` | `2.44s` | 1:1 negative-path adversarial exploit regressions locking `RT-01` through `RT-49` fail-closed. |
+| 9 | `security_regression_v040` | `tests/security_regression_v040.rs` | `55` | `0` | `0` | `2.65s` | 1:1 negative-path adversarial exploit & post-audit runtime wiring regressions (`RT-01`..`RT-49` + `GAP-1`..`GAP-6`). |
 | 10 | `webmcp_compliance_suite` | `tests/webmcp_compliance_suite.rs` | `5` | `0` | `0` | `0.07s` | Origin Trial `4163014905550602241` 1P/3P, declarative HITL forms, `30/30/500/150/1500` budgets, RFC 6455 SHA-1 CDP. |
-| | **Total (10 Cargo Targets)** | | **`293`** | **`0`** | **`0`** | **`63.77s`** | **100% Pass Rate (`WEBMCP_REQUIRE_LEAN_ORACLE=1`)** |
+| | **Total (10 Cargo Targets)** | | **`299`** | **`0`** | **`0`** | **`63.98s`** | **100% Pass Rate (`WEBMCP_REQUIRE_LEAN_ORACLE=1`)** |
 
 ### 4.2 Library Unit Test Breakdown (`src/lib.rs` — `207 / 207` Passed)
 
@@ -174,7 +174,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
 
      Running tests/security_regression_v040.rs (target/debug/deps/security_regression_v040)
-test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.44s
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
 
      Running tests/webmcp_compliance_suite.rs (target/debug/deps/webmcp_compliance_suite)
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
@@ -251,3 +251,18 @@ Every canonical finding in [`docs/RED_TEAM_AUDIT_v0.3.0.md`](./RED_TEAM_AUDIT_v0
 | **`RT-47`** | `P3` Hardening | `src/lib.rs`, `src/skills.rs`, `plugin/scripts/webmcp-gate-launcher.mjs`, `Cargo.toml` | `rt47_length_prefixed_audit_seal_strict_mcp_version_and_skill_err_prop` (`L7243`) | **PASS** |
 | **`RT-48`** | `P3` Low | `src/jcs.rs`, `src/verified_kernel.rs`, `proofs/README.md` | `rt48_jcs_rejects_dup_keys_depth33_unsafe_ints_and_passes_lean_drt` (`L7329`) | **PASS** |
 | **`RT-49`** | `P3` Hardening | `tests/security_regression_v040.rs`, `tests/a2a_commerce_integration.rs`, `tests/mcp_protocol_e2e.rs`, `tests/a2a_stress_simulation_matrix.rs`, `tests/webmcp_compliance_suite.rs` | `rt49_no_unsigned_hitl_or_mock_ws_accepted_in_integration_suites` (`L7401`) | **PASS** |
+
+---
+
+## 6. Post-Audit Runtime Wiring Regression Matrix (`GAP-1` – `GAP-6`)
+
+Following the independent Wave 5 post-remediation audit, six additional end-to-end runtime wiring regression tests were added to [`tests/security_regression_v040.rs`](../tests/security_regression_v040.rs) (`55/55` total passing):
+
+| Audit Gap ID | Linked Spec | Remediated Entrypoints | Dedicated Regression Test (`tests/security_regression_v040.rs`) | Status |
+| :--- | :---: | :--- | :--- | :---: |
+| **`GAP-1`** | `RT-26`, `SOTA-08` | `src/main.rs` (`handle_negotiate_validate_move` stateful retry persistence) | `gap1_rt26_mcp_validate_move_persists_3_retry_walkaway_lockout` (`L7488`) | **PASS** |
+| **`GAP-2`** | `SOTA-01` | `src/negotiation.rs` (`ValidatedNegotiationMove`), `src/lean_cosigner.rs`, `src/sales.rs`, `src/main.rs` | `gap2_sota01_production_lean_cosigner_enforces_ap2_checkout_and_negotiation_witness` (`L7652`) | **PASS** |
+| **`GAP-3`** | `SOTA-02` | `src/sanitizer.rs`, `src/lib.rs` (fresh 128-bit CSPRNG `SpotlightingNonce` per live CDP invocation) | `gap3_sota02_live_sanitization_uses_fresh_csprng_spotlighting_nonce` (`L7857`) | **PASS** |
+| **`GAP-4`** | `SOTA-05` | `src/jcs.rs`, `src/main.rs`, `src/cdp.rs`, `src/a2a.rs`, `src/sales.rs`, `src/attestation.rs`, `src/evals.rs` (`parse_strict_ijson` at ingress) | `gap4_sota05_mcp_and_a2a_ingress_reject_duplicate_keys_and_deep_json` (`L8047`) | **PASS** |
+| **`GAP-5`** | `SOTA-06` | `src/policy.rs`, `src/lib.rs`, `src/main.rs` (`nav_epoch`-bound `capability_token` required on `webmcp_invoke_readonly_tool`) | `gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token` (`L8162`) | **PASS** |
+| **`GAP-6`** | `SOTA-09` | `src/main.rs`, `src/a2a.rs` (persistent `a2a_store.dpop_jti_cache` across `webmcp_a2a_rpc` calls) | `gap6_sota09_mcp_a2a_rpc_rejects_replayed_dpop_jti_across_calls` (`L8534`) | **PASS** |
