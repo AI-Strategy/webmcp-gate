@@ -156,8 +156,14 @@ pub fn handle_a2a_jsonrpc_with_context(
                     _ => None,
                 };
                 let effective_caller = ctx.caller.as_ref().or(inline_caller_opt);
+                let resume_token = str_field(&separated.effective, &["resumeToken", "resume_token"]);
 
-                if !store.verify_task_access(&existing_id, effective_caller, true) {
+                if !store.verify_task_access_with_resume_token(
+                    &existing_id,
+                    effective_caller,
+                    resume_token,
+                    ctx.now_unix,
+                ) {
                     return jsonrpc_err(
                         id,
                         A2A_ERR_TASK_NOT_FOUND,
@@ -174,8 +180,12 @@ pub fn handle_a2a_jsonrpc_with_context(
                     );
                 };
 
-                let previously_locked =
-                    store.is_security_locked(&expected_ctx_id, Some(&existing_id), ctx.now_unix);
+                let previously_locked = store.is_security_locked_for_caller(
+                    &expected_ctx_id,
+                    Some(&existing_id),
+                    effective_caller.map(|c| (&c.company_id, &c.caller_id)),
+                    ctx.now_unix,
+                );
                 if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
                     return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
@@ -196,7 +206,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                     );
                 }
 
-                let (was_input_required, was_auth_required, task_id_cl, task_ctx_cl) = {
+                let (was_input_required, was_auth_required, task_id_cl) = {
                     let Some(task) = store.get_task_mut(&existing_id) else {
                         return jsonrpc_err(
                             id,
@@ -235,7 +245,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                         task.force_reject_terminal(msg.clone());
                         return jsonrpc_err(id, e.jsonrpc_error_code(), &msg);
                     }
-                    (was_ir, was_ar, task.id.clone(), task.context_id.clone())
+                    (was_ir, was_ar, task.id.clone())
                 };
 
                 let mut task_owned = match store.tasks.remove(&task_id_cl) {
@@ -252,7 +262,15 @@ pub fn handle_a2a_jsonrpc_with_context(
                     task_owned.latch_security_lock(
                         negotiated.ap2_mandate_active || task_owned.ap2_mandate_active,
                     );
-                    store.latch_security_lock(&task_ctx_cl, &task_id_cl, ctx.now_unix);
+                    let lock_scope = A2aContextScope::for_task(&task_owned);
+                    if let Err(e) =
+                        store.latch_security_lock_for_scope(lock_scope, &task_id_cl, ctx.now_unix)
+                    {
+                        task_owned.force_reject_terminal(e.to_string());
+                        store.tasks.insert(task_id_cl.clone(), task_owned);
+                        store.touch_task(&task_id_cl);
+                        return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
+                    }
                 }
                 let step_res = apply_working_step_with_context(
                     store,
@@ -280,7 +298,12 @@ pub fn handle_a2a_jsonrpc_with_context(
                     Ok(ids) => ids,
                     Err(e) => return jsonrpc_err(id, -32603, &e.to_string()),
                 };
-                let previously_locked = store.is_security_locked(&context_id, None, ctx.now_unix);
+                let previously_locked = store.is_security_locked_for_caller(
+                    &context_id,
+                    None,
+                    ctx.caller.as_ref().map(|c| (&c.company_id, &c.caller_id)),
+                    ctx.now_unix,
+                );
                 if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
                     return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
                 }
@@ -379,20 +402,30 @@ pub fn handle_a2a_jsonrpc_with_context(
                     &format!("invalid params.metadata: {e}"),
                 );
             }
-            let Some(found_ctx_id) = store.get_task(task_id).map(|t| t.context_id.clone()) else {
+            let Some((found_ctx_id, found_scope)) = store
+                .get_task(task_id)
+                .map(|t| (t.context_id.clone(), A2aContextScope::for_task(t)))
+            else {
                 return jsonrpc_err(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
                     &format!("A2A task '{task_id}' not found"),
                 );
             };
-            let previously_locked =
-                store.is_security_locked(&found_ctx_id, Some(task_id), ctx.now_unix);
+            let previously_locked = store.is_security_locked_for_caller(
+                &found_ctx_id,
+                Some(task_id),
+                effective_caller.map(|c| (&c.company_id, &c.caller_id)),
+                ctx.now_unix,
+            );
             if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
                 return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
             }
-            if negotiated.security_locked {
-                store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
+            if negotiated.security_locked
+                && let Err(e) =
+                    store.latch_security_lock_for_scope(found_scope, task_id, ctx.now_unix)
+            {
+                return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
             }
             store.touch_task(task_id);
             let Some(found) = store.get_task(task_id) else {
@@ -453,20 +486,30 @@ pub fn handle_a2a_jsonrpc_with_context(
                     &format!("invalid params.metadata: {e}"),
                 );
             }
-            let Some(found_ctx_id) = store.get_task(task_id).map(|t| t.context_id.clone()) else {
+            let Some((found_ctx_id, found_scope)) = store
+                .get_task(task_id)
+                .map(|t| (t.context_id.clone(), A2aContextScope::for_task(t)))
+            else {
                 return jsonrpc_err(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
                     &format!("A2A task '{task_id}' not found"),
                 );
             };
-            let previously_locked =
-                store.is_security_locked(&found_ctx_id, Some(task_id), ctx.now_unix);
+            let previously_locked = store.is_security_locked_for_caller(
+                &found_ctx_id,
+                Some(task_id),
+                effective_caller.map(|c| (&c.company_id, &c.caller_id)),
+                ctx.now_unix,
+            );
             if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
                 return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
             }
-            if negotiated.security_locked {
-                store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
+            if negotiated.security_locked
+                && let Err(e) =
+                    store.latch_security_lock_for_scope(found_scope, task_id, ctx.now_unix)
+            {
+                return jsonrpc_err(id, e.jsonrpc_error_code(), &e.to_string());
             }
             match store.cancel_task(task_id) {
                 Ok(canceled) => {
@@ -564,9 +607,19 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
 
             let separated = separate_message_directives(&message, params.get("metadata"));
             let store_requires_auth = store.require_bearer_or_x402_auth;
+            let server_tariff = store.server_x402_tariff.clone();
 
             if let Some(existing_id) = target_task_id {
-                if !store.verify_task_access(&existing_id, None, true) {
+                let resume_token = str_field(&separated.effective, &["resumeToken", "resume_token"]);
+                let access_ok = if store
+                    .unowned_auth_resume_tokens
+                    .contains_key_at(&existing_id, 0)
+                {
+                    store.verify_task_access_with_resume_token(&existing_id, None, resume_token, 0)
+                } else {
+                    store.verify_task_access(&existing_id, None, true)
+                };
+                if !access_ok {
                     return jsonrpc_err(
                         id,
                         A2A_ERR_TASK_NOT_FOUND,
@@ -634,6 +687,7 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     task,
                     &separated,
                     store_requires_auth,
+                    server_tariff.as_ref(),
                     was_input_required,
                     was_auth_required,
                 ) {
@@ -669,6 +723,7 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     &mut task,
                     &separated,
                     store_requires_auth,
+                    server_tariff.as_ref(),
                     false,
                     false,
                 ) {
