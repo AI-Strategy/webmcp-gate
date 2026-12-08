@@ -1,9 +1,9 @@
 //! Strongly typed error definitions for `webmcp-gate`.
 //!
-//! # Architectural Rationale & Decision Record (`v0.2.0` -> `v0.3.0`)
-//! `WebMcpGateError` preserves every `v0.1.0` and `v0.2.0` variant unchanged so existing read-only
-//! loopback CDP, WebMCP, MCP Skills, and A2A/UCP/AP2 sales consumers compile without modification,
-//! while adding structured domain variants for:
+//! # Architectural Rationale & Decision Record (`v0.2.0` -> `v0.3.0` -> `v0.4.0`)
+//! `WebMcpGateError` preserves every `v0.1.0`, `v0.2.0`, and `v0.3.0` variant unchanged so existing
+//! loopback CDP, WebMCP, MCP Skills, A2A/UCP/AP2 sales, negotiation, and reputation consumers
+//! compile without modification, while adding structured domain variants across:
 //! - Invisible Unicode / Trojan Source / tag-smuggling rejection (`InvisibleUnicodeDetected`),
 //! - Mid-session TOCTOU tool-schema mutation (`ToolRugPullDetected`),
 //! - Fail-closed structured output character budget & JSON Schema validation (`OutputBudgetExceeded`,
@@ -12,14 +12,23 @@
 //!   (`CanonicalJsonError`, `SafeYamlError`, `AttestationError`),
 //! - Google A2A v1.0 + UCP/AP2 Sales Gate state-versioning, HITL confirmation, idempotency, and
 //!   deterministic trajectory evaluation (`A2aProtocolError`, `SalesMandateError`,
-//!   `HitlApprovalRequired`, `StaleWorkflowStateRejected`, `IdempotencyConflict`, `EvalFailure`), and
+//!   `HitlApprovalRequired`, `StaleWorkflowStateRejected`, `IdempotencyConflict`, `EvalFailure`),
 //! - **`v0.3.0` Commercial Negotiation Arbiter, Business Governance, & Receipt-Backed Reputation:**
 //!   deterministic negotiation rule enforcement (`NegotiationPolicyViolation`), confidential
 //!   BATNA / reservation-price leakage blocking (`ReservationLeakageDetected`), round-cap &
 //!   oscillation deadlock termination (`NegotiationDeadlock`), cryptographic KYA key revocation
 //!   (`AgentKeyRevoked`), minimum reputation gating (`ReputationInsufficient`), anti-Sybil /
 //!   anti-wash-trading ledger integrity (`ReputationIntegrityViolation`), and role-based commercial
-//!   approval escalation (`GovernanceEscalationRequired`).
+//!   approval escalation (`GovernanceEscalationRequired`), and
+//! - **`v0.4.0` Complete-Mediation Reference Monitor, Quotient Types, Merkle-WORM & DPoP Hardening:**
+//!   strict quotient identifier / currency rejection (`CanonicalIdentifierInvalid`), RFC 8725 §3.11
+//!   explicit JOSE `typ` domain separation (`JwsTypMismatch`), anchored WORM / RFC 9162 Merkle
+//!   checkpoint verification (`WormChainIntegrityError`), Lean 4 spec-oracle runtime co-signer
+//!   interception (`LeanCosignerError`), checked machine-integer arithmetic bounds
+//!   (`ArithmeticOverflow`, `InvalidGovernancePolicy`), bounded deterministic state ceilings
+//!   (`CapacityExceeded`), RFC 9449 sender-constrained DPoP proof checks (`DpopVerificationFailed`),
+//!   gate-verified KYA settlement receipt prerequisites (`UnverifiedReceiptRejected`), and
+//!   unconditional gate security slash quarantine dominance (`SecurityQuarantineActive`).
 
 use thiserror::Error;
 
@@ -164,6 +173,42 @@ pub enum WebMcpGateError {
         required_role: String,
         reason: String,
     },
+
+    #[error("Canonical identifier or domain spec invalid ({kind}): {reason}")]
+    CanonicalIdentifierInvalid { kind: String, reason: String },
+
+    #[error("JWS header 'typ' mismatch: expected '{expected}', observed {actual:?}")]
+    JwsTypMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+
+    #[error("WORM receipt chain or Merkle transparency log integrity violation: {0}")]
+    WormChainIntegrityError(String),
+
+    #[error("Lean 4 verified kernel co-signer sidecar rejection or fault: {0}")]
+    LeanCosignerError(String),
+
+    #[error("Checked machine-integer arithmetic overflow or division error: {0}")]
+    ArithmeticOverflow(String),
+
+    #[error("Bounded container '{container}' exceeded configured capacity limit ({limit})")]
+    CapacityExceeded { container: String, limit: usize },
+
+    #[error("RFC 9449 OAuth 2.0 DPoP sender-constrained proof verification failed: {0}")]
+    DpopVerificationFailed(String),
+
+    #[error("Unverified or non-production audit receipt rejected: {0}")]
+    UnverifiedReceiptRejected(String),
+
+    #[error("Principal '{principal_id}' is under active security slash quarantine: {reason}")]
+    SecurityQuarantineActive {
+        principal_id: String,
+        reason: String,
+    },
+
+    #[error("Invalid commercial governance policy: {0}")]
+    InvalidGovernancePolicy(String),
 }
 
 #[cfg(test)]
@@ -171,7 +216,7 @@ mod tests {
     use super::WebMcpGateError;
 
     #[test]
-    fn v030_error_variants_format_clear_diagnostics() {
+    fn v030_and_v040_error_variants_format_clear_diagnostics() {
         let cases = [
             WebMcpGateError::NegotiationPolicyViolation {
                 reason: "margin below floor".to_string(),
@@ -202,6 +247,28 @@ mod tests {
                 required_role: "CFO".to_string(),
                 reason: "discount 2500 bps exceeds manager cap".to_string(),
             },
+            WebMcpGateError::CanonicalIdentifierInvalid {
+                kind: "PrincipalId".to_string(),
+                reason: "trailing whitespace rejected".to_string(),
+            },
+            WebMcpGateError::JwsTypMismatch {
+                expected: "webmcp-audit-receipt+jws".to_string(),
+                actual: Some("webmcp-simulation-receipt+jws".to_string()),
+            },
+            WebMcpGateError::WormChainIntegrityError("non-contiguous sequence number".to_string()),
+            WebMcpGateError::LeanCosignerError("oracle verdict mismatch".to_string()),
+            WebMcpGateError::ArithmeticOverflow("GAAP ceiling exceeds u64".to_string()),
+            WebMcpGateError::CapacityExceeded {
+                container: "BoundedLruMap".to_string(),
+                limit: 1024,
+            },
+            WebMcpGateError::DpopVerificationFailed("htm mismatch".to_string()),
+            WebMcpGateError::UnverifiedReceiptRejected("untrusted gate verifying key".to_string()),
+            WebMcpGateError::SecurityQuarantineActive {
+                principal_id: "seller-bad".to_string(),
+                reason: "gate security slash".to_string(),
+            },
+            WebMcpGateError::InvalidGovernancePolicy("min_margin_bps must be < 10000".to_string()),
         ];
 
         for err in cases {
