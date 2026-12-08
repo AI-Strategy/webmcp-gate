@@ -1,5 +1,16 @@
 //! `webmcp-gate` library root: Chrome 160 `document.modelContext` zero-trust consumer/producer
-//! gate, SEP-2640 MCP skills delivery, Google A2A v1.0 protocol surface, and UCP/AP2 sales gate.
+//! gate, SEP-2640 MCP skills delivery, Google A2A v1.0 protocol surface, UCP/AP2 sales gate,
+//! and `v0.4.0` Two-Stage Imperative Crypto Shell + Pure Verified Security Kernel.
+//!
+//! # Architectural Rationale & Decision Record (`v0.4.0`, `RT-47`, `SOTA-01`)
+//! - **Foundational Modules (`v0.4.0`):** Exports [`types`], [`unicode_guard`], [`verified_kernel`],
+//!   and [`lean_cosigner`] alongside all `v0.3.0` protocol surfaces so downstream waves enforce
+//!   quotient identifiers, UTS #39 homoglyph folding, and unforgeable capability witnesses.
+//! - **Collision-Free `WebMcpAuditReceipt::seal` v2 (`RT-47`):** Replaces NUL-delimited field
+//!   concatenation (`v1`) with `"webmcp-gate.audit_receipt.v2"` keyed BLAKE3 hashing using explicit
+//!   4-byte big-endian `u32` byte-length prefixes per string field and an explicit `0x00`/`0x01`
+//!   presence tag on `tool_name: Option<&str>`, mathematically eliminating `None` vs `Some("")` and
+//!   embedded-NUL delimiter-shift collisions.
 
 pub mod a2a;
 pub mod attestation;
@@ -7,6 +18,7 @@ pub mod cdp;
 pub mod error;
 pub mod evals;
 pub mod jcs;
+pub mod lean_cosigner;
 pub mod negotiation;
 pub mod policy;
 pub mod producer;
@@ -15,6 +27,9 @@ pub mod sales;
 pub mod sanitizer;
 pub mod simulations;
 pub mod skills;
+pub mod types;
+pub mod unicode_guard;
+pub mod verified_kernel;
 pub mod yaml_safe;
 
 use std::time::Duration;
@@ -48,6 +63,12 @@ pub struct WebMcpAuditReceipt {
     pub receipt_blake3_hex: String,
 }
 
+fn hash_u32_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    hasher.update(&len.to_be_bytes());
+    hasher.update(bytes);
+}
+
 impl WebMcpAuditReceipt {
     #[must_use]
     pub fn seal(
@@ -59,18 +80,21 @@ impl WebMcpAuditReceipt {
         admitted: bool,
         payload_digest: &str,
     ) -> Self {
-        let mut h = blake3::Hasher::new_derive_key("webmcp-gate.audit_receipt.v1");
-        h.update(operation.as_bytes());
-        h.update(&[0]);
-        h.update(caller_id.as_bytes());
-        h.update(&[0]);
-        h.update(origin.as_bytes());
-        h.update(&[0]);
-        if let Some(t) = tool_name {
-            h.update(t.as_bytes());
+        let mut h = blake3::Hasher::new_derive_key("webmcp-gate.audit_receipt.v2");
+        hash_u32_len_prefixed(&mut h, operation.as_bytes());
+        hash_u32_len_prefixed(&mut h, caller_id.as_bytes());
+        hash_u32_len_prefixed(&mut h, origin.as_bytes());
+        match tool_name {
+            None => {
+                h.update(&[0x00]);
+            }
+            Some(t) => {
+                h.update(&[0x01]);
+                hash_u32_len_prefixed(&mut h, t.as_bytes());
+            }
         }
         h.update(&[u8::from(read_only_only_mvp), u8::from(admitted)]);
-        h.update(payload_digest.as_bytes());
+        hash_u32_len_prefixed(&mut h, payload_digest.as_bytes());
         Self {
             operation: operation.to_string(),
             caller_id: caller_id.to_string(),
@@ -452,5 +476,51 @@ mod tests {
         assert!(receipt.admitted);
         assert_eq!(receipt.receipt_blake3_hex.len(), 64);
         Ok(())
+    }
+
+    #[test]
+    fn audit_receipt_seal_v2_disambiguates_none_vs_empty_some_and_embedded_nuls_rt47() {
+        let r_none = WebMcpAuditReceipt::seal(
+            "discover_tools",
+            "caller_a",
+            "https://portal.example.com",
+            None,
+            true,
+            true,
+            "digest-1",
+        );
+        let r_empty_some = WebMcpAuditReceipt::seal(
+            "discover_tools",
+            "caller_a",
+            "https://portal.example.com",
+            Some(""),
+            true,
+            true,
+            "digest-1",
+        );
+        assert_ne!(r_none.receipt_blake3_hex, r_empty_some.receipt_blake3_hex);
+
+        let r_shift_left = WebMcpAuditReceipt::seal(
+            "op\0a",
+            "b",
+            "https://portal.example.com",
+            None,
+            true,
+            true,
+            "digest-1",
+        );
+        let r_shift_right = WebMcpAuditReceipt::seal(
+            "op",
+            "a\0b",
+            "https://portal.example.com",
+            None,
+            true,
+            true,
+            "digest-1",
+        );
+        assert_ne!(
+            r_shift_left.receipt_blake3_hex,
+            r_shift_right.receipt_blake3_hex
+        );
     }
 }
