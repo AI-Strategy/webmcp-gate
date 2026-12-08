@@ -11,10 +11,13 @@ keywords = ["webmcp", "wasm", "a2a", "ap2", "ed25519"]
 categories = ["authentication", "cryptography", "wasm", "web-programming"]
 description = "WASM32-verified zero-I/O cryptographic edge verifier for RFC 8785 JCS digests, Google A2A v1.0 AgentCards, NegotiationProposals, WORM SignedAuditReceipts, and AP2 CartMandates."
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 webmcp-gate = { path = "../..", version = "0.5.1", default-features = false, features = ["core-verify", "negotiation"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
