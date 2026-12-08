@@ -10,6 +10,29 @@ readme = "README.md"
 keywords = ["webmcp", "mcp", "a2a", "security", "chrome"]
 categories = ["authentication", "cryptography", "network-programming", "web-programming"]
 description = "Zero-trust Chrome 149-162 document.modelContext (WebMCP) consumer/producer bridge, progressive MCP Skills server, Google A2A v1.0 + UCP/AP2 Sales Gate, Deterministic Negotiation Arbiter, and Receipt-Backed Agent Reputation."
+exclude = [
+    ".github/",
+    ".gitattributes",
+    ".sccache/",
+    "crates/",
+    "docs/assets/",
+    "plugin/",
+    "proofs/",
+    "scripts/",
+    "target_lanes/",
+]
+
+[workspace]
+members = [
+    ".",
+    "crates/webmcp-gate-middleware",
+    "crates/webmcp-gate-wasm",
+]
+resolver = "3"
+
+[features]
+default = []
+gemini-decisions = ["dep:ureq"]
 
 [dependencies]
 base64 = "0.22"
@@ -23,6 +46,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 unicode-normalization = "0.1"
 unicode-security = "0.1"
+ureq = { version = "2.12", default-features = false, features = ["native-tls"], optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]

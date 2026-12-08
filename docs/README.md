@@ -26,13 +26,13 @@ All project documentation is organized under `docs/` by domain. Standard GitHub 
 ## 4. Implementation & Verification Guides ([`docs/guides/`](./guides))
 - **[`AGENT_ARCHITECTURE_GUIDE.md`](./guides/AGENT_ARCHITECTURE_GUIDE.md)** — Sales Agent progressive-disclosure architecture guide.
 - **[`DETERMINISTIC_SALES_PROCESS.md`](./guides/DETERMINISTIC_SALES_PROCESS.md)** — End-to-end deterministic AP2 sales process guide.
-- **[`JEV_INTEGRATION_GUIDE.md`](./guides/JEV_INTEGRATION_GUIDE.md)** — System-1 typed semantic classifier and one-way safety ratchet integration guide.
+- **[`GEMINI_DECISION_INTEGRATION_GUIDE.md`](./guides/GEMINI_DECISION_INTEGRATION_GUIDE.md)** — Google `gemini-decision-1` (`v1beta/decisions`) calibrated System-1 classifier and one-way safety ratchet integration guide.
 - **[`LEAN4_VERIFICATION_GUIDE.md`](./guides/LEAN4_VERIFICATION_GUIDE.md)** — Lean 4, Charon/Aeneas, and Kani formal verification guide.
 
 ## 5. Configuration & Intake Forms ([`docs/forms/`](./forms))
 - **[`AGENT_CONFIG_FORM.md`](./forms/AGENT_CONFIG_FORM.md)** — Sales Agent configuration form.
 - **[`CLIENT_SALES_RULES_FORM.md`](./forms/CLIENT_SALES_RULES_FORM.md)** — Editable client sales governance intake form.
-- **[`JEV_DECISION_RULES_FORM.md`](./forms/JEV_DECISION_RULES_FORM.md)** — Semantic classifier confidence-band configuration form.
+- **[`GEMINI_DECISION_RULES_FORM.md`](./forms/GEMINI_DECISION_RULES_FORM.md)** — Google `gemini-decision-1` (`noul` / `choice` / `score`) confidence-band configuration form.
 - **[`LEAN4_INVARIANTS_FORM.md`](./forms/LEAN4_INVARIANTS_FORM.md)** — Lean 4 proof-obligation specification form.
 
 ## 6. Visual Assets ([`docs/assets/`](./assets))

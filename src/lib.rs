@@ -17,6 +17,7 @@ pub mod attestation;
 pub mod cdp;
 pub mod error;
 pub mod evals;
+pub mod gemini_decision;
 pub mod http_server;
 pub mod jcs;
 pub mod lean_cosigner;

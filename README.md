@@ -184,11 +184,11 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 - **[`docs/security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./docs/security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)** — Comprehensive 49-finding remediation specification and 12 net-new 2025–2026 SOTA agentic security enhancements (`SOTA-01`–`SOTA-12`).
 - **[`docs/security/RED_TEAM_AUDIT_v0.3.0.md`](./docs/security/RED_TEAM_AUDIT_v0.3.0.md)** — Pre-remediation 5-track adversarial red-team audit report documenting the 49 canonical `v0.3.0` findings (`RT-01`–`RT-49`) and 5 compound cross-module attack chains closed in `v0.4.0`.
 
-### Simulation Reports, Client Forms & Deterministic Sales Stack (`LLM -> Jev -> Rust Kernel -> Lean 4`)
+### Simulation Reports, Client Forms & Deterministic Sales Stack (`LLM -> Gemini Decision 1 -> Rust Kernel -> Lean 4`)
 - **[`docs/testing/A2A_SIMULATION_MATRIX_REPORT.md`](./docs/testing/A2A_SIMULATION_MATRIX_REPORT.md)** — 32-scenario A2A purchase & negotiation stress-simulation report with visual charts ([`tests/a2a_stress_simulation_matrix.rs`](./tests/a2a_stress_simulation_matrix.rs)).
 - **[`docs/forms/CLIENT_SALES_RULES_FORM.md`](./docs/forms/CLIENT_SALES_RULES_FORM.md)** & **[`docs/guides/DETERMINISTIC_SALES_PROCESS.md`](./docs/guides/DETERMINISTIC_SALES_PROCESS.md)** — Editable client intake form and end-to-end deterministic AP2 sales process guide.
 - **[`docs/forms/AGENT_CONFIG_FORM.md`](./docs/forms/AGENT_CONFIG_FORM.md)** & **[`docs/guides/AGENT_ARCHITECTURE_GUIDE.md`](./docs/guides/AGENT_ARCHITECTURE_GUIDE.md)** — Sales Agent configuration form and progressive-disclosure architecture guide.
-- **[`docs/forms/JEV_DECISION_RULES_FORM.md`](./docs/forms/JEV_DECISION_RULES_FORM.md)** & **[`docs/guides/JEV_INTEGRATION_GUIDE.md`](./docs/guides/JEV_INTEGRATION_GUIDE.md)** — System-1 typed semantic classifier confidence-band form and one-way safety ratchet integration guide.
+- **[`docs/forms/GEMINI_DECISION_RULES_FORM.md`](./docs/forms/GEMINI_DECISION_RULES_FORM.md)** & **[`docs/guides/GEMINI_DECISION_INTEGRATION_GUIDE.md`](./docs/guides/GEMINI_DECISION_INTEGRATION_GUIDE.md)** — Google `gemini-decision-1` (`v1beta/decisions`) calibrated confidence-band form and one-way safety ratchet integration guide (`src/gemini_decision.rs`).
 - **[`docs/forms/LEAN4_INVARIANTS_FORM.md`](./docs/forms/LEAN4_INVARIANTS_FORM.md)** & **[`docs/guides/LEAN4_VERIFICATION_GUIDE.md`](./docs/guides/LEAN4_VERIFICATION_GUIDE.md)** — Lean 4 proof-obligation form and Charon/Aeneas + Kani formal verification guide.
 
 ### Historical Architecture & Compliance Records

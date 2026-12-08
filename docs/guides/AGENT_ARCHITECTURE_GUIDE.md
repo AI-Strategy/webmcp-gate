@@ -1,6 +1,7 @@
-# Sales Agent Architecture & Operating Guide (`webmcp-gate`)
+# Sales Agent Architecture & Operating Guide (`webmcp-gate v0.4.0`)
 
 > **Companion Editable Form:** Configure your agent's identity, allowed tools, negotiation bounds, and escalation templates in [`AGENT_CONFIG_FORM.md`](../forms/AGENT_CONFIG_FORM.md).
+> **Release Baseline (`v0.4.0`):** `19` Rust library modules, `16` hardened MCP tools (universal `RT-34` caller gate), `3` `SEP-2640` MCP skills, `4` Ed25519-sealed commerce simulations, `6` built-in deterministic sales/IPI eval cases, **252 zero-`sorry` Lean 4.20 theorems**, and Dec 2026 W3C WebMCP multi-browser parity (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, `@w3c/webmcp-polyfill`).
 
 ---
 
@@ -39,16 +40,16 @@ flowchart TB
 A compliant `webmcp-gate` Sales Agent executes a strict six-step loop:
 
 ### Step 1: Pre-Flight & `SEP-2640` Skill Hydration
-1. On startup, the host calls `skills/list` to receive compact metadata + `sha256:` content digests (zero Markdown body bloat).
-2. When entering a WebMCP or A2A sales session, the host activates `skill://webmcp-gate/SKILL.md` and `skill://webmcp-a2a-sales/SKILL.md` via `skills/get` (or `resources/read` / `prompts/get` on legacy MCP hosts), verifying exact digest parity.
-3. The agent calls `webmcp_doctor` to confirm loopback-only CDP (`127.0.0.1` / `[::1]`), blocked host ports (`3000`, `5432`, `7474`, `7687`, `8080`), and non-empty `allowed_https_domains`.
+1. On startup, the host calls `skills/list` to receive compact metadata + `sha256:` content digests (zero Markdown body bloat) for all **3** skills (`webmcp-gate`, `webmcp-a2a-sales`, `webmcp-a2a-negotiator`).
+2. When entering a WebMCP, A2A sales, or negotiation session, the host activates `skill://webmcp-gate/SKILL.md`, `skill://webmcp-a2a-sales/SKILL.md`, and `skill://webmcp-a2a-negotiator/SKILL.md` via `skills/get` (or `resources/read` / `prompts/get` on legacy MCP hosts), verifying exact digest parity and `mcp-skill-manifest+jws` provenance.
+3. The agent calls `webmcp_doctor` (or CLI `webmcp-gate doctor --probe-cdp` for read-only live browser inspection) to confirm loopback-only CDP (`127.0.0.1` / `[::1]`), blocked host ports (`3000`, `5432`, `7474`, `7687`, `8080`), multi-browser Origin Trial metadata (Chrome `4163014905550602241` & Edge `0b76fe60-b266-458e-a285-04e375c0c31a`), and non-empty `allowed_https_domains`.
 
-### Step 2: Progressive Tool Disclosure & Rug-Pull Pinning
+### Step 2: Progressive Tool Disclosure, Controlled `toolchange` Re-Pinning & Rug-Pull Pinning
 Instead of dumping every raw webpage JSON Schema into context:
-1. Call `webmcp_discover_tools(caller_id)` — `webmcp-gate` validates the `https://` origin, filters out `annotations.debugging: true`, computes each tool's deterministic **RFC 8785 JCS + BLAKE3** digest (`schema_jcs_blake3`), and pins them in `PinnedToolRegistry`.
+1. Call `webmcp_discover_tools(caller_id)` — `webmcp-gate` validates the `https://` origin, filters out `annotations.debugging: true`, computes each tool's deterministic 8-field **RFC 8785 JCS + BLAKE3** digest (`schema_jcs_blake3`), and pins them in `PinnedToolRegistry` with a monotonic `nav_epoch` `WebMcpCapabilityToken`.
 2. Call `webmcp_search_tools(query, detail_level="names_only" | "summary")` to inspect candidate tools alongside their skeptical 3-tier safety classification (`ReadOnlyDiscovery`, `HumanStagedFormOrCartDraft`, `ConsequentialMandateGated`).
 3. Call `webmcp_inspect_tool(origin, tool_name)` **only** for the specific tool needed next.
-4. Pass `expected_schema_jcs_blake3` on invocation. If a webpage mutates a tool's description, parameters, or annotations mid-session (`CVE-2025-54136`), the gate fails closed with `ToolRugPullDetected`.
+4. Pass `expected_schema_jcs_blake3` and `capability_token` on invocation. If a webpage mutates a tool's description, parameters, or annotations mid-session (`CVE-2025-54136`), the gate fails closed with `ToolRugPullDetected`. Legitimate SPA `toolchange` updates require explicit `webmcp_repin_origin(allow_approved_repin=true)`, which bumps `nav_epoch` and invalidates prior capability tokens.
 
 ### Step 3: Out-of-Context Catalog Filtering & Zero-Raw-Secret Sanitization
 1. Never pull thousands of raw SKUs into LLM context. Attach `CatalogFilterSpec` (`query`, `max_price_minor`, `in_stock_only`, `select_fields`, `limit`) so Rust filters and projects compact `{ total_matched, returned_count, items }` summaries out-of-context.
@@ -59,7 +60,7 @@ Instead of dumping every raw webpage JSON Schema into context:
    - Validates outputs against Chrome 159+ `outputSchema` and wraps untrusted text in `<untrusted_webmcp_output>` spotlighting envelopes (with breakout tag escaping).
 
 ### Step 4: Fast Triage with Jev (Optional System One Layer)
-Before drafting counter-offers or invoking stateful checkout tools, the agent passes structured state to **Jev** (see [`JEV_INTEGRATION_GUIDE.md`](./JEV_INTEGRATION_GUIDE.md)) to obtain calibrated typed verdicts:
+Before drafting counter-offers or invoking stateful checkout tools, the agent passes structured state to **Jev** (see [`GEMINI_DECISION_INTEGRATION_GUIDE.md`](./GEMINI_DECISION_INTEGRATION_GUIDE.md)) to obtain calibrated typed verdicts:
 - *Is this vendor quote consistent with historical market pricing?*
 - *Does the buyer's request contain custom legal/MSA language requiring human deal desk?*
 - *Which workflow route applies (`read_only_info`, `standard_quote`, `negotiation_counter`, `escalate_hitl`, `reject_spam`)?*
@@ -93,6 +94,6 @@ Before drafting counter-offers or invoking stateful checkout tools, the agent pa
 
 Before deploying any change to [`AGENT_CONFIG_FORM.md`](../forms/AGENT_CONFIG_FORM.md), system prompts, or tool bindings, run `webmcp-gate`'s **zero-LLM, deterministic CI verification suite**:
 
-1. **Tool Surface Linting (`webmcp-gate lint`):** Verifies Chrome WebMCP budgets (`30/30/500/150/1500` chars), positive-language descriptions (`WMCP-LANG-001`), parameter hygiene (`WMCP-LANG-002`), Chrome 159+ `outputSchema` presence (`WMCP-SCHEMA-001`), consequential sales safeguards (`WMCP-SALES-001..002`), and Jaccard overlap (`WMCP-OVERLAP-001`).
-2. **Deterministic Trajectory & Invariant Evals (`webmcp-gate eval`):** Uses a zero-ReDoS polynomial-time $O(|P| \cdot |S|)$ Thompson matcher over Chrome-compatible `evals.json` call graphs (`Ordered`, `Unordered`, `SingleCall`, `$gte`/`$lte`/`$contains`/`$pattern`) to verify `toolSuccessRate` and `recoveryRate` (`100%` required on built-in 5-case sales defense suite).
-3. **End-to-End Cryptographic Simulations (`webmcp-gate simulate all`):** Replays `b2b-rfp`, `hnp-restock`, and `adversarial-defense` and emits Ed25519-signed transcripts for audit sign-off.
+1. **Tool Surface Linting (`webmcp-gate lint [--tools <file>]`):** Verifies W3C `^[A-Za-z0-9_.-]{1,128}$` names (`WMCP-SPEC-001`), WebMCP budgets (`30/30/500/150/1500` chars + `<= 16` tools/origin), positive-language & cognitive-load rules (`WMCP-LANG-001..004`, `WMCP-COG-001`), Draft 2020-12 `outputSchema` rules (`WMCP-SCHEMA-001..004`), untrusted-content & consequential sales safeguards (`WMCP-SEC-001..002`, `WMCP-SALES-001..002`), UTS #39 overlap (`WMCP-OVERLAP-001`), and lenient forward-compatibility notices (`WMCP-COMPAT-001..002`).
+2. **Deterministic Trajectory & Invariant Evals (`webmcp-gate eval`):** Uses a zero-ReDoS polynomial-time $O(|P| \cdot |S|)$ Thompson matcher over Chrome-compatible `evals.json` call graphs (`Ordered`, `Unordered`, `SingleCall`, `$gte`/`$lte`/`$contains`/`$pattern`) to verify `toolSuccessRate` and `recoveryRate` (`100%` required on the built-in **6-case** sales & IPI defense suite).
+3. **End-to-End Cryptographic Simulations (`webmcp-gate simulate all`):** Replays all **4** scenarios (`b2b-rfp`, `hnp-restock`, `adversarial-defense`, `negotiated-reputation-trade`) and emits Ed25519-signed transcripts (`webmcp-simulation-receipt+jws`) for audit sign-off.

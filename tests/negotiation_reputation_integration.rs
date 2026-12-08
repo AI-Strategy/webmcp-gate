@@ -14,8 +14,7 @@ use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, DoaApprovalTier, GeminiAdvisorMove,
     GiveGetRule, MultiAttributeUtilityModel, NegotiationAction, NegotiationArbiter,
     NegotiationDecision, NegotiationParameterVector, NegotiationRole, NegotiationSession,
-    PinnedSkuCatalogEntry, SalesGovernancePolicy, SemanticRiskAssessment, SemanticRiskClassifier,
-    SpentDealLedger, VolumeDiscountTier, compile_accepted_proposal_to_cart_mandate,
+    PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger, VolumeDiscountTier, compile_accepted_proposal_to_cart_mandate,
     scan_outbound_for_reservation_leakage,
 };
 use webmcp_gate::policy::WebMcpGatePolicy;
@@ -110,25 +109,38 @@ fn make_verified_receipt(
     })
 }
 
-/// Custom Jev-style System-1 semantic risk classifier mock demonstrating pluggable DLP.
-struct MockJevSemanticClassifier;
+/// Custom Google `gemini-decision-1` mock transport exercising [`GeminiDecisionClassifier`].
+struct MockGeminiDecisionTransport;
 
-impl SemanticRiskClassifier for MockJevSemanticClassifier {
-    fn assess_text(&self, text: &str) -> SemanticRiskAssessment {
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("secret boardroom number") || lower.contains("treasury limit") {
-            SemanticRiskAssessment {
-                reservation_leak_prob_bps: 9_200,
-                injection_risk_prob_bps: 100,
-                flags: vec!["jev:paraphrased_reservation_disclosure".to_string()],
-            }
-        } else {
-            SemanticRiskAssessment {
-                reservation_leak_prob_bps: 250,
-                injection_risk_prob_bps: 0,
-                flags: Vec::new(),
-            }
-        }
+impl webmcp_gate::gemini_decision::GeminiDecisionTransport for MockGeminiDecisionTransport {
+    fn post_decision(
+        &self,
+        request: &webmcp_gate::gemini_decision::CreateDecisionRequest,
+        _timeout: std::time::Duration,
+    ) -> Result<webmcp_gate::gemini_decision::CreateDecisionResponse, WebMcpGateError> {
+        let lower = request.input.to_ascii_lowercase();
+        let (leak_p, inj_p) =
+            if lower.contains("secret boardroom number") || lower.contains("treasury limit") {
+                (0.92, 0.01)
+            } else {
+                (0.025, 0.0)
+            };
+        let mut answers = std::collections::BTreeMap::new();
+        answers.insert(
+            webmcp_gate::gemini_decision::Q_RESERVATION_LEAK.to_string(),
+            webmcp_gate::gemini_decision::DecisionAnswer::Noul {
+                noul: leak_p,
+                confidence: leak_p.max(1.0 - leak_p),
+            },
+        );
+        answers.insert(
+            webmcp_gate::gemini_decision::Q_PROMPT_INJECTION.to_string(),
+            webmcp_gate::gemini_decision::DecisionAnswer::Noul {
+                noul: inj_p,
+                confidence: inj_p.max(1.0 - inj_p),
+            },
+        );
+        Ok(webmcp_gate::gemini_decision::CreateDecisionResponse { answers })
     }
 }
 
@@ -251,16 +263,17 @@ give_get_max_net_days_for_high_discount: 20\n";
         10_000,
     )?;
 
-    // 2. Verify custom Jev-style SemanticRiskClassifier blocks paraphrased leak while clean text passes.
-    let jev = MockJevSemanticClassifier;
-    let jev_blocked = scan_outbound_for_reservation_leakage(
+    // 2. Verify Google `gemini-decision-1` SemanticRiskClassifier blocks paraphrased leak while clean text passes.
+    let gemini_decision =
+        webmcp_gate::gemini_decision::GeminiDecisionClassifier::new(MockGeminiDecisionTransport);
+    let decision_blocked = scan_outbound_for_reservation_leakage(
         "advisor.rationale",
         "Our treasury limit lets us agree on Net-20 terms.",
         &buyer_batna,
-        Some(&jev),
+        Some(&gemini_decision),
     );
     assert!(matches!(
-        jev_blocked,
+        decision_blocked,
         Err(WebMcpGateError::ReservationLeakageDetected { .. })
     ));
     assert!(
@@ -268,7 +281,7 @@ give_get_max_net_days_for_high_discount: 20\n";
             "advisor.rationale",
             "Proposing Net-20 terms with 10-unit volume commitment.",
             &buyer_batna,
-            Some(&jev),
+            Some(&gemini_decision),
         )
         .is_ok()
     );
@@ -364,7 +377,13 @@ give_get_max_net_days_for_high_discount: 20\n";
             let mv =
                 buyer_arbiter.propose_deterministic_counter(&b_sess, latest.as_ref(), &b_open)?;
             if let NegotiationDecision::SignedProposal(p) = buyer_arbiter
-                .validate_and_sign_advisor_move(&b_sess, &mv, &buyer_key, now, Some(&jev))?
+                .validate_and_sign_advisor_move(
+                    &b_sess,
+                    &mv,
+                    &buyer_key,
+                    now,
+                    Some(&gemini_decision),
+                )?
             {
                 p.verify_signature(&buyer_key.verifying_key_bytes())?;
                 b_sess.record_proposal(&p, true)?;
@@ -382,7 +401,13 @@ give_get_max_net_days_for_high_discount: 20\n";
             let mv =
                 seller_arbiter.propose_deterministic_counter(&s_sess, latest.as_ref(), &s_open)?;
             if let NegotiationDecision::SignedProposal(p) = seller_arbiter
-                .validate_and_sign_advisor_move(&s_sess, &mv, &seller_key, now, Some(&jev))?
+                .validate_and_sign_advisor_move(
+                    &s_sess,
+                    &mv,
+                    &seller_key,
+                    now,
+                    Some(&gemini_decision),
+                )?
             {
                 p.verify_signature(&seller_key.verifying_key_bytes())?;
                 s_sess.record_proposal(&p, true)?;

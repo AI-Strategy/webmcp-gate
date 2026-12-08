@@ -2,7 +2,7 @@
 
 > **Companion Editable Rules Form:** To configure your organization's specific spend ceilings, approved vendors, payment rails, and human approvers, fill out [`CLIENT_SALES_RULES_FORM.md`](../forms/CLIENT_SALES_RULES_FORM.md).
 >
-> **Companion Stack Guides:** [`AGENT_ARCHITECTURE_GUIDE.md`](./AGENT_ARCHITECTURE_GUIDE.md) (Sales Agent) · [`JEV_INTEGRATION_GUIDE.md`](./JEV_INTEGRATION_GUIDE.md) (Jev System One Decisions) · [`LEAN4_VERIFICATION_GUIDE.md`](./LEAN4_VERIFICATION_GUIDE.md) (Lean 4 Formal Proofs)
+> **Companion Stack Guides:** [`AGENT_ARCHITECTURE_GUIDE.md`](./AGENT_ARCHITECTURE_GUIDE.md) (Sales Agent) · [`GEMINI_DECISION_INTEGRATION_GUIDE.md`](./GEMINI_DECISION_INTEGRATION_GUIDE.md) (Jev System One Decisions) · [`LEAN4_VERIFICATION_GUIDE.md`](./LEAN4_VERIFICATION_GUIDE.md) (Lean 4 Formal Proofs)
 
 ---
 

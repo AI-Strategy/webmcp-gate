@@ -2,7 +2,7 @@
 
 > **Companion Architecture Guide:** Read [`AGENT_ARCHITECTURE_GUIDE.md`](../guides/AGENT_ARCHITECTURE_GUIDE.md) for the full agent execution loop, tool-disclosure lifecycle, prompt-injection defenses, and how the Agent coordinates with **Jev** (System One decisions), **`webmcp-gate`** (deterministic Rust enforcement), and **Lean 4** (formal proofs).
 >
-> **Related Forms:** [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) · [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md) · [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md)
+> **Related Forms:** [`CLIENT_SALES_RULES_FORM.md`](./CLIENT_SALES_RULES_FORM.md) · [`GEMINI_DECISION_RULES_FORM.md`](./GEMINI_DECISION_RULES_FORM.md) · [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md)
 
 ---
 
@@ -140,7 +140,7 @@ When the agent hits `PauseForHitl` (`TaskState::InputRequired`), a **Jev** low-c
 | Decision / Action Type | Responsible Layer | Agent's Exact Role |
 | :--- | :---: | :--- |
 | **Drafting customer messages, RFP comparisons, quote summaries** | **Agent (LLM)** | Primary owner. |
-| **Fast triage: intent classification, lead qualification, anomaly/risk scoring, routing** | **Jev (System One)** | Agent passes structured context to Jev and obeys Jev's typed verdict + confidence band (see [`JEV_DECISION_RULES_FORM.md`](./JEV_DECISION_RULES_FORM.md)). |
+| **Fast triage: intent classification, lead qualification, anomaly/risk scoring, routing** | **Jev (System One)** | Agent passes structured context to Jev and obeys Jev's typed verdict + confidence band (see [`GEMINI_DECISION_RULES_FORM.md`](./GEMINI_DECISION_RULES_FORM.md)). |
 | **Catalog filtering, schema rug-pull pinning, secret scrubbing, integer math, mandate/HITL verification, settlement** | **`webmcp-gate` (Rust)** | Agent calls MCP/A2A endpoints; Rust enforces fail-closed outcomes. |
 | **Mathematical soundness of spend ceilings, arithmetic, non-downgrade & state transitions** | **Lean 4 (Formal Proofs)** | Offline/CI proof verification of the deterministic rules (see [`LEAN4_INVARIANTS_FORM.md`](./LEAN4_INVARIANTS_FORM.md)). |
 

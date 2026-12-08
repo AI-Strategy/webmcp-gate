@@ -2736,11 +2736,11 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         });
     }
 
-    // SIM-31: Jev System-One One-Way Safety Ratchet Stress Test (5 Decision Combinations)
+    // SIM-31: Google Gemini Decision 1 One-Way Safety Ratchet Stress Test (5 Decision Combinations)
     {
         let t0 = Instant::now();
-        let actors = derive_actors("sim-31-jev");
-        let domain = "jev.seller.example";
+        let actors = derive_actors("sim-31-gemini-decision");
+        let domain = "decision.seller.example";
         let origin = format!("https://{domain}");
         let webmcp_pol = webmcp_policy_for(domain);
         let sales_pol = sales_policy_for(&actors, "seller-31", &origin, true, 10_000)?; // $100 HNP cap
@@ -2809,15 +2809,17 @@ fn run_full_32_scenario_a2a_commerce_and_negotiation_simulation_matrix()
         results.push(ScenarioRunRecord {
             id: "SIM-31".to_string(),
             category: "Edge Cases".to_string(),
-            title: "Jev System-One One-Way Safety Ratchet (5 Triage/Timeout Vectors)".to_string(),
-            expected_outcome: "Tightening-Only Verified".to_string(),
-            observed_outcome: "Jev tightened redlines/timeouts; could not bypass Rust $100 HNP cap"
+            title: "Gemini Decision 1 One-Way Safety Ratchet (5 Triage/Timeout Vectors)"
                 .to_string(),
+            expected_outcome: "Tightening-Only Verified".to_string(),
+            observed_outcome:
+                "gemini-decision-1 tightened redlines/timeouts; could not bypass Rust $100 HNP cap"
+                    .to_string(),
             passed,
             duration_us: dur_us,
             ledger_mutations: idemp.len(),
             leaks_detected: 0,
-            defense_layer: "Jev System-One Ratchet + verify_ap2_checkout_gate".to_string(),
+            defense_layer: "Gemini Decision 1 Ratchet + verify_ap2_checkout_gate".to_string(),
             error_or_receipt: "5/5 Ratchet Assertions Passed".to_string(),
             metrics: json!({ "ratchetVectors": 5 }),
         });
