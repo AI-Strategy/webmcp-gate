@@ -4,8 +4,27 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
+      - "NOTICE"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
+      - "NOTICE"
+      - ".github/ISSUE_TEMPLATE/**"
+  schedule:
+    # Nightly full sweep including heavy unbounded u128-division CBMC bit-blasting harnesses
+    - cron: "0 6 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -66,14 +85,50 @@ jobs:
         run: cargo test --all-targets
 
   kani-cbmc-bit-precise:
-    name: Kani CBMC Bit-Precise Harnesses (verified_kernel)
+    name: Kani CBMC (${{ matrix.harness }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        harness:
+          - kani_gross_doa_4tier_monotonicity_u64
+          - kani_concession_decay_1indexed_u16
+          - kani_hnp_cumulative_budget_no_overflow
+          - kani_a2a_terminal_and_ucp_latch_irreversible
+          - kani_reputation_bounded_armor_and_slash_zero
+          - kani_principal_and_origin_canonical_idempotence
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install and run Kani Rust Verifier across all 8 verified_kernel harnesses
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Kani CBMC harness (${{ matrix.harness }})
         uses: model-checking/kani-github-action@v1
         with:
-          args: --lib -j --output-format=terse
+          args: --lib --harness ${{ matrix.harness }} --solver cadical
+
+  kani-cbmc-u128-nightly:
+    name: Kani CBMC u128 Division Nightly (${{ matrix.harness }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        harness:
+          - kani_gaap_gross_margin_no_panic_no_undercut
+          - kani_cart_checked_math_conservation_u64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Kani CBMC u128 harness (${{ matrix.harness }})
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: --lib --harness ${{ matrix.harness }} --solver cadical
