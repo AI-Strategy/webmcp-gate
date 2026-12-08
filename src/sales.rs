@@ -1093,8 +1093,11 @@ impl<'de> Deserialize<'de> for IntentMandate {
                         .map_err(D::Error::custom)?;
                 } else {
                     let mid_bytes = base64url_decode(mid).map_err(D::Error::custom)?;
+                    let mid_val =
+                        crate::jcs::parse_strict_ijson_slice(&mid_bytes, crate::jcs::MAX_JCS_DEPTH)
+                            .map_err(D::Error::custom)?;
                     let parsed: IntentSdJwsAttachment =
-                        serde_json::from_slice(&mid_bytes).map_err(D::Error::custom)?;
+                        serde_json::from_value(mid_val).map_err(D::Error::custom)?;
                     if &parsed.sd_max_amount_commitment_sha256 != commit_hex {
                         return Err(D::Error::custom(
                             "IntentMandate sdMaxAmountCommitmentSha256 conflicts with signed JWS attachment",
@@ -1154,12 +1157,17 @@ impl IntentMandate {
             return Ok(None);
         }
         let mid_bytes = base64url_decode(mid)?;
-        let attachment: IntentSdJwsAttachment =
-            serde_json::from_slice(&mid_bytes).map_err(|e| {
-                WebMcpGateError::SalesMandateError(format!(
-                    "invalid IntentMandate SD-JWT-VC attachment JSON: {e}"
-                ))
-            })?;
+        let mid_val = crate::jcs::parse_strict_ijson_slice(&mid_bytes, crate::jcs::MAX_JCS_DEPTH)
+            .map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid IntentMandate SD-JWT-VC attachment JSON: {e}"
+            ))
+        })?;
+        let attachment: IntentSdJwsAttachment = serde_json::from_value(mid_val).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid IntentMandate SD-JWT-VC attachment JSON: {e}"
+            ))
+        })?;
         let _ = CanonicalHex64::parse(&attachment.sd_max_amount_commitment_sha256)?;
         Ok(Some(attachment.sd_max_amount_commitment_sha256))
     }
@@ -2116,9 +2124,13 @@ impl WebAuthnHitlAssertion {
                 ))
             })?
         };
-        let client_data: Value = serde_json::from_slice(&client_data_bytes).map_err(|e| {
-            WebMcpGateError::SalesMandateError(format!("invalid WebAuthn clientDataJSON: {e}"))
-        })?;
+        let client_data: Value =
+            crate::jcs::parse_strict_ijson_slice(&client_data_bytes, crate::jcs::MAX_JCS_DEPTH)
+                .map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid WebAuthn clientDataJSON: {e}"
+                    ))
+                })?;
 
         if client_data.get("type").and_then(Value::as_str) != Some("webauthn.get") {
             return Err(WebMcpGateError::SalesMandateError(
@@ -2492,8 +2504,11 @@ impl<'de> Deserialize<'de> for HitlApprovalTicket {
                         .map_err(D::Error::custom)?;
                 } else {
                     let mid_bytes = base64url_decode(mid).map_err(D::Error::custom)?;
+                    let mid_val =
+                        crate::jcs::parse_strict_ijson_slice(&mid_bytes, crate::jcs::MAX_JCS_DEPTH)
+                            .map_err(D::Error::custom)?;
                     let jws_binding: HitlTicketScopeBinding =
-                        serde_json::from_slice(&mid_bytes).map_err(D::Error::custom)?;
+                        serde_json::from_value(mid_val).map_err(D::Error::custom)?;
                     if jws_binding != wire_binding {
                         return Err(D::Error::custom(
                             "HitlApprovalTicket JSON scope fields conflict with signed JWS binding",
@@ -2565,7 +2580,13 @@ impl HitlApprovalTicket {
             return Ok(None);
         }
         let mid_bytes = base64url_decode(mid)?;
-        let binding: HitlTicketScopeBinding = serde_json::from_slice(&mid_bytes).map_err(|e| {
+        let mid_val = crate::jcs::parse_strict_ijson_slice(&mid_bytes, crate::jcs::MAX_JCS_DEPTH)
+            .map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid HitlApprovalTicket scope binding JSON: {e}"
+            ))
+        })?;
+        let binding: HitlTicketScopeBinding = serde_json::from_value(mid_val).map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
                 "invalid HitlApprovalTicket scope binding JSON: {e}"
             ))
@@ -4247,6 +4268,55 @@ pub fn verify_ap2_checkout_gate_extended(
     worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
     gate_signer: &Ed25519Identity,
 ) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
+    verify_ap2_checkout_gate_internal(
+        input,
+        security_ctx,
+        webmcp_policy,
+        sales_policy,
+        ledger,
+        worm_log,
+        gate_signer,
+        None,
+    )
+}
+
+/// Verifies a consequential UCP/AP2 sales checkout request with an explicit [`crate::lean_cosigner::LeanSpecSidecar`]
+/// runtime co-signer (`SOTA-01`), failing closed if the Lean 4 `webmcp-spec-oracle` subprocess fails
+/// verification or diverges from the Rust verified kernel verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_ap2_checkout_gate_with_cosigner(
+    input: &Ap2CheckoutGateInput<'_>,
+    security_ctx: &Ap2CheckoutSecurityContext<'_>,
+    webmcp_policy: &WebMcpGatePolicy,
+    sales_policy: &SalesGatePolicy,
+    ledger: &mut IdempotencyLedger,
+    worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
+    gate_signer: &Ed25519Identity,
+    lean_cosigner: &crate::lean_cosigner::LeanSpecSidecar,
+) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
+    verify_ap2_checkout_gate_internal(
+        input,
+        security_ctx,
+        webmcp_policy,
+        sales_policy,
+        ledger,
+        worm_log,
+        gate_signer,
+        Some(lean_cosigner),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_ap2_checkout_gate_internal(
+    input: &Ap2CheckoutGateInput<'_>,
+    security_ctx: &Ap2CheckoutSecurityContext<'_>,
+    webmcp_policy: &WebMcpGatePolicy,
+    sales_policy: &SalesGatePolicy,
+    ledger: &mut IdempotencyLedger,
+    worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
+    gate_signer: &Ed25519Identity,
+    explicit_cosigner: Option<&crate::lean_cosigner::LeanSpecSidecar>,
+) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
     // 1. Configurable caller exclusion (`forbidden_callers`), fail-closed flags, and unbound-key check.
     webmcp_policy.validate_caller(input.caller_id)?;
     if !webmcp_policy.enable_ap2_gated_sales || !sales_policy.enable_ap2_gated_sales {
@@ -4711,7 +4781,8 @@ pub fn verify_ap2_checkout_gate_extended(
         (None, None)
     };
 
-    // 9. Mint verified kernel `AdmittedAp2Settlement` capability witness (`SOTA-01`).
+    // 9. Mint verified kernel `AdmittedAp2Settlement` capability witness and co-evaluate with
+    //    `LeanSpecSidecar` when active (`SOTA-01`).
     let settlement_witness = decide_ap2_settlement(
         checkout_hash_hex.to_bytes(),
         true,
@@ -4724,6 +4795,38 @@ pub fn verify_ap2_checkout_gate_extended(
         verified_hitl_hash.is_some(),
     )
     .map_err(|e| e.into_gate_error(&checkout_hash))?;
+
+    let cosign_req = crate::lean_cosigner::KernelOracleRequest::MandateA2a(
+        crate::lean_cosigner::Ap2AndA2aKernelInput {
+            task_id: format!("ap2-checkout-{}", input.cart.cart_id),
+            current_state: crate::verified_kernel::KernelA2aTaskLifecycle::Working,
+            prior_security_locked: input.ucp_security_locked,
+            request_enables_security_extension: input.ucp_security_locked,
+            require_auth: true,
+            has_verified_auth: true,
+            target_tier: crate::verified_kernel::KernelSafetyTier::ConsequentialMandateGated,
+            checkout_hash_hex: checkout_hash.clone(),
+            signatures_and_kids_verified: true,
+            intent_max_amount_minor: effective_intent_max_amount_minor,
+            cart_total_minor: input.cart.total_amount_minor,
+            rolling_hnp_spent_minor: rolling_spent_before,
+            max_per_tx_minor,
+            max_rolling_window_minor: max_rolling_minor,
+            has_unacknowledged_failure_taint: has_mid_chain_failure_taint,
+            has_verified_hitl_ticket: verified_hitl_hash.is_some(),
+            has_verified_x402: false,
+        },
+    );
+    let cosign_verdict = match explicit_cosigner {
+        Some(sidecar) => sidecar.co_evaluate(&cosign_req, input.cart.total_amount_minor)?,
+        None => crate::lean_cosigner::LeanSpecSidecar::co_evaluate_from_env(
+            &cosign_req,
+            input.cart.total_amount_minor,
+        )?,
+    };
+    if let crate::lean_cosigner::KernelOracleResponse::Reject { error_class } = cosign_verdict {
+        return Err(error_class.into_gate_error(&checkout_hash));
+    }
 
     // 9a. Read-only pre-seal HNP window capacity check so post-seal commit never fails (`RT-37`).
     if verified_hitl_hash.is_none() {
@@ -4916,7 +5019,11 @@ fn decode_x402_header_json<T: for<'de> Deserialize<'de>>(
     } else {
         base64url_decode(trimmed)?
     };
-    serde_json::from_slice(&bytes).map_err(|e| {
+    let ijson_val = crate::jcs::parse_strict_ijson_slice(&bytes, crate::jcs::MAX_JCS_DEPTH)
+        .map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!("invalid {label} I-JSON payload: {e}"))
+        })?;
+    serde_json::from_value(ijson_val).map_err(|e| {
         WebMcpGateError::SalesMandateError(format!("invalid {label} JSON payload: {e}"))
     })
 }

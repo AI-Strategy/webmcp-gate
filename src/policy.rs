@@ -954,7 +954,8 @@ pub enum ToolSearchDetailLevel {
     Full,
 }
 
-/// Progressive-disclosure summary record emitted by [`PinnedToolRegistry::search_tools`].
+/// Progressive-disclosure summary record emitted by [`PinnedToolRegistry::pin_tools`] and
+/// [`PinnedToolRegistry::search_tools`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PinnedToolSummary {
@@ -969,6 +970,13 @@ pub struct PinnedToolSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<WebMcpToolAnnotations>,
     pub schema_jcs_blake3: String,
+    #[serde(
+        rename = "capability_token",
+        alias = "capabilityToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capability_token: Option<WebMcpCapabilityToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -987,6 +995,7 @@ impl PinnedToolSummary {
                 safety_tier: None,
                 annotations: None,
                 schema_jcs_blake3: tool.schema_jcs_blake3.clone(),
+                capability_token: None,
                 input_schema: None,
                 output_schema: None,
             },
@@ -998,6 +1007,7 @@ impl PinnedToolSummary {
                 safety_tier: Some(classify_tool_safety_tier(tool)),
                 annotations: Some(tool.annotations.clone()),
                 schema_jcs_blake3: tool.schema_jcs_blake3.clone(),
+                capability_token: None,
                 input_schema: None,
                 output_schema: None,
             },
@@ -1009,6 +1019,7 @@ impl PinnedToolSummary {
                 safety_tier: Some(classify_tool_safety_tier(tool)),
                 annotations: Some(tool.annotations.clone()),
                 schema_jcs_blake3: tool.schema_jcs_blake3.clone(),
+                capability_token: None,
                 input_schema: Some(tool.input_schema.clone()),
                 output_schema: tool.output_schema.clone(),
             },
@@ -1026,10 +1037,15 @@ impl PinnedToolSummary {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebMcpCapabilityToken {
     pub origin: String,
+    #[serde(alias = "tool_name")]
     pub tool_name: String,
+    #[serde(alias = "safety_tier")]
     pub safety_tier: SalesToolSafetyTier,
+    #[serde(alias = "schema_jcs_blake3")]
     pub schema_jcs_blake3: String,
+    #[serde(alias = "nav_epoch")]
     pub nav_epoch: u64,
+    #[serde(alias = "mac_blake3_hex")]
     pub mac_blake3_hex: String,
 }
 
@@ -1427,11 +1443,15 @@ impl PinnedToolRegistry {
 
             canonical_tool.schema_jcs_blake3 = digest;
 
-            let summary = PinnedToolSummary::from_pinned_tool(
+            let mut summary = PinnedToolSummary::from_pinned_tool(
                 &canonical_tool,
                 ToolSearchDetailLevel::Summary,
             );
+            let tool_name = canonical_tool.name.clone();
             self.by_origin_and_name.insert(key, canonical_tool);
+            let canon_origin = CanonicalOrigin::parse(&norm_origin)?;
+            let cap_token = self.issue_capability_token(&canon_origin, &tool_name)?;
+            summary.capability_token = Some(cap_token);
             summaries.push(summary);
         }
 
@@ -1471,7 +1491,18 @@ impl PinnedToolRegistry {
                         || origin_l.contains(term)
                 })
             })
-            .map(|tool| PinnedToolSummary::from_pinned_tool(tool, detail))
+            .map(|tool| {
+                let mut summary = PinnedToolSummary::from_pinned_tool(tool, detail);
+                if matches!(
+                    detail,
+                    ToolSearchDetailLevel::Summary | ToolSearchDetailLevel::Full
+                ) && let Ok(canon_origin) = CanonicalOrigin::parse(&tool.origin)
+                    && let Ok(cap_token) = self.issue_capability_token(&canon_origin, &tool.name)
+                {
+                    summary.capability_token = Some(cap_token);
+                }
+                summary
+            })
             .collect()
     }
 

@@ -39,26 +39,28 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use webmcp_gate::a2a::{
-    A2A_PROTOCOL_VERSION_V1, A2aExecutionContext, A2aTaskStore, AuthenticatedCaller,
-    VerifiedA2aAuthProof, WELL_KNOWN_AGENT_CARD_PATH, build_seller_sales_agent_card,
-    handle_a2a_jsonrpc_with_context,
+    A2A_PROTOCOL_VERSION_V1, A2aExecutionContext, A2aTaskStore, WELL_KNOWN_AGENT_CARD_PATH,
+    build_seller_sales_agent_card, handle_a2a_jsonrpc_with_context,
 };
 use webmcp_gate::attestation::{
     CheckpointedMerkleWormLog, Ed25519Identity, IdentityCustodyProvider, JwsArtifactTyp,
-    base64url_encode, compute_ed25519_jwk_thumbprint_rfc7638, verify_dpop_proof,
+    base64url_encode,
 };
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::evals::{
     canonical_a2a_seller_tool_surface, lint_webmcp_tool_surface, parse_chrome_evals_json,
     run_builtin_a2a_sales_eval_suite,
 };
+use webmcp_gate::jcs::{MAX_JCS_DEPTH, parse_strict_ijson, validate_strict_ijson_value};
+use webmcp_gate::lean_cosigner::LeanSpecSidecar;
 use webmcp_gate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, GeminiAdvisorMove, MultiAttributeUtilityModel,
     NegotiationArbiter, NegotiationDecision, NegotiationProposal, NegotiationRole,
     NegotiationSession, PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger,
 };
 use webmcp_gate::policy::{
-    PinnedToolRegistry, ProjectedWebMcpTool, ToolSearchDetailLevel, WebMcpGatePolicy,
+    PinnedToolRegistry, ProjectedWebMcpTool, ToolSearchDetailLevel, WebMcpCapabilityToken,
+    WebMcpGatePolicy,
 };
 use webmcp_gate::producer::{
     OriginTrialDeliveryMode, SellerDeclarativeFormSpec, SellerFieldInputKind, SellerFormFieldSpec,
@@ -82,14 +84,14 @@ use webmcp_gate::skills::{
     try_mcp_skills_capabilities_for_version,
 };
 use webmcp_gate::types::{
-    BoundedLruMap, CanonicalCallerId, CanonicalHex64, CompanyId, CurrencyCode, CurrencySpec,
+    BoundedLruMap, CanonicalCallerId, CanonicalHex64, CanonicalOrigin, CurrencyCode, CurrencySpec,
     PrincipalId,
 };
 use webmcp_gate::verified_kernel::u128_anchor_70_pct;
 use webmcp_gate::yaml_safe::{GovernanceYamlRules, parse_governance_yaml_rules};
 use webmcp_gate::{
     build_mcp_elicitation_create_hitl_request, discover_and_pin_live_cdp_tools,
-    invoke_pinned_readonly_cdp_tool,
+    invoke_pinned_readonly_cdp_tool_with_capability_token,
 };
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
@@ -585,6 +587,9 @@ impl McpSessionState {
             None => None,
         };
 
+        // SOTA-01: Validate and warm optional Lean 4 co-signer sidecar (`WEBMCP_GATE_LEAN_COSIGNER_MODE`).
+        let _ = LeanSpecSidecar::ensure_warm_from_env()?;
+
         Ok(Self {
             custody,
             gate_signer,
@@ -736,7 +741,7 @@ fn run_doctor() -> i32 {
 fn load_tools_from_file(path: &str) -> Result<Vec<ProjectedWebMcpTool>, WebMcpGateError> {
     let raw = fs::read_to_string(path)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to read '{path}': {e}")))?;
-    let val: Value = serde_json::from_str(&raw)
+    let val: Value = parse_strict_ijson(&raw, MAX_JCS_DEPTH)
         .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid JSON in '{path}': {e}")))?;
     let tools_val = if val.is_array() {
         val
@@ -1086,7 +1091,8 @@ fn build_mcp_tools_list() -> Value {
                 "outputSchema": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "object", "description": "Full ProjectedWebMcpTool definition including schema_jcs_blake3." }
+                        "tool": { "type": "object", "description": "Full ProjectedWebMcpTool definition including schema_jcs_blake3." },
+                        "capability_token": { "type": "object", "description": "Navigation-epoch-bound WebMcpCapabilityToken authorizing invocation of this pinned tool." }
                     },
                     "required": ["tool"]
                 },
@@ -1100,7 +1106,7 @@ fn build_mcp_tools_list() -> Value {
             },
             {
                 "name": "webmcp_invoke_readonly_tool",
-                "description": "Invoke a pinned read-only WebMCP tool over loopback CDP with mandatory JCS-BLAKE3 rug-pull digest verification (origin + tool_name + expected_schema_jcs_blake3 + optional catalog_filter).",
+                "description": "Invoke a pinned read-only WebMCP tool over loopback CDP with mandatory JCS-BLAKE3 rug-pull digest and navigation-epoch capability_token verification (origin + tool_name + expected_schema_jcs_blake3 + capability_token + optional catalog_filter).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1120,6 +1126,10 @@ fn build_mcp_tools_list() -> Value {
                             "type": "string",
                             "description": "64-hex RFC 8785 JCS BLAKE3 schema digest pinned during discovery to prevent rug-pull attacks."
                         },
+                        "capability_token": {
+                            "type": "object",
+                            "description": "Navigation-epoch-bound keyed-BLAKE3 WebMcpCapabilityToken issued by webmcp_discover_tools or webmcp_search_tools (SOTA-06)."
+                        },
                         "catalog_filter": {
                             "type": "object",
                             "description": "Optional out-of-context CatalogFilterSpec (query, max_price_minor, in_stock_only, select_fields, limit)."
@@ -1129,7 +1139,7 @@ fn build_mcp_tools_list() -> Value {
                             "description": "JSON object of arguments passed to the pinned read-only WebMCP tool."
                         }
                     },
-                    "required": ["caller_id", "origin", "tool_name", "expected_schema_jcs_blake3", "input"],
+                    "required": ["caller_id", "origin", "tool_name", "expected_schema_jcs_blake3", "capability_token", "input"],
                     "additionalProperties": false
                 },
                 "outputSchema": {
@@ -2382,13 +2392,22 @@ fn handle_negotiate_validate_move(
     let signer = mcp_session
         .custody
         .derive_scoped_identity("webmcp-gate.mcp.negotiator.v0.4", &agent_principal)?;
-    let decision = arbiter.validate_and_sign_advisor_move(
-        &neg_session,
+    let decision = match arbiter.validate_and_sign_advisor_move_stateful(
+        &mut neg_session,
         &advisor_move,
         &signer,
         now_unix,
         Some(&DeterministicHeuristicClassifier),
-    )?;
+    ) {
+        Ok(dec) => dec,
+        Err(err) => {
+            // RT-26 & SOTA-08: Persist incremented `round_retry_count` / `WalkedAway` lockout BEFORE propagating `Err`!
+            mcp_session
+                .negotiation_sessions
+                .insert(sess_key, neg_session, now_unix);
+            return Err(err);
+        }
+    };
     if let NegotiationDecision::SignedProposal(ref signed_prop) = decision {
         let prop_hash = neg_session.record_proposal(signed_prop, true)?;
         if signed_prop.action == webmcp_gate::negotiation::NegotiationAction::Accept {
@@ -2651,17 +2670,25 @@ fn dispatch_mcp_tool(
                 .get("tool_name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| WebMcpGateError::InvalidJson("missing 'tool_name'".to_string()))?;
-            let tool = session.registry.inspect_tool(origin, name).ok_or_else(|| {
-                WebMcpGateError::InvalidJson(format!(
-                    "tool '{name}' on origin '{origin}' is not pinned in this session; call webmcp_discover_tools first"
-                ))
-            })?;
-            Ok(json!({ "tool": tool }))
+            let tool = session
+                .registry
+                .inspect_tool(origin, name)
+                .cloned()
+                .ok_or_else(|| {
+                    WebMcpGateError::InvalidJson(format!(
+                        "tool '{name}' on origin '{origin}' is not pinned in this session; call webmcp_discover_tools first"
+                    ))
+                })?;
+            let canon_origin = CanonicalOrigin::parse(&tool.origin)?;
+            let cap_token = session
+                .registry
+                .issue_capability_token(&canon_origin, &tool.name)?;
+            Ok(json!({ "tool": tool, "capability_token": cap_token }))
         }
         "webmcp_invoke_readonly_tool" => {
             if args.get("tool").is_some() {
                 return Err(WebMcpGateError::InvalidJson(
-                    "RT-08 violation: legacy unpinned 'tool' object argument has been removed; call webmcp_discover_tools and pass (origin, tool_name, expected_schema_jcs_blake3)".to_string(),
+                    "RT-08 violation: legacy unpinned 'tool' object argument has been removed; call webmcp_discover_tools and pass (origin, tool_name, expected_schema_jcs_blake3, capability_token)".to_string(),
                 ));
             }
             let caller = effective_caller.as_deref().ok_or_else(|| {
@@ -2693,6 +2720,20 @@ fn dispatch_mcp_tool(
                     )
                 })?;
             let _ = CanonicalHex64::parse(expected_digest)?;
+            let cap_token_val = args
+                .get("capability_token")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    WebMcpGateError::AttestationError(
+                        "missing required 'capability_token' (SOTA-06)".to_string(),
+                    )
+                })?;
+            let cap_token: WebMcpCapabilityToken = serde_json::from_value(cap_token_val.clone())
+                .map_err(|e| {
+                    WebMcpGateError::AttestationError(format!(
+                        "invalid WebMcpCapabilityToken in 'capability_token' (SOTA-06): {e}"
+                    ))
+                })?;
             let input_obj = args.get("input").cloned().ok_or_else(|| {
                 WebMcpGateError::InvalidJson("missing required 'input' object".to_string())
             })?;
@@ -2710,14 +2751,15 @@ fn dispatch_mcp_tool(
                 }
                 _ => None,
             };
-            invoke_pinned_readonly_cdp_tool(
+            invoke_pinned_readonly_cdp_tool_with_capability_token(
                 caller,
                 origin,
                 name,
                 expected_digest,
+                &cap_token,
                 &input_obj,
                 filter_spec.as_ref(),
-                &session.registry,
+                &mut session.registry,
                 policy,
             )
             .map(|(output, receipt)| json!({ "output": output, "audit_receipt": receipt }))
@@ -2816,6 +2858,7 @@ fn dispatch_mcp_tool(
             let a2a_req = args.get("request").ok_or_else(|| {
                 WebMcpGateError::InvalidJson("missing 'request' JSON-RPC 2.0 object".to_string())
             })?;
+            validate_strict_ijson_value(a2a_req, MAX_JCS_DEPTH)?;
             let now_unix = args
                 .get("now_unix")
                 .and_then(Value::as_u64)
@@ -2831,9 +2874,24 @@ fn dispatch_mcp_tool(
                 &[],
             );
 
-            let authenticated_caller = if let Some(dpop_jws) =
-                args.get("dpop_proof").and_then(Value::as_str)
-            {
+            let projected_tools = BTreeMap::new();
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: ext_header,
+                caller: None,
+                webmcp_policy: policy,
+                sales_policy: &session.sales_policy,
+                idempotency_ledger: &mut session.idempotency_ledger,
+                x402_replay_ledger: &mut session.x402_replay_ledger,
+                reputation_ledger: &session.reputation_ledger,
+                reputation_policy: &session.reputation_policy,
+                worm_log: &mut session.worm_log,
+                gate_signer: &session.gate_signer,
+                projected_tools: &projected_tools,
+                now_unix,
+            };
+
+            if let Some(dpop_jws) = args.get("dpop_proof").and_then(Value::as_str) {
                 let caller_raw = effective_caller.as_deref().ok_or_else(|| {
                     WebMcpGateError::DpopVerificationFailed(
                         "dpop_proof requires 'caller_id'".to_string(),
@@ -2855,55 +2913,18 @@ fn dispatch_mcp_tool(
                             "dpop_proof requires 'caller_kid'".to_string(),
                         )
                     })?;
-                let caller_pid = PrincipalId::parse(caller_raw)?;
-                let company_cid = CompanyId::parse(company_raw)?;
-                let key_rec = session.sales_policy.resolve_bound_buyer_key(
+                // SOTA-09: Authenticate against persistent `session.a2a_store.dpop_jti_cache`!
+                let _ = ctx.authenticate_dpop_caller(
+                    &mut session.a2a_store,
+                    caller_raw,
+                    company_raw,
                     kid_raw,
-                    &company_cid,
-                    &caller_pid,
-                )?;
-                let expected_jkt = compute_ed25519_jwk_thumbprint_rfc7638(&key_rec.verifying_key)?;
-                let mut dpop_cache = BoundedLruMap::new(1_024, 86_400);
-                let verified = verify_dpop_proof(
                     dpop_jws,
-                    "POST",
-                    DEFAULT_A2A_ENDPOINT_URL,
                     None,
-                    Some(&expected_jkt),
-                    now_unix,
-                    300,
-                    &mut dpop_cache,
+                    "POST",
                 )?;
-                Some(AuthenticatedCaller {
-                    caller_id: caller_pid,
-                    company_id: company_cid,
-                    auth_proof: VerifiedA2aAuthProof::DpopBoundJwt {
-                        sub: caller_raw.to_string(),
-                        aud: DEFAULT_A2A_ENDPOINT_URL.to_string(),
-                        jti: verified.claims.jti,
-                        cnf_jkt: verified.jkt,
-                    },
-                })
-            } else {
-                None
-            };
+            }
 
-            let projected_tools = BTreeMap::new();
-            let mut ctx = A2aExecutionContext {
-                agent_card: &card,
-                raw_extension_header: ext_header,
-                caller: authenticated_caller,
-                webmcp_policy: policy,
-                sales_policy: &session.sales_policy,
-                idempotency_ledger: &mut session.idempotency_ledger,
-                x402_replay_ledger: &mut session.x402_replay_ledger,
-                reputation_ledger: &session.reputation_ledger,
-                reputation_policy: &session.reputation_policy,
-                worm_log: &mut session.worm_log,
-                gate_signer: &session.gate_signer,
-                projected_tools: &projected_tools,
-                now_unix,
-            };
             let response =
                 handle_a2a_jsonrpc_with_context(a2a_req, &mut session.a2a_store, &mut ctx);
             Ok(json!({
@@ -3242,9 +3263,16 @@ fn run_mcp_stdio_with_io<R: BufRead, W: Write>(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-                    write_jsonrpc_error_line(stdout, -32700, "Invalid JSON-RPC payload");
-                    continue;
+                let req = match parse_strict_ijson(trimmed, MAX_JCS_DEPTH) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_jsonrpc_error_line(
+                            stdout,
+                            -32700,
+                            &format!("Invalid JSON-RPC / RFC 7493 I-JSON payload: {e}"),
+                        );
+                        continue;
+                    }
                 };
                 if !req.is_object() {
                     write_jsonrpc_error_line(
@@ -3384,6 +3412,7 @@ mod tests {
             "origin",
             "tool_name",
             "expected_schema_jcs_blake3",
+            "capability_token",
             "input",
         ] {
             assert!(req_fields.contains(&required_key));

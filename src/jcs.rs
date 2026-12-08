@@ -250,6 +250,83 @@ pub fn parse_strict_ijson(raw: &str, max_depth: usize) -> Result<Value, WebMcpGa
     parse_json_with_visitor(raw, max_depth, true)
 }
 
+/// Byte-slice entrypoint for [`parse_strict_ijson`], rejecting non-UTF-8 sequences fail-closed (`SOTA-05`).
+pub fn parse_strict_ijson_slice(raw: &[u8], max_depth: usize) -> Result<Value, WebMcpGateError> {
+    let text = core::str::from_utf8(raw).map_err(|e| {
+        WebMcpGateError::CanonicalJsonError(format!("invalid UTF-8 in I-JSON payload: {e}"))
+    })?;
+    parse_strict_ijson(text, max_depth)
+}
+
+/// Validates an already-parsed [`serde_json::Value`] tree against RFC 7493 I-JSON depth (`<= max_depth`),
+/// NUL-free object member names, finite numbers, and `±(2^53 - 1)` safe-integer bounds (`SOTA-05`).
+pub fn validate_strict_ijson_value(value: &Value, max_depth: usize) -> Result<(), WebMcpGateError> {
+    fn walk(v: &Value, depth: usize, max_depth: usize) -> Result<(), WebMcpGateError> {
+        match v {
+            Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    if !(MIN_IJSON_SAFE_INT..=MAX_IJSON_SAFE_INT).contains(&i) {
+                        return Err(WebMcpGateError::CanonicalJsonError(format!(
+                            "integer {i} exceeds RFC 7493 I-JSON safe range [{MIN_IJSON_SAFE_INT}, {MAX_IJSON_SAFE_INT}]"
+                        )));
+                    }
+                    Ok(())
+                } else if let Some(u) = n.as_u64() {
+                    if u > MAX_IJSON_SAFE_UINT {
+                        return Err(WebMcpGateError::CanonicalJsonError(format!(
+                            "unsigned integer {u} exceeds RFC 7493 I-JSON safe maximum {MAX_IJSON_SAFE_UINT}"
+                        )));
+                    }
+                    Ok(())
+                } else if let Some(f) = n.as_f64() {
+                    if !f.is_finite() {
+                        return Err(WebMcpGateError::CanonicalJsonError(
+                            "non-finite floating-point number rejected in I-JSON".to_string(),
+                        ));
+                    }
+                    Ok(())
+                } else {
+                    Err(WebMcpGateError::CanonicalJsonError(
+                        "JSON number exceeds RFC 7493 I-JSON bounds".to_string(),
+                    ))
+                }
+            }
+            Value::Array(arr) => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > max_depth {
+                    return Err(WebMcpGateError::CanonicalJsonError(format!(
+                        "JSON array nesting depth {next_depth} exceeds maximum allowed depth {max_depth}"
+                    )));
+                }
+                for item in arr {
+                    walk(item, next_depth, max_depth)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > max_depth {
+                    return Err(WebMcpGateError::CanonicalJsonError(format!(
+                        "JSON object nesting depth {next_depth} exceeds maximum allowed depth {max_depth}"
+                    )));
+                }
+                for (k, child) in map {
+                    if k.contains('\0') {
+                        return Err(WebMcpGateError::CanonicalJsonError(
+                            "RFC 7493 I-JSON forbids NUL (U+0000) bytes in object member names"
+                                .to_string(),
+                        ));
+                    }
+                    walk(child, next_depth, max_depth)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    walk(value, 0, max_depth)
+}
+
 /// Parses raw JSON with duplicate-key rejection, NUL-key rejection, and `depth <= MAX_JCS_DEPTH`,
 /// then serializes deterministic RFC 8785 JCS UTF-8 bytes (exact 64-bit integer mode, `RT-48`).
 pub fn canonicalize_jcs_str(raw: &str) -> Result<Vec<u8>, WebMcpGateError> {

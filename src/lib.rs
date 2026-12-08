@@ -38,12 +38,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdp::{LoopbackCdpClient, resolve_active_page_cdp_endpoint};
 use crate::error::WebMcpGateError;
-use crate::policy::{PinnedToolRegistry, PinnedToolSummary, ProjectedWebMcpTool, WebMcpGatePolicy};
+use crate::policy::{
+    PinnedToolRegistry, PinnedToolSummary, ProjectedWebMcpTool, WebMcpCapabilityToken,
+    WebMcpGatePolicy,
+};
 use crate::sanitizer::{
-    CatalogFilterSpec, SanitizedToolOutput, SpotlightingMode, filter_sales_catalog_value,
-    sanitize_and_scrub_tool_output_with_policy, validate_projected_tool,
+    CatalogFilterSpec, SanitizedToolOutput, SpotlightingMode, SpotlightingNonce,
+    filter_sales_catalog_value, sanitize_and_scrub_tool_output_with_nonce, validate_projected_tool,
     validate_value_against_output_schema,
 };
+use crate::types::CanonicalOrigin;
 
 /// Default loopback CDP WebSocket timeout used by live discovery and invocation helpers.
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -239,14 +243,17 @@ pub fn invoke_live_readonly_cdp_tool(
     let raw_output = serde_json::to_string(&exec.result)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
-    // RT-08: Unconditionally enforce untrusted spotlighting (`true`) on live browser outputs.
-    let sanitized = sanitize_and_scrub_tool_output_with_policy(
+    // RT-08 & SOTA-02: Unconditionally enforce untrusted spotlighting (`true`) with a fresh
+    // 128-bit CSPRNG `SpotlightingNonce` and kernel `SanitizedOutputEnvelope` witness.
+    let spotlight_nonce = SpotlightingNonce::from_csprng()?;
+    let sanitized = sanitize_and_scrub_tool_output_with_nonce(
         &tool.origin,
         &tool.name,
         &raw_output,
         true,
         SpotlightingMode::XmlDelimiter,
         policy,
+        Some(&spotlight_nonce),
     )?;
     let receipt = WebMcpAuditReceipt::seal(
         "invoke_readonly_tool",
@@ -310,14 +317,100 @@ pub fn invoke_pinned_readonly_cdp_tool(
     let raw_output = serde_json::to_string(&projected_value)
         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
-    // RT-08: Unconditionally enforce untrusted spotlighting (`true`) on live browser outputs.
-    let sanitized = sanitize_and_scrub_tool_output_with_policy(
+    // RT-08 & SOTA-02: Unconditionally enforce untrusted spotlighting (`true`) with a fresh
+    // 128-bit CSPRNG `SpotlightingNonce` and kernel `SanitizedOutputEnvelope` witness.
+    let spotlight_nonce = SpotlightingNonce::from_csprng()?;
+    let sanitized = sanitize_and_scrub_tool_output_with_nonce(
         &pinned_tool.origin,
         &pinned_tool.name,
         &raw_output,
         true,
         SpotlightingMode::XmlDelimiter,
         policy,
+        Some(&spotlight_nonce),
+    )?;
+    let receipt = WebMcpAuditReceipt::seal(
+        "invoke_pinned_readonly_tool",
+        caller_id,
+        &pinned_tool.origin,
+        Some(&pinned_tool.name),
+        policy.read_only_only_mvp,
+        true,
+        &sanitized.output_blake3_hex,
+    );
+    Ok((sanitized, receipt))
+}
+
+/// Invokes a pinned read-only WebMCP tool after verifying both its session-scoped,
+/// navigation-epoch-bound [`WebMcpCapabilityToken`] (`SOTA-06`) and `expected_schema_jcs_blake3`
+/// (`RT-08`), advancing `registry`'s `nav_epoch` automatically if execution triggers navigation,
+/// and wrapping output in a fresh 128-bit CSPRNG [`SpotlightingNonce`] envelope (`SOTA-02`).
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
+    caller_id: &str,
+    origin: &str,
+    tool_name: &str,
+    expected_schema_jcs_blake3: &str,
+    capability_token: &WebMcpCapabilityToken,
+    input_object: &serde_json::Value,
+    filter_spec: Option<&CatalogFilterSpec>,
+    registry: &mut PinnedToolRegistry,
+    policy: &WebMcpGatePolicy,
+) -> Result<(SanitizedToolOutput, WebMcpAuditReceipt), WebMcpGateError> {
+    policy.validate_caller(caller_id)?;
+    let canonical_origin_str = policy.validate_origin(origin)?;
+    let canonical_origin = CanonicalOrigin::parse(&canonical_origin_str)?;
+
+    let pinned_tool = registry
+        .verify_capability_token(capability_token, &canonical_origin, tool_name)?
+        .clone();
+    if capability_token.schema_jcs_blake3 != expected_schema_jcs_blake3 {
+        return Err(WebMcpGateError::ToolRugPullDetected {
+            origin: canonical_origin_str,
+            tool_name: tool_name.to_string(),
+            expected_digest: expected_schema_jcs_blake3.to_string(),
+            actual_digest: capability_token.schema_jcs_blake3.clone(),
+        });
+    }
+    registry.verify_pinned_digest(&pinned_tool, expected_schema_jcs_blake3)?;
+    validate_projected_tool(&pinned_tool, policy)?;
+    policy.validate_tool_invocation_allowed(&pinned_tool)?;
+
+    let ep = resolve_active_page_cdp_endpoint(
+        policy,
+        Some(canonical_origin.as_str()),
+        DEFAULT_CDP_TIMEOUT,
+    )?;
+    let mut client = LoopbackCdpClient::connect(&ep, DEFAULT_CDP_TIMEOUT)?;
+    let exec = client.execute_webmcp_tool(
+        &pinned_tool,
+        input_object,
+        policy,
+        DEFAULT_TOOL_EXEC_TIMEOUT_MS,
+    )?;
+
+    if exec.navigation_triggered {
+        let _ = registry.bump_navigation_epoch(&canonical_origin);
+    } else if let Some(output_schema) = pinned_tool.output_schema.as_ref() {
+        validate_value_against_output_schema(&pinned_tool.name, output_schema, &exec.result)?;
+    }
+
+    let projected_value = match filter_spec {
+        Some(spec) => filter_sales_catalog_value(&exec.result, spec),
+        None => exec.result,
+    };
+    let raw_output = serde_json::to_string(&projected_value)
+        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+
+    let spotlight_nonce = SpotlightingNonce::from_csprng()?;
+    let sanitized = sanitize_and_scrub_tool_output_with_nonce(
+        &pinned_tool.origin,
+        &pinned_tool.name,
+        &raw_output,
+        true,
+        SpotlightingMode::XmlDelimiter,
+        policy,
+        Some(&spotlight_nonce),
     )?;
     let receipt = WebMcpAuditReceipt::seal(
         "invoke_pinned_readonly_tool",

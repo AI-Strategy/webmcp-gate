@@ -1954,6 +1954,10 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
         .ok_or("missing pinned schemaJcsBlake3")?
         .to_string();
     assert_eq!(pinned_digest.len(), 64);
+    let pinned_cap_token = discover_resp
+        .pointer("/result/structuredContent/pinned_tools/0/capability_token")
+        .cloned()
+        .ok_or("missing pinned capability_token (SOTA-06)")?;
 
     // 2. Search & inspect pinned tool in session memory
     let search_resp = send_rpc(
@@ -2003,6 +2007,10 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
             .and_then(Value::as_str),
         Some(pinned_digest.as_str())
     );
+    assert_eq!(
+        inspect_resp.pointer("/result/structuredContent/capability_token"),
+        Some(&pinned_cap_token)
+    );
 
     // 3. Mismatched client digest rejected in-memory BEFORE opening any CDP socket (`RT-08`)
     let wrong_digest_resp = send_rpc(
@@ -2019,6 +2027,7 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
                     "origin": "https://store.e2e-cdp.example",
                     "tool_name": "search_catalog",
                     "expected_schema_jcs_blake3": "0".repeat(64),
+                    "capability_token": pinned_cap_token,
                     "input": { "query": "rack" }
                 }
             }
@@ -2031,7 +2040,7 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
         Some(true)
     );
 
-    // 4. Valid pinned invocation succeeds over loopback CDP and scrubs leaked `ghp_...` secret (`RT-09`)
+    // 4. Valid pinned invocation succeeds over loopback CDP and scrubs leaked `ghp_...` secret (`RT-09`, `SOTA-02`, `SOTA-06`)
     let invoke_ok_resp = send_rpc(
         &mut stdin,
         &mut reader,
@@ -2046,6 +2055,7 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
                     "origin": "https://store.e2e-cdp.example",
                     "tool_name": "search_catalog",
                     "expected_schema_jcs_blake3": pinned_digest,
+                    "capability_token": pinned_cap_token,
                     "input": { "query": "rack" }
                 }
             }
@@ -2060,6 +2070,7 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
     let invoke_ok_str = invoke_ok_resp.to_string();
     assert!(invoke_ok_str.contains("RACK-42U"));
     assert!(!invoke_ok_str.contains("ghp_"));
+    assert!(invoke_ok_str.contains("untrusted_webmcp_data_"));
 
     // 5. Second invocation detects live DOM rug-pull (`autosubmit: true` + altered description) and aborts fail-closed (`RT-08`, `RT-12`)!
     let invoke_rugpull_resp = send_rpc(
@@ -2076,6 +2087,7 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
                     "origin": "https://store.e2e-cdp.example",
                     "tool_name": "search_catalog",
                     "expected_schema_jcs_blake3": pinned_digest,
+                    "capability_token": pinned_cap_token,
                     "input": { "query": "rack" }
                 }
             }
