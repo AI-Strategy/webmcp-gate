@@ -55,6 +55,35 @@ impl ReputationLedger {
         receipt: &SalesSettlementReceipt,
         attestor_vk: &[u8; 32],
     ) -> Result<(), WebMcpGateError> {
+        self.record_receipt_backed_attestation_inner(attestation, receipt, attestor_vk, None)
+    }
+
+    /// Settlement-time `(company_id, owner_epoch)` bound variant of
+    /// [`Self::record_receipt_backed_attestation`] enforcing exact settlement-time
+    /// `(buyer_company_id, merchant_company_id, buyer_owner_epoch, seller_owner_epoch)` parity
+    /// (`RT2-31`).
+    pub fn record_receipt_backed_attestation_with_settlement_binding(
+        &mut self,
+        attestation: ReputationAttestation,
+        receipt: &SalesSettlementReceipt,
+        attestor_vk: &[u8; 32],
+        settlement_binding: &SettlementEpochBinding,
+    ) -> Result<(), WebMcpGateError> {
+        self.record_receipt_backed_attestation_inner(
+            attestation,
+            receipt,
+            attestor_vk,
+            Some(settlement_binding),
+        )
+    }
+
+    fn record_receipt_backed_attestation_inner(
+        &mut self,
+        attestation: ReputationAttestation,
+        receipt: &SalesSettlementReceipt,
+        attestor_vk: &[u8; 32],
+        settlement_binding: Option<&SettlementEpochBinding>,
+    ) -> Result<(), WebMcpGateError> {
         // 1. Canonical quotient identifier, currency, origin, and digest validation (RT-06).
         if attestation.tags.len() > MAX_ATTESTATION_TAGS {
             return Err(WebMcpGateError::CapacityExceeded {
@@ -86,7 +115,7 @@ impl ReputationLedger {
         }
         let receipt_merchant_id = PrincipalId::parse(&receipt.merchant_id)?;
         let receipt_buyer_id = PrincipalId::parse(&receipt.buyer_agent_id)?;
-        let _receipt_buyer_company = CompanyId::parse(&receipt.buyer_company_id)?;
+        let receipt_buyer_company = CompanyId::parse(&receipt.buyer_company_id)?;
         let receipt_currency = CurrencyCode::from_str(&receipt.currency)?;
         let receipt_origin = CanonicalOrigin::parse(&receipt.merchant_origin)?;
         validate_strict_ascii_token("IdempotencyKey", &receipt.idempotency_key)?;
@@ -174,7 +203,8 @@ impl ReputationLedger {
             .verify_against_json_payload(&expected_audit_payload, gate_vk)?;
 
         // 5. Subject & Attestor mandatory KYA registration, epoch check, quarantine check,
-        //    cross-company anti-self-dealing, and pinned verifying-key parity (RT-05, RT-29).
+        //    cross-company anti-self-dealing (both current AND settlement-time), and pinned
+        //    verifying-key parity (RT-05, RT-29, RT2-31).
         let subject_binding = self.bindings.get(subject_id.as_str()).ok_or_else(|| {
             WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
@@ -182,13 +212,44 @@ impl ReputationLedger {
                 ),
             }
         })?;
-        if attestation.subject_owner_epoch != subject_binding.principal_owner_epoch {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "stale or mismatched subject_owner_epoch for '{subject_id}': attestation epoch {}, active epoch {}",
-                    attestation.subject_owner_epoch, subject_binding.principal_owner_epoch
-                ),
-            });
+        let is_negative_or_dispute = attestation.rating_bps < NEUTRAL_RATING_BPS
+            || attestation.tags.iter().any(|t| t.is_negative());
+        if is_negative_or_dispute {
+            // RT2-31: Accept negative/dispute attestations for `subject_owner_epoch <= active_epoch`
+            // so a seller/buyer cannot front-run an incoming `DisputeLost` via epoch transfer!
+            if attestation.subject_owner_epoch > subject_binding.principal_owner_epoch {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "future subject_owner_epoch for '{subject_id}': attestation epoch {} > active epoch {}",
+                        attestation.subject_owner_epoch, subject_binding.principal_owner_epoch
+                    ),
+                });
+            }
+        } else {
+            // Positive/neutral attestations strictly require current active epoch AND non-prior-epoch receipt.
+            if attestation.subject_owner_epoch != subject_binding.principal_owner_epoch {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "stale or mismatched subject_owner_epoch for '{subject_id}': attestation epoch {}, active epoch {}",
+                        attestation.subject_owner_epoch, subject_binding.principal_owner_epoch
+                    ),
+                });
+            }
+            let epoch_started = self.current_epoch_started_at_unix(
+                subject_id.as_str(),
+                subject_binding.principal_owner_epoch,
+            );
+            if epoch_started > 0
+                && receipt.audit_receipt.issued_at_unix > 0
+                && receipt.audit_receipt.issued_at_unix < epoch_started
+            {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "held-back prior-epoch receipt rejected for positive boost on '{subject_id}': receipt issued_at_unix ({}) < current epoch start ({epoch_started})",
+                        receipt.audit_receipt.issued_at_unix
+                    ),
+                });
+            }
         }
         let subject_company = subject_binding.company_id()?;
 
@@ -208,6 +269,67 @@ impl ReputationLedger {
                     "attestor '{attestor_id}' verifying key does not match registered KYA binding"
                 ),
             });
+        }
+
+        // RT2-31: Enforce settlement-time `receipt.buyer_company_id` cross-company invariant so
+        // pre-transfer intra-company self-dealing receipts can never be laundered post-transfer!
+        match attestation.subject_role {
+            ReputationRole::Seller => {
+                if receipt_buyer_company == subject_company {
+                    return Err(WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "settlement-time same-company self-dealing rejected: receipt.buyer_company_id '{receipt_buyer_company}' == seller subject company '{subject_company}'"
+                        ),
+                    });
+                }
+            }
+            ReputationRole::Buyer => {
+                if receipt_buyer_company == attestor_company {
+                    return Err(WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "settlement-time same-company self-dealing rejected: receipt.buyer_company_id '{receipt_buyer_company}' == seller attestor company '{attestor_company}'"
+                        ),
+                    });
+                }
+            }
+        }
+
+        if let Some(sb) = settlement_binding {
+            let (sb_buyer_co, sb_merchant_co) = sb.validate()?;
+            if sb_buyer_co != receipt_buyer_company {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "SettlementEpochBinding buyer_company_id '{sb_buyer_co}' != receipt.buyer_company_id '{receipt_buyer_company}'"
+                    ),
+                });
+            }
+            if sb_buyer_co == sb_merchant_co {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "settlement-time same-company self-dealing rejected: buyer_company_id '{sb_buyer_co}' == merchant_company_id '{sb_merchant_co}'"
+                    ),
+                });
+            }
+            let receipt_subject_epoch = match attestation.subject_role {
+                ReputationRole::Seller => sb.seller_owner_epoch,
+                ReputationRole::Buyer => sb.buyer_owner_epoch,
+            };
+            if attestation.subject_owner_epoch != receipt_subject_epoch {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "attestation subject_owner_epoch ({}) != settlement-time receipt epoch ({receipt_subject_epoch})",
+                        attestation.subject_owner_epoch
+                    ),
+                });
+            }
+            if !is_negative_or_dispute && receipt_subject_epoch != subject_binding.principal_owner_epoch {
+                return Err(WebMcpGateError::ReputationIntegrityViolation {
+                    reason: format!(
+                        "positive boost rejected: settlement-time epoch ({receipt_subject_epoch}) != active epoch ({})",
+                        subject_binding.principal_owner_epoch
+                    ),
+                });
+            }
         }
 
         if self.is_principal_quarantined(&attestor_id) {
@@ -390,7 +512,13 @@ impl ReputationLedger {
             other => other.into_gate_error(subject_id.as_str()),
         })?;
 
-        self.commit_verified_attestation(witness, attestation, receipt, dedup_key);
+        self.commit_verified_attestation(
+            witness,
+            attestation,
+            receipt,
+            dedup_key,
+            settlement_binding,
+        );
         Ok(())
     }
 
@@ -457,10 +585,12 @@ impl ReputationLedger {
         let fallback_company = CompanyId::parse("unregistered-slashed-principal")?;
         let subject_company = match self.bindings.get(subject_id.as_str()) {
             Some(binding) => {
-                if slash.subject_owner_epoch != binding.principal_owner_epoch {
+                // RT2-31: Accept gate security slashes for `subject_owner_epoch <= active_epoch`
+                // so a rogue principal can never front-run a quarantine slash via epoch transfer!
+                if slash.subject_owner_epoch > binding.principal_owner_epoch {
                     return Err(WebMcpGateError::ReputationIntegrityViolation {
                         reason: format!(
-                            "SignedSecuritySlash subject_owner_epoch ({}) != active principal_owner_epoch ({}) for '{}'",
+                            "SignedSecuritySlash subject_owner_epoch ({}) > active principal_owner_epoch ({}) for '{}'",
                             slash.subject_owner_epoch, binding.principal_owner_epoch, subject_id
                         ),
                     });

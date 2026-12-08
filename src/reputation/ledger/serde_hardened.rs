@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer};
 
-use crate::types::PrincipalId;
+use crate::types::{CompanyId, PrincipalId};
 
 use crate::reputation::attestations::SettlementEdge;
+use crate::reputation::fx::FxRateTable;
+use crate::reputation::ledger::OwnerEpochRecord;
 use crate::reputation::*;
 
 impl<'de> Deserialize<'de> for ReputationLedger {
@@ -17,9 +19,13 @@ impl<'de> Deserialize<'de> for ReputationLedger {
         struct RawReputationLedger {
             #[serde(default, alias = "trusted_gate_verifying_keys")]
             trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
+            #[serde(default, alias = "fx_rate_table")]
+            fx_rate_table: Option<FxRateTable>,
             bindings: BTreeMap<String, AgentPrincipalBinding>,
             #[serde(default, alias = "historical_verifying_keys")]
             historical_verifying_keys: BTreeMap<String, BTreeSet<String>>,
+            #[serde(default, alias = "owner_epoch_history")]
+            owner_epoch_history: BTreeMap<String, Vec<OwnerEpochRecord>>,
             #[serde(alias = "revoked_registry")]
             revoked_registry: RevokedAgentRegistry,
             attestations: Vec<ReputationAttestation>,
@@ -54,7 +60,9 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                 },
             ));
         }
-        if raw.historical_verifying_keys.len() > MAX_REGISTERED_PRINCIPALS {
+        if raw.historical_verifying_keys.len() > MAX_REGISTERED_PRINCIPALS
+            || raw.owner_epoch_history.len() > MAX_REGISTERED_PRINCIPALS
+        {
             return Err(serde::de::Error::custom(
                 WebMcpGateError::CapacityExceeded {
                     container: "ReputationLedger::historical_verifying_keys".to_string(),
@@ -116,7 +124,27 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                 .map_err(serde::de::Error::custom)?;
         }
 
+        if let Some(fx_table) = raw.fx_rate_table {
+            let gate_vk = ledger
+                .trusted_gate_verifying_keys
+                .get(&fx_table.gate_signer_kid)
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "FxRateTable in snapshot references untrusted gate_signer_kid '{}'",
+                        fx_table.gate_signer_kid
+                    ))
+                })?;
+            fx_table
+                .verify_signature_structure(gate_vk)
+                .map_err(serde::de::Error::custom)?;
+            ledger.fx_rate_table = Some(fx_table);
+        }
+
         ledger.revoked_registry = raw.revoked_registry;
+
+        // RT2-31: Enforce global 1:1 `[u8; 32]` verifying-key uniqueness across BOTH
+        // `historical_verifying_keys` AND active `bindings`!
+        let mut seen_vks: BTreeSet<[u8; 32]> = BTreeSet::new();
 
         for (hist_pid, hist_vks) in raw.historical_verifying_keys {
             if hist_vks.len() > MAX_HISTORICAL_KEYS_PER_PRINCIPAL {
@@ -130,8 +158,13 @@ impl<'de> Deserialize<'de> for ReputationLedger {
             let pid = PrincipalId::parse(&hist_pid).map_err(serde::de::Error::custom)?;
             let mut normalized_set = BTreeSet::new();
             for vk_hex in hist_vks {
-                let (_, norm) =
+                let (vk_bytes, norm) =
                     decode_ed25519_verifying_key_hex(&vk_hex).map_err(serde::de::Error::custom)?;
+                if !seen_vks.insert(vk_bytes) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate historical verifying_key_hex in ReputationLedger snapshot for '{pid}'"
+                    )));
+                }
                 normalized_set.insert(norm);
             }
             if !normalized_set.is_empty() {
@@ -141,7 +174,26 @@ impl<'de> Deserialize<'de> for ReputationLedger {
             }
         }
 
-        let mut seen_vks: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for (hist_pid, records) in raw.owner_epoch_history {
+            if records.len() > MAX_HISTORICAL_KEYS_PER_PRINCIPAL.saturating_add(1) {
+                return Err(serde::de::Error::custom(
+                    WebMcpGateError::CapacityExceeded {
+                        container: "ReputationLedger::owner_epoch_history".to_string(),
+                        limit: MAX_HISTORICAL_KEYS_PER_PRINCIPAL.saturating_add(1),
+                    },
+                ));
+            }
+            let pid = PrincipalId::parse(&hist_pid).map_err(serde::de::Error::custom)?;
+            for rec in &records {
+                CompanyId::parse(&rec.company_id).map_err(serde::de::Error::custom)?;
+            }
+            if !records.is_empty() {
+                ledger
+                    .owner_epoch_history
+                    .insert(pid.into_inner(), records);
+            }
+        }
+
         for (key, binding) in raw.bindings {
             let key_pid = PrincipalId::parse(&key).map_err(serde::de::Error::custom)?;
             if key_pid.as_str() != binding.agent_id {
@@ -153,7 +205,7 @@ impl<'de> Deserialize<'de> for ReputationLedger {
             let vk_bytes = binding.validate().map_err(serde::de::Error::custom)?;
             if !seen_vks.insert(vk_bytes) {
                 return Err(serde::de::Error::custom(format!(
-                    "duplicate verifying_key_hex in ReputationLedger snapshot for '{}'",
+                    "duplicate verifying_key_hex (active or historical) in ReputationLedger snapshot for '{}'",
                     binding.agent_id
                 )));
             }
@@ -272,6 +324,32 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                 if !verified_historical {
                     return Err(serde::de::Error::custom(primary_err));
                 }
+            }
+        }
+
+        // RT2-31: Verify every `settlement_edges` record is backed by at least one cryptographically
+        // verified attestation in `raw.attestations` with matching `(transaction_id, amount_minor,
+        // currency)` and party pair `(buyer_agent_id, seller_agent_id)`.
+        for (tx_key, edge) in &raw.settlement_edges {
+            let backed = raw.attestations.iter().any(|att| {
+                att.transaction_id == *tx_key
+                    && att.settlement_amount_minor == edge.amount_minor
+                    && att.currency == edge.currency
+                    && match att.subject_role {
+                        ReputationRole::Seller => {
+                            att.subject_agent_id == edge.seller_agent_id
+                                && att.attestor_agent_id == edge.buyer_agent_id
+                        }
+                        ReputationRole::Buyer => {
+                            att.subject_agent_id == edge.buyer_agent_id
+                                && att.attestor_agent_id == edge.seller_agent_id
+                        }
+                    }
+            });
+            if !backed {
+                return Err(serde::de::Error::custom(format!(
+                    "unbacked settlement_edges entry '{tx_key}' rejected in ReputationLedger snapshot"
+                )));
             }
         }
 

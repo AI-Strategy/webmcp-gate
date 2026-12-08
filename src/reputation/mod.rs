@@ -100,11 +100,37 @@ pub const NEUTRAL_RATING_BPS: u16 = 5_000;
 pub const MIN_TRUST_SETTLEMENT_MICRO_USD: u128 = 10_000_000;
 
 /// Rolling `30d` (`2_592_000s`) time window used for parallel split-edge flow aggregation in `k <= 6`
-/// wash-trading cycle detection and Dinic settlement trust flow (`RT-29`, `SOTA-12`).
+/// wash-trading cycle detection and Dinic settlement trust flow (`RT-29`, `SOTA-12`, `RT2-30`).
 pub const WASH_ROLLING_WINDOW_SECS: u64 = 2_592_000;
 
-/// Maximum simple-cycle length (`2 <= k <= 6`) inspected by the bounded depth-limited wash detector (`RT-29`).
+/// Rolling `90d` (`7_776_000s`) macro time window used for Tarjan SCC slow-burn and long-cycle
+/// (`k > 6`) wash-trading ring detection (`RT2-30`).
+pub const WASH_MACRO_WINDOW_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Maximum simple-cycle length (`2 <= k <= 6`) inspected by the bounded depth-limited wash detector
+/// before Tarjan SCC screens arbitrary-length (`k > 6`) and diamond split-flow rings (`RT-29`, `RT2-30`).
 pub const MAX_WASH_CYCLE_LEN: usize = 6;
+
+/// Minimum vertex flow-conservation ratio (`5_000 / 10_000 = 50%`) required inside a Tarjan SCC
+/// (`min(in_scc, out_scc) * 10_000 >= max(in_scc, out_scc) * 5_000`) to detect `k > 6`, diamond
+/// split-flow, and up-to-50% kickback rings while permitting legitimate asymmetric commerce (`RT2-30`).
+pub const SCC_VERTEX_FLOW_CONSERVATION_MIN_BPS: u128 = 5_000;
+
+/// Minimum internal-to-total incident volume ratio (`5_000 / 10_000 = 50%`) for a Tarjan SCC to be
+/// flagged as a circular wash-trading ring (`RT2-30`).
+pub const SCC_INTERNAL_VOLUME_RATIO_MIN_BPS: u128 = 5_000;
+
+/// Per-hop multiplicative decay (`5_000 / 10_000 = 50%`) applied beyond hop 1 in Dinic max-flow
+/// trust bounding (`RT2-30`).
+pub const DINIC_HOP_DECAY_BPS: u128 = 5_000;
+
+/// Basis-point denominator (`10_000 = 100%`) for Dinic hop decay and SCC conservation checks.
+pub const DINIC_BPS_DENOM: u128 = 10_000;
+
+/// Maximum transitive hop depth from strong KYA anchors (`VerifiedEnterpriseKyb` /
+/// `NetworkTokenizedTap`) permitted to transmit Dinic trust flow (`RT2-30`).
+/// `DomainVerifiedDidWeb` anchors are strictly capped at `1` hop.
+pub const DINIC_MAX_TRUST_HOPS: usize = 3;
 
 /// Micro-USD trust flow scaling unit (`1_000_000` micro-USD = `$1.00` per `1` reputation score point
 /// above `base_prior_score()`, gated by [`MIN_TRUST_SETTLEMENT_MICRO_USD`], `SOTA-12`).
@@ -353,23 +379,19 @@ pub const fn settlement_to_micro_usd(amount_minor: u64, currency: CurrencyCode) 
     }
 }
 
-/// Equivalence bucket grouping 1:1 USD-pegged rails (`USD` + `USDC`) into a unified micro-USD
-/// flow graph so cross-currency `USD <-> USDC` wash rings cannot evade detection (`RT-29`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum WashCurrencyBucket {
-    UsdPegged,
-    NonUsdFiat(CurrencyCode),
-}
-
-impl WashCurrencyBucket {
-    #[must_use]
-    const fn from_currency(code: CurrencyCode) -> Self {
-        match code {
-            CurrencyCode::USD | CurrencyCode::USDC => Self::UsdPegged,
-            CurrencyCode::EUR | CurrencyCode::GBP | CurrencyCode::JPY | CurrencyCode::KWD => {
-                Self::NonUsdFiat(code)
-            }
-        }
+/// Returns the deterministic Dinic trust-flow retention factor in basis points (`0..=10_000`) for
+/// a vertex at shortest hop distance `hop_distance` from strong KYA anchors (`RT2-30`):
+/// - `hop == 0` (anchor) or `hop == 1` (direct counterparty): `10_000` (`100%`)
+/// - `hop == 2`: `5_000` (`50%`)
+/// - `hop == 3`: `2_500` (`25%`)
+/// - `hop > DINIC_MAX_TRUST_HOPS` (`>= 4`): `0` (`0%`)
+#[must_use]
+pub const fn dinic_hop_decay_bps(hop_distance: usize) -> u128 {
+    match hop_distance {
+        0 | 1 => DINIC_BPS_DENOM,
+        2 => DINIC_HOP_DECAY_BPS,
+        3 => (DINIC_HOP_DECAY_BPS * DINIC_HOP_DECAY_BPS) / DINIC_BPS_DENOM,
+        _ => 0,
     }
 }
 
@@ -400,11 +422,13 @@ fn canonicalize_cycle(nodes: &[&str]) -> Vec<String> {
 }
 
 mod attestations;
+mod fx;
 mod kya;
 mod ledger;
 mod policy_gate;
 
 pub use attestations::*;
+pub use fx::*;
 pub use kya::*;
 pub use ledger::*;
 pub use policy_gate::*;

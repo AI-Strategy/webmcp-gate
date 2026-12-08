@@ -13,9 +13,22 @@ use crate::error::WebMcpGateError;
 use crate::types::{CompanyId, PrincipalId};
 use crate::verified_kernel::capabilities::VerifiedReputationMutation;
 
-use super::attestations::SettlementEdge;
+use super::attestations::{SettlementEdge, SettlementEpochBinding};
+use super::fx::FxRateTable;
 use super::kya::validate_revocation_reason;
 use super::*;
+
+/// Historical ownership epoch record tracking when a principal transitioned to `(epoch, company_id)`
+/// so held-back pre-transfer receipts cannot be laundered as post-transfer positive boosts (`RT2-31`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OwnerEpochRecord {
+    pub(super) epoch: u64,
+    #[serde(alias = "company_id")]
+    pub(super) company_id: String,
+    #[serde(default, alias = "started_at_unix")]
+    pub(super) started_at_unix: u64,
+}
 
 // ============================================================================
 // 3. Anti-Sybil Pairwise Dampening, Wash-Trading Detector & `ReputationLedger`
@@ -162,11 +175,15 @@ pub(super) fn prune_directed_2_core<'a>(
 pub struct ReputationLedger {
     #[serde(default)]
     pub(super) trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fx_rate_table: Option<FxRateTable>,
     pub(super) bindings: BTreeMap<String, AgentPrincipalBinding>,
     #[serde(skip)]
     pub(super) active_verifying_keys: BTreeMap<[u8; 32], String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) historical_verifying_keys: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) owner_epoch_history: BTreeMap<String, Vec<OwnerEpochRecord>>,
     pub(super) revoked_registry: RevokedAgentRegistry,
     pub(super) attestations: Vec<ReputationAttestation>,
     #[serde(skip)]
@@ -271,6 +288,121 @@ impl ReputationLedger {
         &self.trusted_gate_verifying_keys
     }
 
+    /// Verifies and installs a gate-signed, TTL-bounded [`FxRateTable`] against
+    /// `self.trusted_gate_verifying_keys` as of `now_unix` (`RT2-49`).
+    ///
+    /// Fails closed if `trusted_gate_verifying_keys` is empty, `gate_signer_kid` is untrusted,
+    /// the Ed25519 JWS signature or `typ` (`webmcp-fx-rate-table+jws`) is invalid, or the table
+    /// is future-dated / expired (`now_unix >= expires_at_unix`).
+    pub fn install_signed_fx_rate_table(
+        &mut self,
+        table: FxRateTable,
+        now_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        if self.trusted_gate_verifying_keys.is_empty() {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(
+                "ReputationLedger has zero trusted_gate_verifying_keys configured for FxRateTable"
+                    .to_string(),
+            ));
+        }
+        let gate_vk = self
+            .trusted_gate_verifying_keys
+            .get(&table.gate_signer_kid)
+            .ok_or_else(|| {
+                WebMcpGateError::UnverifiedReceiptRejected(format!(
+                    "untrusted FxRateTable gate_signer_kid '{}'",
+                    table.gate_signer_kid
+                ))
+            })?;
+        table.verify_signature_at(gate_vk, now_unix)?;
+        self.fx_rate_table = Some(table);
+        Ok(())
+    }
+
+    /// Returns the currently installed gate-signed [`FxRateTable`], if any (`RT2-49`).
+    #[must_use]
+    pub fn fx_rate_table(&self) -> Option<&FxRateTable> {
+        self.fx_rate_table.as_ref()
+    }
+
+    /// Strictly converts `amount_minor` in `currency` to micro-USD (`10^-6 USD`) as of `now_unix`,
+    /// requiring a fresh, gate-signed [`FxRateTable`] for all non-USD currencies (`RT2-49`).
+    pub fn strict_settlement_to_micro_usd(
+        &self,
+        amount_minor: u64,
+        currency: CurrencyCode,
+        now_unix: u64,
+    ) -> Result<u128, WebMcpGateError> {
+        match currency {
+            CurrencyCode::USD => Ok(u128::from(amount_minor).saturating_mul(10_000)),
+            CurrencyCode::USDC => Ok(u128::from(amount_minor)),
+            non_usd => {
+                let table = self.fx_rate_table.as_ref().ok_or_else(|| {
+                    WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "no signed FxRateTable installed on ReputationLedger for non-USD currency {non_usd}"
+                        ),
+                    }
+                })?;
+                table.convert_to_micro_usd(amount_minor, non_usd, now_unix)
+            }
+        }
+    }
+
+    /// Converts a settlement edge amount to micro-USD using the installed verified [`FxRateTable`]
+    /// when present (falling back to [`settlement_to_micro_usd`] when no table is installed).
+    #[must_use]
+    pub(super) fn convert_edge_micro_usd(&self, amount_minor: u64, currency: CurrencyCode) -> u128 {
+        if let Some(table) = self.fx_rate_table.as_ref() {
+            table
+                .convert_unchecked_expiry(amount_minor, currency)
+                .unwrap_or_else(|| settlement_to_micro_usd(amount_minor, currency))
+        } else {
+            settlement_to_micro_usd(amount_minor, currency)
+        }
+    }
+
+    /// Resolves the settlement-time buyer company ID for `edge`, falling back to `bindings` (`RT2-31`).
+    #[must_use]
+    pub(super) fn resolve_edge_buyer_company<'a>(&'a self, edge: &'a SettlementEdge) -> &'a str {
+        if let Some(co) = edge.buyer_company_id.as_deref() {
+            return co;
+        }
+        self.bindings
+            .get(edge.buyer_agent_id.as_str())
+            .map_or(edge.buyer_agent_id.as_str(), |b| {
+                b.principal_company_id.as_str()
+            })
+    }
+
+    /// Resolves the settlement-time seller company ID for `edge`, falling back to `bindings` (`RT2-31`).
+    #[must_use]
+    pub(super) fn resolve_edge_seller_company<'a>(&'a self, edge: &'a SettlementEdge) -> &'a str {
+        if let Some(co) = edge.seller_company_id.as_deref() {
+            return co;
+        }
+        self.bindings
+            .get(edge.seller_agent_id.as_str())
+            .map_or(edge.seller_agent_id.as_str(), |b| {
+                b.principal_company_id.as_str()
+            })
+    }
+
+    /// Returns the timestamp when `agent_id` entered its current `principal_owner_epoch` (`RT2-31`),
+    /// or `0` if no epoch transition timestamp has been recorded.
+    #[must_use]
+    pub(super) fn current_epoch_started_at_unix(&self, agent_id: &str, active_epoch: u64) -> u64 {
+        self.owner_epoch_history
+            .get(agent_id)
+            .and_then(|hist| {
+                hist.iter()
+                    .rev()
+                    .find(|rec| rec.epoch == active_epoch)
+                    .map(|rec| rec.started_at_unix)
+            })
+            .unwrap_or(0)
+    }
+
     /// Registers a new KYA [`AgentPrincipalBinding`] after validating strict canonical
     /// [`PrincipalId`] / [`CompanyId`] identifiers, non-weak 32-byte Ed25519 verifying key,
     /// multi-index `(PrincipalId, [u8; 32], Option<CompanyId>)` revocation status, and global 1:1
@@ -345,9 +477,19 @@ impl ReputationLedger {
                 .revoke_tuple(&agent_pid, &vk_bytes, None, reason)?;
         }
 
+        let initial_epoch = binding.principal_owner_epoch;
+        let initial_company = binding.principal_company_id.clone();
         let key_str = agent_pid.into_inner();
         self.active_verifying_keys.insert(vk_bytes, key_str.clone());
-        self.bindings.insert(key_str, binding);
+        self.bindings.insert(key_str.clone(), binding);
+        self.owner_epoch_history
+            .entry(key_str)
+            .or_default()
+            .push(OwnerEpochRecord {
+                epoch: initial_epoch,
+                company_id: initial_company,
+                started_at_unix: 0,
+            });
         Ok(())
     }
 
@@ -528,6 +670,7 @@ impl ReputationLedger {
         new_vk_bytes: [u8; 32],
         normalized_vk_hex: String,
         expected_old_epoch: Option<u64>,
+        transfer_at_unix: u64,
     ) -> Result<u64, WebMcpGateError> {
         self.ensure_principal_not_revoked(pid)?;
         if self.is_principal_quarantined(pid) {
@@ -545,14 +688,25 @@ impl ReputationLedger {
                 reason,
             });
         }
-        if let Some(existing_owner) = self.active_verifying_keys.get(&new_vk_bytes).or_else(|| {
-            self.bindings
-                .values()
-                .find_map(|b| (b.verifying_key_hex == normalized_vk_hex).then_some(&b.agent_id))
-        }) {
+        // RT2-31: Enforce 1:1 key uniqueness across BOTH active bindings AND historical rotated keys
+        // so an attacker can never roll back or cross-bind a previously rotated Ed25519 key!
+        if let Some(existing_owner) = self
+            .active_verifying_keys
+            .get(&new_vk_bytes)
+            .or_else(|| {
+                self.bindings
+                    .values()
+                    .find_map(|b| (b.verifying_key_hex == normalized_vk_hex).then_some(&b.agent_id))
+            })
+            .or_else(|| {
+                self.historical_verifying_keys
+                    .iter()
+                    .find_map(|(owner, hist)| hist.contains(&normalized_vk_hex).then_some(owner))
+            })
+        {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
-                    "new_vk_hex for '{pid}' is already bound to principal '{existing_owner}' (1:1 key uniqueness required)"
+                    "new_vk_hex for '{pid}' is already bound (active or historical) to principal '{existing_owner}' (1:1 key uniqueness required)"
                 ),
             });
         }
@@ -591,8 +745,9 @@ impl ReputationLedger {
                 reason: format!("principal_owner_epoch overflow for agent '{pid}'"),
             })?;
 
+        let new_company_str = company.into_inner();
         binding.principal_owner_epoch = next_epoch;
-        binding.principal_company_id = company.into_inner();
+        binding.principal_company_id = new_company_str.clone();
         binding.verifying_key_hex = normalized_vk_hex;
         // RT-29: Reset KYA assurance tier to Unverified and clear prior owner's endpoints so an
         // unverified acquirer key can NEVER inherit VerifiedEnterpriseKyb / NetworkTokenizedTap!
@@ -608,6 +763,22 @@ impl ReputationLedger {
             .entry(pid.as_str().to_string())
             .or_default()
             .insert(old_vk_hex);
+        let effective_transfer_ts = if transfer_at_unix > 0 {
+            transfer_at_unix
+        } else {
+            self.latest_observed_unix()
+        };
+        let hist_slot = self
+            .owner_epoch_history
+            .entry(pid.as_str().to_string())
+            .or_default();
+        if hist_slot.len() < MAX_HISTORICAL_KEYS_PER_PRINCIPAL.saturating_add(1) {
+            hist_slot.push(OwnerEpochRecord {
+                epoch: next_epoch,
+                company_id: new_company_str,
+                started_at_unix: effective_transfer_ts,
+            });
+        }
 
         Ok(next_epoch)
     }
@@ -648,6 +819,7 @@ impl ReputationLedger {
             new_vk_bytes,
             normalized_vk_hex,
             Some(proof.old_epoch),
+            now_unix,
         )
     }
 
@@ -657,7 +829,7 @@ impl ReputationLedger {
     /// [`KyaVerificationTier::Unverified`], isolating prior positive score boosts, and carrying
     /// forward all negative/dispute/wash-trading debt (`RT-06`, `RT-29`).
     ///
-    /// Prefer [`Self::transfer_principal_owner_signed`] in `v0.4.0` production paths to enforce
+    /// Prefer [`Self::transfer_principal_owner_signed`] in production paths to enforce
     /// cryptographic dual-key consent (`JwsArtifactTyp::Erc8004EpochTransfer`).
     pub fn transfer_principal_owner(
         &mut self,
@@ -668,7 +840,7 @@ impl ReputationLedger {
         let pid = PrincipalId::parse(agent_id)?;
         let company = CompanyId::parse(new_company_id)?;
         let (new_vk_bytes, normalized_vk_hex) = decode_ed25519_verifying_key_hex(new_vk_hex)?;
-        self.apply_validated_epoch_transfer(&pid, company, new_vk_bytes, normalized_vk_hex, None)
+        self.apply_validated_epoch_transfer(&pid, company, new_vk_bytes, normalized_vk_hex, None, 0)
     }
 
     /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns
@@ -703,19 +875,40 @@ impl ReputationLedger {
         attestation: ReputationAttestation,
         receipt: &SalesSettlementReceipt,
         dedup_key: (String, String, String),
+        settlement_binding: Option<&SettlementEpochBinding>,
     ) {
         self.seen_attestation_ids
             .insert(attestation.attestation_id.clone());
         self.seen_tx_subject_attestor.insert(dedup_key);
 
-        let buyer_owner_epoch = self
-            .bindings
-            .get(&receipt.buyer_agent_id)
-            .map(|b| b.principal_owner_epoch);
-        let seller_owner_epoch = self
-            .bindings
-            .get(&receipt.merchant_id)
-            .map(|b| b.principal_owner_epoch);
+        let buyer_owner_epoch = settlement_binding
+            .map(|b| b.buyer_owner_epoch)
+            .or_else(|| {
+                self.bindings
+                    .get(&receipt.buyer_agent_id)
+                    .map(|b| b.principal_owner_epoch)
+            });
+        let seller_owner_epoch = settlement_binding
+            .map(|b| b.seller_owner_epoch)
+            .or_else(|| {
+                self.bindings
+                    .get(&receipt.merchant_id)
+                    .map(|b| b.principal_owner_epoch)
+            });
+        let buyer_company_id = Some(
+            settlement_binding
+                .map_or_else(
+                    || receipt.buyer_company_id.clone(),
+                    |b| b.buyer_company_id.clone(),
+                ),
+        );
+        let seller_company_id = settlement_binding
+            .map(|b| b.merchant_company_id.clone())
+            .or_else(|| {
+                self.bindings
+                    .get(&receipt.merchant_id)
+                    .map(|b| b.principal_company_id.clone())
+            });
         let settled_at_unix = if receipt.audit_receipt.issued_at_unix > 0 {
             receipt.audit_receipt.issued_at_unix
         } else {
@@ -729,11 +922,19 @@ impl ReputationLedger {
                 {
                     existing.settled_at_unix = settled_at_unix;
                 }
+                if existing.buyer_company_id.is_none() {
+                    existing.buyer_company_id = buyer_company_id.clone();
+                }
+                if existing.seller_company_id.is_none() {
+                    existing.seller_company_id = seller_company_id.clone();
+                }
             })
             .or_insert_with(|| SettlementEdge {
                 transaction_id: receipt.transaction_id.clone(),
                 buyer_agent_id: receipt.buyer_agent_id.clone(),
                 seller_agent_id: receipt.merchant_id.clone(),
+                buyer_company_id,
+                seller_company_id,
                 buyer_owner_epoch,
                 seller_owner_epoch,
                 amount_minor: receipt.total_amount_minor,

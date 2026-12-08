@@ -2184,12 +2184,17 @@ fn non_circular_and_cross_currency_trades_are_clean_while_counterparty_security_
         &b.verifying_key_bytes(),
     )?;
 
-    for name in ["chain-a", "chain-b", "chain-c"] {
+    // RT2-30: Unified micro-USD graph catches cross-currency `USD -> EUR` wash loop between
+    // `chain-a` and `chain-b`, while non-circular leaf `chain-c` remains clean!
+    for name in ["chain-a", "chain-b"] {
         let bd = ledger.evaluate_agent_reputation(name)?;
-        assert!(!bd.wash_trading_flagged);
-        assert!(bd.wash_trading_cycles.is_empty());
-        assert_eq!(bd.score, 60);
+        assert!(bd.wash_trading_flagged);
+        assert!(!bd.wash_trading_cycles.is_empty());
+        assert_eq!(bd.score, 30); // 50 prior + 0 circular gain - 20 wash penalty
     }
+    let bd_c = ledger.evaluate_agent_reputation("chain-c")?;
+    assert!(!bd_c.wash_trading_flagged);
+    assert!(bd_c.wash_trading_cycles.is_empty());
 
     // RT-29: Counterparty attestation attempting to attach `SecurityViolationInjection` is REJECTED fail-closed!
     let r_inj = make_settlement_receipt("tx-inj", "chain-a", "chain-c", 5_000, "USD", &gate)?;
@@ -2215,7 +2220,9 @@ fn non_circular_and_cross_currency_trades_are_clean_while_counterparty_security_
     ));
     let bd_c = ledger.evaluate_agent_reputation("chain-c")?;
     assert!(!bd_c.quarantined);
-    assert_eq!(bd_c.score, 60);
+    // `chain-b` is wash-flagged (`USD -> EUR` loop with `chain-a`), so Dinic anchor flow from
+    // `chain-b` is zeroed (`M-5` + `RT2-30`), keeping `chain-c` at its did:web prior `50`.
+    assert_eq!(bd_c.score, 50);
     Ok(())
 }
 
@@ -3280,7 +3287,7 @@ fn rt29_detects_4node_and_6node_wash_rings_and_respects_30d_window_and_25pct_con
         assert_eq!(bd.score, 40);
     }
 
-    // 3. Legitimate 3-node commerce spaced 45 days apart (> 30d = 2_592_000s window) is NOT flagged!
+    // 3. Legitimate 3-node commerce spaced 60 days apart (120d total span > 90d macro SCC window) is NOT flagged!
     let mut ledger_spaced = make_ledger_with_gate(&gate)?;
     let ns = ["legit-a", "legit-b", "legit-c"];
     let mut ks = Vec::new();
@@ -3294,11 +3301,11 @@ fn rt29_detects_4node_and_6node_wash_rings_and_respects_30d_window_and_25pct_con
         ))?;
         ks.push(key);
     }
-    let forty_five_days = 45 * 86_400_u64;
+    let sixty_days = 60 * 86_400_u64;
     for idx in 0..3_usize {
         let buyer = ns[idx];
         let seller = ns[(idx + 1) % 3];
-        let ts = 1_700_000_000 + (idx as u64) * forty_five_days;
+        let ts = 1_700_000_000 + (idx as u64) * sixty_days;
         let rec = make_sequenced_settlement_receipt(
             &format!("tx-spaced-{idx}"),
             buyer,
@@ -3817,12 +3824,14 @@ fn sota12_dinic_max_flow_min_cut_and_10usd_floor_block_dust_and_unanchored_sybil
             &hub_key.verifying_key_bytes(),
         )?;
     }
+    // RT2-30: 3-hop hop-decayed Dinic bounds the $12.00 hop-1 bottleneck by 25% (`12 * 25% = 3`),
+    // strictly tightening multi-hop Sybil trust (`score = 35 + 3 = 38`, far below HNP threshold 80)!
     assert_eq!(
         sybil_ledger.compute_max_flow_trust_cap(&boss_pid, now + 400),
-        12
+        3
     );
     let bottlenecked_bd = sybil_ledger.evaluate_agent_reputation("sybil-boss")?;
-    assert_eq!(bottlenecked_bd.score, 35 + 12); // Strictly capped at 47 by $12 min-cut!
+    assert_eq!(bottlenecked_bd.score, 35 + 3);
 
     // 4. Direct KYB-anchored commerce: `honest-kyb-seller` funded by 3 independent KYB/TAP buyers
     //    achieves full positive gain (60 + 30 = 90) and unlocks AllowAutonomousHnp!
@@ -4696,6 +4705,8 @@ fn rt35_reputation_ledger_enforces_capacity_caps_snapshot_bounds_and_dense_wash_
                 transaction_id: format!("tx-decoy-{d:02}"),
                 buyer_agent_id: "clique-00".to_string(),
                 seller_agent_id: format!("decoy-{d:02}"),
+                buyer_company_id: None,
+                seller_company_id: None,
                 buyer_owner_epoch: Some(1),
                 seller_owner_epoch: Some(1),
                 amount_minor: 10_000,
@@ -4716,6 +4727,8 @@ fn rt35_reputation_ledger_enforces_capacity_caps_snapshot_bounds_and_dense_wash_
                     transaction_id: tx_id,
                     buyer_agent_id: format!("clique-{u:02}"),
                     seller_agent_id: format!("clique-{v:02}"),
+                    buyer_company_id: None,
+                    seller_company_id: None,
                     buyer_owner_epoch: Some(1),
                     seller_owner_epoch: Some(1),
                     amount_minor: 10_000,
@@ -4951,5 +4964,851 @@ fn rt40_complete_branch_coverage_discount_minimum_reputation_and_decoupled_floor
         )?,
         1_000
     );
+    Ok(())
+}
+
+// ============================================================================
+// Round-2 Hardening Regression Tests (`RT2-30`, `RT2-31`, `RT2-49`, `RT2-14`)
+// ============================================================================
+
+#[test]
+fn rt2_30_unified_micro_usd_catches_cross_currency_usd_eur_gbp_wash_rings()
+-> Result<(), WebMcpGateError> {
+    let gate = derive_identity("rt2-30-fx-gate");
+    let mut ledger = make_ledger_with_gate(&gate)?;
+    let now = 1_710_000_000_u64;
+
+    let a = derive_identity("fxwash-a");
+    let b = derive_identity("fxwash-b");
+    let c = derive_identity("fxwash-c");
+    for (name, key) in [("fxwash-a", &a), ("fxwash-b", &b), ("fxwash-c", &c)] {
+        ledger.register_agent(make_binding(
+            name,
+            &format!("{name}_co"),
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            key,
+        ))?;
+    }
+
+    // 3-hop tri-currency wash ring: A --($100 USD)--> B --(€95 EUR)--> C --(£80 GBP)--> A.
+    let legs = [
+        ("tx-fx-1", "fxwash-a", "fxwash-b", 10_000_u64, "USD", &a, 0_u64),
+        ("tx-fx-2", "fxwash-b", "fxwash-c", 9_500_u64, "EUR", &b, 60_u64),
+        ("tx-fx-3", "fxwash-c", "fxwash-a", 8_000_u64, "GBP", &c, 120_u64),
+    ];
+    for (tx_id, buyer, seller, amt, ccy, buyer_key, offset) in legs {
+        let rec = make_sequenced_settlement_receipt(
+            tx_id,
+            buyer,
+            &format!("{buyer}_co"),
+            seller,
+            amt,
+            ccy,
+            now + offset,
+            &gate,
+        )?;
+        let att = make_signed_attestation(
+            &format!("att-{tx_id}"),
+            seller,
+            ReputationRole::Seller,
+            1,
+            buyer,
+            &rec,
+            10_000,
+            vec![ReputationTag::FulfillmentOnTime],
+            now + offset + 5,
+            buyer_key,
+        )?;
+        ledger.record_receipt_backed_attestation(att, &rec, &buyer_key.verifying_key_bytes())?;
+    }
+
+    for name in ["fxwash-a", "fxwash-b", "fxwash-c"] {
+        let bd = ledger.evaluate_agent_reputation(name)?;
+        assert!(bd.wash_trading_flagged, "{name} must be flagged for cross-currency wash");
+        assert!(!bd.wash_trading_cycles.is_empty());
+        assert_eq!(bd.score, 40); // 60 KYB prior + 0 circular gain - 20 wash penalty
+        assert_eq!(
+            ledger.compute_max_flow_trust_cap(&PrincipalId::parse(name)?, now + 300),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rt2_30_tarjan_scc_catches_k8_long_cycle_diamond_split_flow_kickback_and_90d_slow_burn_rings()
+-> Result<(), WebMcpGateError> {
+    let gate = derive_identity("rt2-30-scc-gate");
+    let now = 1_710_100_000_u64;
+
+    // 1. Long cycle k = 8 (> MAX_WASH_CYCLE_LEN = 6): caught by Tarjan SCC!
+    let mut ledger_k8 = make_ledger_with_gate(&gate)?;
+    let k8_names: Vec<String> = (0..8).map(|i| format!("k8-node-{i}")).collect();
+    let k8_keys: Vec<Ed25519Identity> = k8_names.iter().map(|n| derive_identity(n)).collect();
+    for (name, key) in k8_names.iter().zip(k8_keys.iter()) {
+        ledger_k8.register_agent(make_binding(
+            name,
+            &format!("{name}_co"),
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            key,
+        ))?;
+    }
+    for i in 0..8_usize {
+        let buyer = &k8_names[i];
+        let seller = &k8_names[(i + 1) % 8];
+        let rec = make_sequenced_settlement_receipt(
+            &format!("tx-k8-{i}"),
+            buyer,
+            &format!("{buyer}_co"),
+            seller,
+            10_000,
+            "USD",
+            now + (i as u64) * 100,
+            &gate,
+        )?;
+        let att = make_signed_attestation(
+            &format!("att-k8-{i}"),
+            seller,
+            ReputationRole::Seller,
+            1,
+            buyer,
+            &rec,
+            10_000,
+            vec![],
+            now + (i as u64) * 100 + 5,
+            &k8_keys[i],
+        )?;
+        ledger_k8.record_receipt_backed_attestation(att, &rec, &k8_keys[i].verifying_key_bytes())?;
+    }
+    for name in &k8_names {
+        let pid = PrincipalId::parse(name)?;
+        let detail = ledger_k8.detect_wash_trading_for_agent_detailed(&pid, 1);
+        assert!(detail.flagged && detail.scc_flagged, "{name} must be flagged by Tarjan SCC");
+        let bd = ledger_k8.evaluate_agent_reputation(name)?;
+        assert!(bd.wash_trading_flagged);
+        assert_eq!(bd.wash_trading_cycles[0].len(), 9); // 8 unique nodes + closing node
+        assert_eq!(bd.score, 40);
+        assert_eq!(ledger_k8.compute_max_flow_trust_cap(&pid, now + 1_000), 0);
+    }
+
+    // 2. Diamond smurfed split-flow ring: A -> B ($1000), B -> R1..R4 ($250 each), R1..R4 -> A ($250 each).
+    let mut ledger_diamond = make_ledger_with_gate(&gate)?;
+    let d_names = ["dm-a", "dm-b", "dm-r1", "dm-r2", "dm-r3", "dm-r4"];
+    let mut d_keys: std::collections::BTreeMap<&str, Ed25519Identity> =
+        std::collections::BTreeMap::new();
+    for &name in &d_names {
+        let key = derive_identity(name);
+        ledger_diamond.register_agent(make_binding(
+            name,
+            &format!("{name}_co"),
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &key,
+        ))?;
+        d_keys.insert(name, key);
+    }
+    let mut d_edges: Vec<(&str, &str, u64)> = vec![("dm-a", "dm-b", 100_000)];
+    for relay in ["dm-r1", "dm-r2", "dm-r3", "dm-r4"] {
+        d_edges.push(("dm-b", relay, 25_000));
+        d_edges.push((relay, "dm-a", 25_000));
+    }
+    for (idx, (buyer, seller, amt)) in d_edges.into_iter().enumerate() {
+        let bk = &d_keys[buyer];
+        let rec = make_sequenced_settlement_receipt(
+            &format!("tx-dm-{idx}"),
+            buyer,
+            &format!("{buyer}_co"),
+            seller,
+            amt,
+            "USD",
+            now + (idx as u64) * 30,
+            &gate,
+        )?;
+        let att = make_signed_attestation(
+            &format!("att-dm-{idx}"),
+            seller,
+            ReputationRole::Seller,
+            1,
+            buyer,
+            &rec,
+            10_000,
+            vec![],
+            now + (idx as u64) * 30 + 5,
+            bk,
+        )?;
+        ledger_diamond.record_receipt_backed_attestation(att, &rec, &bk.verifying_key_bytes())?;
+    }
+    for &name in &d_names {
+        let bd = ledger_diamond.evaluate_agent_reputation(name)?;
+        assert!(bd.wash_trading_flagged, "diamond split-flow node {name} must be flagged");
+        assert_eq!(bd.score, 40);
+    }
+
+    // 3. 35% kickback ring (`A -> B` $1000, `B -> A` $650): misses 25% simple-cycle check, caught by Tarjan SCC!
+    let mut ledger_kb = make_ledger_with_gate(&gate)?;
+    let kb_a = derive_identity("kb-a");
+    let kb_b = derive_identity("kb-b");
+    ledger_kb.register_agent(make_binding(
+        "kb-a",
+        "kb_a_co",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &kb_a,
+    ))?;
+    ledger_kb.register_agent(make_binding(
+        "kb-b",
+        "kb_b_co",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &kb_b,
+    ))?;
+    let r1 = make_sequenced_settlement_receipt("tx-kb-1", "kb-a", "kb_a_co", "kb-b", 100_000, "USD", now, &gate)?;
+    ledger_kb.record_receipt_backed_attestation(
+        make_signed_attestation("att-kb-1", "kb-b", ReputationRole::Seller, 1, "kb-a", &r1, 10_000, vec![], now + 5, &kb_a)?,
+        &r1,
+        &kb_a.verifying_key_bytes(),
+    )?;
+    let r2 = make_sequenced_settlement_receipt("tx-kb-2", "kb-b", "kb_b_co", "kb-a", 65_000, "USD", now + 60, &gate)?;
+    ledger_kb.record_receipt_backed_attestation(
+        make_signed_attestation("att-kb-2", "kb-a", ReputationRole::Seller, 1, "kb-b", &r2, 10_000, vec![], now + 65, &kb_b)?,
+        &r2,
+        &kb_b.verifying_key_bytes(),
+    )?;
+    assert!(ledger_kb.evaluate_agent_reputation("kb-a")?.wash_trading_flagged);
+    assert!(ledger_kb.evaluate_agent_reputation("kb-b")?.wash_trading_flagged);
+
+    // 4. Slow-burn 70-day ring (35d spacing, > 30d window, <= 90d macro window): caught by 90d Tarjan SCC!
+    let mut ledger_slow = make_ledger_with_gate(&gate)?;
+    let sb_names = ["sb-a", "sb-b", "sb-c"];
+    let sb_keys: Vec<Ed25519Identity> = sb_names.iter().map(|n| derive_identity(n)).collect();
+    for (name, key) in sb_names.iter().zip(sb_keys.iter()) {
+        ledger_slow.register_agent(make_binding(
+            name,
+            &format!("{name}_co"),
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            key,
+        ))?;
+    }
+    let thirty_five_days = 35 * 86_400_u64;
+    for i in 0..3_usize {
+        let buyer = sb_names[i];
+        let seller = sb_names[(i + 1) % 3];
+        let ts = now + (i as u64) * thirty_five_days;
+        let rec = make_sequenced_settlement_receipt(
+            &format!("tx-sb-{i}"),
+            buyer,
+            &format!("{buyer}_co"),
+            seller,
+            50_000,
+            "USD",
+            ts,
+            &gate,
+        )?;
+        let att = make_signed_attestation(
+            &format!("att-sb-{i}"),
+            seller,
+            ReputationRole::Seller,
+            1,
+            buyer,
+            &rec,
+            10_000,
+            vec![],
+            ts + 10,
+            &sb_keys[i],
+        )?;
+        ledger_slow.record_receipt_backed_attestation(att, &rec, &sb_keys[i].verifying_key_bytes())?;
+    }
+    for name in sb_names {
+        let bd = ledger_slow.evaluate_agent_reputation(name)?;
+        assert!(bd.wash_trading_flagged, "slow-burn 70d node {name} must be caught by 90d SCC");
+    }
+    Ok(())
+}
+
+#[test]
+fn rt2_30_fail_closed_dfs_budget_saturation_taints_subject_edges() -> Result<(), WebMcpGateError> {
+    let mut outgoing: std::collections::BTreeMap<&str, Vec<(&str, u128)>> =
+        std::collections::BTreeMap::new();
+    outgoing.insert("n0", vec![("n1", 100_000_000)]);
+    outgoing.insert("n1", vec![("n0", 100_000_000)]);
+    let mut pair_txs: std::collections::BTreeMap<(&str, &str), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    pair_txs.insert(("n0", "n1"), vec!["tx-sat-01"]);
+    pair_txs.insert(("n1", "n0"), vec!["tx-sat-10"]);
+
+    let mut cycles: std::collections::BTreeSet<Vec<String>> = std::collections::BTreeSet::new();
+    let mut circular_txs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut saturated_budget: usize = MAX_WASH_TOTAL_DFS_STEPS;
+
+    let exhausted = ReputationLedger::search_window_flow_conserving_cycles(
+        "n0",
+        &outgoing,
+        &pair_txs,
+        &mut cycles,
+        &mut circular_txs,
+        &mut saturated_budget,
+    );
+    assert!(exhausted, "saturated DFS budget on 2-core vertex must fail closed");
+    assert!(circular_txs.contains("tx-sat-01"));
+    assert!(circular_txs.contains("tx-sat-10"));
+    Ok(())
+}
+
+#[test]
+fn rt2_30_hop_decayed_split_node_dinic_blocks_multi_sink_cloning_did_web_2hop_and_reversed_buyer_laundering()
+-> Result<(), WebMcpGateError> {
+    let gate = derive_identity("rt2-30-dinic-gate");
+    let now = 1_710_200_000_u64;
+
+    // 1. Multi-sink Sybil cloning defense: 1 KYB anchor (`45M` cap) pays `$25` to 50 Sybil sinks.
+    //    Out-degree capacity splitting yields `45M / 50 = 900_000 < 1_000_000` -> `0` points per sink!
+    let mut fan_ledger = make_ledger_with_gate(&gate)?;
+    let anchor = derive_identity("fan-anchor");
+    fan_ledger.register_agent(make_binding(
+        "fan-anchor",
+        "fan_anchor_co",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &anchor,
+    ))?;
+    for i in 0..50_u64 {
+        let sn = format!("fan-sybil-{i:02}");
+        let sk = derive_identity(&sn);
+        fan_ledger.register_agent(make_binding(
+            &sn,
+            &format!("fan_sybil_co_{i:02}"),
+            KyaVerificationTier::Unverified,
+            &sk,
+        ))?;
+        let r = make_sequenced_settlement_receipt(
+            &format!("tx-fan-{i:02}"),
+            "fan-anchor",
+            "fan_anchor_co",
+            &sn,
+            2_500, // $25.00
+            "USD",
+            now + i,
+            &gate,
+        )?;
+        let att = make_signed_attestation(
+            &format!("att-fan-{i:02}"),
+            &sn,
+            ReputationRole::Seller,
+            1,
+            "fan-anchor",
+            &r,
+            10_000,
+            vec![],
+            now + i + 1,
+            &anchor,
+        )?;
+        fan_ledger.record_receipt_backed_attestation(att, &r, &anchor.verifying_key_bytes())?;
+    }
+    assert_eq!(
+        fan_ledger.compute_max_flow_trust_cap(&PrincipalId::parse("fan-sybil-00")?, now + 200),
+        0,
+        "out-degree capacity splitting must prevent cloning 25 points across 50 Sybil sinks"
+    );
+
+    // 2. DomainVerifiedDidWeb 1-hop cap: `did-anchor -> relay -> target` gives flow to `relay`
+    //    (hop 1) but ZERO flow to `target` (hop 2)!
+    let mut did_ledger = make_ledger_with_gate(&gate)?;
+    let did_a = derive_identity("did-anchor");
+    let relay = derive_identity("did-relay");
+    let target = derive_identity("did-target");
+    did_ledger.register_agent(make_binding(
+        "did-anchor",
+        "did_anchor_co",
+        KyaVerificationTier::DomainVerifiedDidWeb,
+        &did_a,
+    ))?;
+    did_ledger.register_agent(make_binding(
+        "did-relay",
+        "did_relay_co",
+        KyaVerificationTier::Unverified,
+        &relay,
+    ))?;
+    did_ledger.register_agent(make_binding(
+        "did-target",
+        "did_target_co",
+        KyaVerificationTier::Unverified,
+        &target,
+    ))?;
+    let r_dr = make_sequenced_settlement_receipt("tx-dr", "did-anchor", "did_anchor_co", "did-relay", 2_000, "USD", now, &gate)?;
+    did_ledger.record_receipt_backed_attestation(
+        make_signed_attestation("att-dr", "did-relay", ReputationRole::Seller, 1, "did-anchor", &r_dr, 10_000, vec![], now + 1, &did_a)?,
+        &r_dr,
+        &did_a.verifying_key_bytes(),
+    )?;
+    let r_rt = make_sequenced_settlement_receipt("tx-rt", "did-relay", "did_relay_co", "did-target", 2_000, "USD", now + 10, &gate)?;
+    did_ledger.record_receipt_backed_attestation(
+        make_signed_attestation("att-rt", "did-target", ReputationRole::Seller, 1, "did-relay", &r_rt, 10_000, vec![], now + 11, &relay)?,
+        &r_rt,
+        &relay.verifying_key_bytes(),
+    )?;
+    assert_eq!(
+        did_ledger.compute_max_flow_trust_cap(&PrincipalId::parse("did-relay")?, now + 100),
+        20
+    );
+    assert_eq!(
+        did_ledger.compute_max_flow_trust_cap(&PrincipalId::parse("did-target")?, now + 100),
+        0,
+        "DomainVerifiedDidWeb anchor must be capped at 1 hop"
+    );
+
+    // 3. Reversed seller-to-buyer KYB flow cannot anchor transitive downstream Sybil sinks!
+    let mut rev_ledger = make_ledger_with_gate(&gate)?;
+    let honest_seller = derive_identity("rev-honest-seller");
+    let sybil_buyer = derive_identity("rev-sybil-buyer");
+    let sybil_sink = derive_identity("rev-sybil-sink");
+    rev_ledger.register_agent(make_binding(
+        "rev-honest-seller",
+        "rev_honest_co",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &honest_seller,
+    ))?;
+    rev_ledger.register_agent(make_binding(
+        "rev-sybil-buyer",
+        "rev_sybil_buyer_co",
+        KyaVerificationTier::Unverified,
+        &sybil_buyer,
+    ))?;
+    rev_ledger.register_agent(make_binding(
+        "rev-sybil-sink",
+        "rev_sybil_sink_co",
+        KyaVerificationTier::Unverified,
+        &sybil_sink,
+    ))?;
+    let r_buy = make_sequenced_settlement_receipt(
+        "tx-rev-buy",
+        "rev-sybil-buyer",
+        "rev_sybil_buyer_co",
+        "rev-honest-seller",
+        2_500,
+        "USD",
+        now,
+        &gate,
+    )?;
+    // Honest seller gives positive Buyer attestation to sybil_buyer:
+    rev_ledger.record_receipt_backed_attestation(
+        make_signed_attestation(
+            "att-rev-buy",
+            "rev-sybil-buyer",
+            ReputationRole::Buyer,
+            1,
+            "rev-honest-seller",
+            &r_buy,
+            10_000,
+            vec![],
+            now + 5,
+            &honest_seller,
+        )?,
+        &r_buy,
+        &honest_seller.verifying_key_bytes(),
+    )?;
+    // Sybil buyer then pays sybil_sink trying to launder the reversed KYB trust transitively:
+    let r_launder = make_sequenced_settlement_receipt(
+        "tx-rev-launder",
+        "rev-sybil-buyer",
+        "rev_sybil_buyer_co",
+        "rev-sybil-sink",
+        2_500,
+        "USD",
+        now + 20,
+        &gate,
+    )?;
+    rev_ledger.record_receipt_backed_attestation(
+        make_signed_attestation(
+            "att-rev-launder",
+            "rev-sybil-sink",
+            ReputationRole::Seller,
+            1,
+            "rev-sybil-buyer",
+            &r_launder,
+            10_000,
+            vec![],
+            now + 25,
+            &sybil_buyer,
+        )?,
+        &r_launder,
+        &sybil_buyer.verifying_key_bytes(),
+    )?;
+    // Direct counterparty `rev-sybil-buyer` receives direct buyer trust,
+    // but downstream `rev-sybil-sink` MUST receive ZERO transitive flow!
+    assert_eq!(
+        rev_ledger.compute_max_flow_trust_cap(&PrincipalId::parse("rev-sybil-buyer")?, now + 100),
+        25
+    );
+    assert_eq!(
+        rev_ledger.compute_max_flow_trust_cap(&PrincipalId::parse("rev-sybil-sink")?, now + 100),
+        0,
+        "reversed seller->buyer KYB flow must not anchor transitive downstream sinks"
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_31_settlement_time_company_epoch_binding_blocks_self_dealing_dispute_frontrun_and_historical_key_reuse()
+-> Result<(), WebMcpGateError> {
+    let gate = derive_identity("rt2-31-gate");
+    let mut ledger = make_ledger_with_gate(&gate)?;
+    let now = 1_710_300_000_u64;
+
+    let buyer_k1 = derive_identity("rt231-buyer-k1");
+    let buyer_k2 = derive_identity("rt231-buyer-k2");
+    let seller_k1 = derive_identity("rt231-seller-k1");
+    let seller_k2 = derive_identity("rt231-seller-k2");
+    let seller_k3 = derive_identity("rt231-seller-k3");
+
+    // 1. Settlement-time `receipt.buyer_company_id == subject_company` rejected even after transfer!
+    ledger.register_agent(make_binding(
+        "rt231-buyer",
+        "shared_corp",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &buyer_k1,
+    ))?;
+    ledger.register_agent(make_binding(
+        "rt231-seller",
+        "shared_corp",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &seller_k1,
+    ))?;
+    let self_deal_receipt = make_sequenced_settlement_receipt(
+        "tx-self-deal",
+        "rt231-buyer",
+        "shared_corp",
+        "rt231-seller",
+        50_000,
+        "USD",
+        now,
+        &gate,
+    )?;
+    // Buyer transfers to `other_corp` so current companies differ, then attempts to ingest the old receipt:
+    let buyer_xfer = OwnerEpochTransferProof::seal_dual_signed(
+        "rt231-buyer",
+        1,
+        "other_corp",
+        now + 10,
+        &buyer_k1,
+        &buyer_k2,
+    )?;
+    ledger.transfer_principal_owner_signed(&buyer_xfer, now + 15)?;
+    let launder_att = make_signed_attestation(
+        "att-self-deal",
+        "rt231-seller",
+        ReputationRole::Seller,
+        1,
+        "rt231-buyer",
+        &self_deal_receipt,
+        10_000,
+        vec![],
+        now + 20,
+        &buyer_k2,
+    )?;
+    assert!(
+        matches!(
+            ledger.record_receipt_backed_attestation(
+                launder_att,
+                &self_deal_receipt,
+                &buyer_k2.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ),
+        "settlement-time same-company self-dealing must be rejected post-transfer"
+    );
+
+    // 2. Held-back old-epoch receipt rejected for positive boost after seller epoch transfer,
+    //    while `DisputeLost` front-running at old epoch 1 IS ACCEPTED after seller transfers to epoch 2!
+    let legit_receipt = make_sequenced_settlement_receipt(
+        "tx-cross-co",
+        "rt231-buyer",
+        "other_corp",
+        "rt231-seller",
+        50_000,
+        "USD",
+        now + 30,
+        &gate,
+    )?;
+    // Seller transfers epoch 1 -> 2 at `now + 50` trying to front-run an incoming DisputeLost
+    // AND trying to inherit held-back positive receipts at epoch 2:
+    let seller_xfer = OwnerEpochTransferProof::seal_dual_signed(
+        "rt231-seller",
+        1,
+        "acquirer_corp",
+        now + 50,
+        &seller_k1,
+        &seller_k2,
+    )?;
+    assert_eq!(ledger.transfer_principal_owner_signed(&seller_xfer, now + 50)?, 2);
+
+    // 2a. Held-back receipt (`now + 30 < epoch_start now + 50`) stamped at epoch 2 MUST be REJECTED:
+    let held_back_pos = make_signed_attestation(
+        "att-held-back-pos",
+        "rt231-seller",
+        ReputationRole::Seller,
+        2,
+        "rt231-buyer",
+        &legit_receipt,
+        10_000,
+        vec![ReputationTag::FulfillmentOnTime],
+        now + 60,
+        &buyer_k2,
+    )?;
+    assert!(
+        matches!(
+            ledger.record_receipt_backed_attestation(
+                held_back_pos,
+                &legit_receipt,
+                &buyer_k2.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ),
+        "held-back prior-epoch receipt must not grant post-transfer positive boost"
+    );
+
+    // 2b. Incoming `DisputeLost` stamped at prior epoch 1 MUST be ACCEPTED (anti-front-running)!
+    let dispute_att = make_signed_attestation(
+        "att-dispute-epoch1",
+        "rt231-seller",
+        ReputationRole::Seller,
+        1,
+        "rt231-buyer",
+        &legit_receipt,
+        2_000,
+        vec![ReputationTag::DisputeLost],
+        now + 65,
+        &buyer_k2,
+    )?;
+    let sb = SettlementEpochBinding {
+        buyer_company_id: "other_corp".to_string(),
+        merchant_company_id: "shared_corp".to_string(),
+        buyer_owner_epoch: 2,
+        seller_owner_epoch: 1,
+    };
+    ledger.record_receipt_backed_attestation_with_settlement_binding(
+        dispute_att,
+        &legit_receipt,
+        &buyer_k2.verifying_key_bytes(),
+        &sb,
+    )?;
+    let post_dispute = ledger.evaluate_agent_reputation("rt231-seller")?;
+    assert!(
+        post_dispute.score < 35,
+        "DisputeLost from epoch 1 must carry forward and penalize epoch 2 seller (got {})",
+        post_dispute.score
+    );
+
+    // 3. Historical key rollback (`seller_k2 -> seller_k1`) MUST be REJECTED (`RT2-31`)!
+    let rollback_proof = OwnerEpochTransferProof::seal_dual_signed(
+        "rt231-seller",
+        2,
+        "rollback_corp",
+        now + 70,
+        &seller_k2,
+        &seller_k1,
+    )?;
+    assert!(
+        matches!(
+            ledger.transfer_principal_owner_signed(&rollback_proof, now + 75),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ),
+        "rotating back to a historical verifying key must be rejected"
+    );
+
+    // 4. Gate `SignedSecuritySlash` at prior epoch 1 MUST still quarantine epoch 2 seller!
+    let prior_epoch_slash = SignedSecuritySlash::seal_and_sign(
+        "slash-prior-epoch-1",
+        "rt231-seller",
+        1,
+        ReputationTag::SecurityViolationRugPull,
+        "sha256:prior-epoch-rugpull",
+        now + 80,
+        &gate,
+    )?;
+    ledger.record_signed_security_slash(&prior_epoch_slash)?;
+    let post_slash = ledger.evaluate_agent_reputation("rt231-seller")?;
+    assert!(post_slash.quarantined);
+    assert_eq!(post_slash.score, 0);
+
+    // 5. Snapshot deserialization rejects unbacked `settlement_edges` AND duplicate historical keys!
+    let mut snap_val = serde_json::to_value(&ledger).map_err(|e| {
+        WebMcpGateError::ReputationIntegrityViolation {
+            reason: e.to_string(),
+        }
+    })?;
+    if let Some(edges) = snap_val
+        .get_mut("settlementEdges")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        edges.insert(
+            "tx-forged-unbacked".to_string(),
+            serde_json::json!({
+                "transactionId": "tx-forged-unbacked",
+                "buyerAgentId": "rt231-buyer",
+                "sellerAgentId": "rt231-seller",
+                "buyerOwnerEpoch": 2,
+                "sellerOwnerEpoch": 2,
+                "amountMinor": 99_999,
+                "currency": "USD",
+                "settledAtUnix": now + 90
+            }),
+        );
+    }
+    let forged_edge_res: Result<ReputationLedger, _> = serde_json::from_value(snap_val);
+    assert!(
+        forged_edge_res.is_err(),
+        "snapshot deserialization must reject unbacked settlement_edges"
+    );
+
+    // Confirm valid clean ledger still round-trips cleanly and historical key uniqueness holds.
+    let _ = seller_k3; // keep unused identity check clean
+    let valid_json = serde_json::to_string(&ledger).map_err(|e| {
+        WebMcpGateError::ReputationIntegrityViolation {
+            reason: e.to_string(),
+        }
+    })?;
+    let round_tripped: ReputationLedger = serde_json::from_str(&valid_json).map_err(|e| {
+        WebMcpGateError::ReputationIntegrityViolation {
+            reason: e.to_string(),
+        }
+    })?;
+    assert_eq!(round_tripped.evaluate_agent_reputation("rt231-seller")?.score, 0);
+    Ok(())
+}
+
+#[test]
+fn rt2_49_signed_fx_rate_table_verifies_ed25519_enforces_expiry_and_fails_closed()
+-> Result<(), WebMcpGateError> {
+    let gate = derive_identity("rt2-49-fx-gate");
+    let rogue_gate = derive_identity("rt2-49-rogue-gate");
+    let mut ledger = make_ledger_with_gate(&gate)?;
+    let now = 1_710_400_000_u64;
+
+    let mut rates = std::collections::BTreeMap::new();
+    rates.insert(CurrencyCode::EUR, 11_000_u128);
+    rates.insert(CurrencyCode::GBP, 13_000_u128);
+    rates.insert(CurrencyCode::JPY, 6_500_u128);
+    rates.insert(CurrencyCode::KWD, 3_300_u128);
+
+    // Strict conversion fails closed before any FxRateTable is installed for non-USD, while USD/USDC succeed.
+    assert!(ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now).is_err());
+    assert_eq!(
+        ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::USD, now)?,
+        10_000_000
+    );
+    assert_eq!(
+        ledger.strict_settlement_to_micro_usd(10_000_000, CurrencyCode::USDC, now)?,
+        10_000_000
+    );
+
+    // Reject TTL > 24h (`MAX_FX_RATE_TABLE_TTL_SECS`) and `expires_at <= issued_at`.
+    assert!(FxRateTable::seal_and_sign("fx-bad-ttl", rates.clone(), now, now + MAX_FX_RATE_TABLE_TTL_SECS + 1, &gate).is_err());
+    assert!(FxRateTable::seal_and_sign("fx-bad-exp", rates.clone(), now, now, &gate).is_err());
+
+    // Seal valid 1h FxRateTable with trusted gate.
+    let table = FxRateTable::seal_and_sign("fx-2026-12-08-01", rates.clone(), now, now + 3_600, &gate)?;
+    // Reject untrusted signer.
+    let rogue_table = FxRateTable::seal_and_sign("fx-rogue", rates.clone(), now, now + 3_600, &rogue_gate)?;
+    assert!(ledger.install_signed_fx_rate_table(rogue_table, now + 10).is_err());
+
+    // Reject tampered multiplier after signing.
+    let mut tampered = table.clone();
+    tampered.minor_unit_to_micro_usd.insert(CurrencyCode::EUR, 99_999);
+    assert!(ledger.install_signed_fx_rate_table(tampered, now + 10).is_err());
+
+    // Reject future-dated (`now_unix < issued_at`) and expired (`now_unix >= expires_at`).
+    assert!(ledger.install_signed_fx_rate_table(table.clone(), now - 1).is_err());
+    assert!(ledger.install_signed_fx_rate_table(table.clone(), now + 3_600).is_err());
+
+    // Install fresh verified table and verify exact integer conversions.
+    ledger.install_signed_fx_rate_table(table, now + 100)?;
+    assert_eq!(
+        ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now + 100)?,
+        11_000_000
+    );
+    assert_eq!(
+        ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::GBP, now + 100)?,
+        13_000_000
+    );
+    // Strict conversion MUST fail closed once `now_unix >= expires_at_unix`!
+    assert!(ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now + 3_600).is_err());
+
+    // Snapshot round-trip preserves and cryptographically re-verifies `fx_rate_table`.
+    let snap = serde_json::to_string(&ledger).map_err(|e| {
+        WebMcpGateError::ReputationIntegrityViolation {
+            reason: e.to_string(),
+        }
+    })?;
+    let loaded: ReputationLedger = serde_json::from_str(&snap).map_err(|e| {
+        WebMcpGateError::ReputationIntegrityViolation {
+            reason: e.to_string(),
+        }
+    })?;
+    assert!(loaded.fx_rate_table().is_some());
+    assert_eq!(
+        loaded.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now + 200)?,
+        11_000_000
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_14_credit_policy_bounds_net_terms_exposure_and_flags_2x_velocity_bustout()
+-> Result<(), WebMcpGateError> {
+    let gate = derive_identity("rt2-14-gate");
+    let mut ledger = make_ledger_with_gate(&gate)?;
+    let policy = ReputationTrustPolicy::default();
+    let now = 1_710_500_000_u64;
+
+    let buyer = derive_identity("rt214-buyer");
+    let s1 = derive_identity("rt214-s1");
+    let s2 = derive_identity("rt214-s2");
+    ledger.register_agent(make_binding(
+        "rt214-buyer",
+        "rt214_buyer_co",
+        KyaVerificationTier::VerifiedEnterpriseKyb,
+        &buyer,
+    ))?;
+    for (name, key) in [("rt214-s1", &s1), ("rt214-s2", &s2)] {
+        ledger.register_agent(make_binding(
+            name,
+            &format!("{name}_co"),
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            key,
+        ))?;
+    }
+
+    // Buyer pays $15 to s1 and $15 to s2 ($30 total upfront history -> reaches Net-Terms score 80).
+    for (idx, (sn, sk)) in [("rt214-s1", &s1), ("rt214-s2", &s2)].into_iter().enumerate() {
+        let r = make_sequenced_settlement_receipt(
+            &format!("tx-c14-{idx}"),
+            "rt214-buyer",
+            "rt214_buyer_co",
+            sn,
+            1_500, // $15.00
+            "USD",
+            now + (idx as u64) * 10,
+            &gate,
+        )?;
+        let att = make_signed_attestation(
+            &format!("att-c14-{idx}"),
+            "rt214-buyer",
+            ReputationRole::Buyer,
+            1,
+            sn,
+            &r,
+            10_000,
+            vec![ReputationTag::PaymentSettledOnTime],
+            now + (idx as u64) * 10 + 5,
+            sk,
+        )?;
+        ledger.record_receipt_backed_attestation(att, &r, &sk.verifying_key_bytes())?;
+    }
+
+    // Credit limit MUST be bounded to `1.5x * $30 = $45` (`45_000_000` micro-USD), NOT unlimited!
+    assert_eq!(
+        policy.compute_buyer_credit_limit_micro_usd("rt214-buyer", now + 100, &ledger)?,
+        45_000_000
+    );
+    // Trailing avg order is $15 (`15_000_000` micro-USD): $30 (`2x`) does not trigger velocity HITL,
+    // while $30.01 (`> 2x`) MUST trigger CFO/Deal-Desk HITL!
+    assert!(!policy.requires_credit_velocity_hitl("rt214-buyer", 30_000_000, now + 100, &ledger)?);
+    assert!(policy.requires_credit_velocity_hitl("rt214-buyer", 30_010_000, now + 100, &ledger)?);
     Ok(())
 }

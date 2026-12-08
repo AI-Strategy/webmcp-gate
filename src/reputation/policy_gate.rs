@@ -15,9 +15,17 @@ const fn default_min_buyer_score_for_allowed() -> u8 {
     30
 }
 
+const fn default_max_open_credit_micro_usd() -> u128 {
+    100_000_000_000 // $100,000.00 default policy ceiling (`RT2-14`)
+}
+
+const fn default_credit_multiplier_bps() -> u64 {
+    15_000 // 1.5x trailing 90-day paid upfront volume (`RT2-14`)
+}
+
 /// Dynamic commerce policy mapping verified buyer and seller [`ReputationScoreBreakdown`] metrics
 /// to autonomous HNP authorization, HITL escalation, hard blocks, and `InvoiceNetTerms` credit
-/// (`RT-29`, `RT-40`).
+/// (`RT-29`, `RT-40`, `RT2-14`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReputationTrustPolicy {
@@ -38,6 +46,16 @@ pub struct ReputationTrustPolicy {
     pub min_buyer_unique_sellers_for_net_terms: u64,
     #[serde(alias = "max_autonomous_discount_for_unverified_buyer_bps")]
     pub max_autonomous_discount_for_unverified_buyer_bps: u16,
+    #[serde(
+        default = "default_max_open_credit_micro_usd",
+        alias = "max_open_credit_micro_usd"
+    )]
+    pub max_open_credit_micro_usd: u128,
+    #[serde(
+        default = "default_credit_multiplier_bps",
+        alias = "credit_multiplier_bps"
+    )]
+    pub credit_multiplier_bps: u64,
 }
 
 impl Default for ReputationTrustPolicy {
@@ -50,6 +68,8 @@ impl Default for ReputationTrustPolicy {
             min_buyer_score_for_net_terms: 80,
             min_buyer_unique_sellers_for_net_terms: 2,
             max_autonomous_discount_for_unverified_buyer_bps: 300,
+            max_open_credit_micro_usd: default_max_open_credit_micro_usd(),
+            credit_multiplier_bps: default_credit_multiplier_bps(),
         }
     }
 }
@@ -131,6 +151,8 @@ impl ReputationTrustPolicy {
             max_autonomous_discount_for_unverified_buyer_bps: rules
                 .max_autonomous_discount_bps
                 .min(defaults.max_autonomous_discount_for_unverified_buyer_bps),
+            max_open_credit_micro_usd: defaults.max_open_credit_micro_usd,
+            credit_multiplier_bps: defaults.credit_multiplier_bps,
         }
     }
 
@@ -484,5 +506,55 @@ impl ReputationTrustPolicy {
             });
         }
         Ok(breakdown)
+    }
+
+    /// Computes the deterministic maximum open `InvoiceNetTerms` credit exposure (in micro-USD)
+    /// authorized for `buyer_id` as of `now_unix` (`RT2-14`):
+    /// `min(self.max_open_credit_micro_usd, (credit_multiplier_bps * trailing_90d_paid_micro_usd) / 10_000)`.
+    ///
+    /// Returns `Ok(0)` fail-closed whenever the buyer is quarantined, wash-flagged, or does not
+    /// qualify for `InvoiceNetTerms`, preventing low-cost KYB bust-out credit fraud (`~$30` ->
+    /// unlimited Net-60 orders).
+    pub fn compute_buyer_credit_limit_micro_usd(
+        &self,
+        buyer_id: &str,
+        now_unix: u64,
+        ledger: &ReputationLedger,
+    ) -> Result<u128, WebMcpGateError> {
+        let buyer_pid = PrincipalId::parse(buyer_id)?;
+        let decision =
+            self.evaluate_buyer_for_seller(buyer_pid.as_str(), SalesPaymentRail::InvoiceNetTerms, ledger)?;
+        if !matches!(
+            decision,
+            BuyerCreditDecision::UnlockNetTermsAndDiscounts { .. }
+        ) {
+            return Ok(0);
+        }
+        let trailing_90d =
+            ledger.trailing_paid_upfront_micro_usd(&buyer_pid, now_unix, WASH_MACRO_WINDOW_SECS);
+        let volume_bounded = trailing_90d
+            .saturating_mul(u128::from(self.credit_multiplier_bps))
+            / DINIC_BPS_DENOM;
+        Ok(self.max_open_credit_micro_usd.min(volume_bounded))
+    }
+
+    /// Returns `Ok(true)` when a proposed `InvoiceNetTerms` order of `order_micro_usd` exceeds
+    /// `2x` the buyer's trailing 90-day average settled order volume (or when trailing average is
+    /// `0`), requiring CFO / Deal-Desk WebAuthn `UV=1` HITL step-up (`RT2-14`).
+    pub fn requires_credit_velocity_hitl(
+        &self,
+        buyer_id: &str,
+        order_micro_usd: u128,
+        now_unix: u64,
+        ledger: &ReputationLedger,
+    ) -> Result<bool, WebMcpGateError> {
+        let buyer_pid = PrincipalId::parse(buyer_id)?;
+        ledger.ensure_principal_not_revoked(&buyer_pid)?;
+        let avg =
+            ledger.trailing_average_order_micro_usd(&buyer_pid, now_unix, WASH_MACRO_WINDOW_SECS);
+        if avg == 0 {
+            return Ok(true);
+        }
+        Ok(order_micro_usd > avg.saturating_mul(2))
     }
 }
