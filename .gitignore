@@ -3,3 +3,6 @@
 /.sccache
 Cargo.lock
 *.log
+proofs/.lake/
+proofs/build/
+proofs/lake-manifest.json
