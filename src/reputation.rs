@@ -1,48 +1,74 @@
 //! KYA (`KnowYourAgent`) Principal Binding, ERC-8004-Compatible Receipt-Backed Buyer & Seller
-//! Reputation Ledger, Anti-Sybil Pairwise Dampening, Circular Wash-Trading Cycle Detection, and
-//! Dynamic Commerce Policy Gates.
+//! Reputation Ledger, Gate-Signed Security Slashing, Anti-Sybil Pairwise Dampening, Circular
+//! Wash-Trading Cycle Detection, and Dynamic Commerce Policy Gates (`RT-05`, `RT-06`, `RT-29`,
+//! `RT-30`, `SOTA-01`).
 //!
-//! # Architectural Rationale & Decision Record (`v0.3.0`)
-//! - **Rule #1 — No Verified Settlement Receipt, No Reputation:** Unanchored social reviews are
-//!   trivially Sybil-farmed by LLM swarms. Every [`ReputationAttestation`] ingested via
-//!   [`ReputationLedger::record_receipt_backed_attestation`] MUST cryptographically bind to a
-//!   verified AP2/UCP [`SalesSettlementReceipt`] (`transaction_id`, `checkout_hash_sha256`,
-//!   `total_amount_minor`, `currency`, admitted audit receipt, and exact buyer/merchant party
-//!   alignment), carry a valid Ed25519 detached JWS signature (`verify_detached_jws`), reject
-//!   self-rating, and reject duplicate `(transaction_id, subject_agent_id, attestor_agent_id)`
-//!   submissions.
-//! - **ERC-8004 Anti-Transfer Lock (`principal_owner_epoch`):** Compromised or sold agent
-//!   identities enable "reputation-purchase" rug pulls where a high-trust agent is transferred to
-//!   a malicious operator. [`ReputationLedger::transfer_principal_owner`] atomically increments
-//!   `principal_owner_epoch` and rotates the Ed25519 verifying key; scoring strictly isolates
-//!   positive score gain to attestations matching the active `principal_owner_epoch`, while
-//!   retaining security-violation quarantine slashes across epochs so bad actors cannot launder a
-//!   rug-pull via ownership transfer.
-//! - **Pure-Integer Deterministic Scoring (`0..=100`, Zero Floats):** Every prior, pairwise
-//!   diminishing weight (`100% -> 50% -> 25% -> 10% -> 0%` hard Sybil ceiling per pair),
-//!   wash-trading amount similarity (`>= 80%`), and asymmetric slash (`-45` security quarantine,
-//!   `-25` lost dispute, `-15` SLA breach, `-20` wash-trading penalty) executes in exact checked
-//!   integer arithmetic over `BTreeMap`/`BTreeSet` structures so distributed nodes converge on
-//!   identical scores bit-for-bit.
-//! - **Immediate Kill-Switch & Gate-Issued Slashing:** [`RevokedAgentRegistry`] immediately blocks
-//!   revoked agents with [`WebMcpGateError::AgentKeyRevoked`], and
-//!   [`ReputationLedger::record_security_incident_slash`] lets `webmcp-gate` quarantine a Seller or
-//!   Buyer caught in `ToolRugPullDetected` or prompt/secret injection without waiting for a settled
-//!   checkout.
+//! # Architectural Rationale & Decision Record (`v0.3.0` -> `v0.4.0`)
+//! - **Rule #1 — Gate-Signed Production Receipt & Registered KYA Attestor (`RT-05`, `RT-30`):**
+//!   Unanchored or caller-forged social reviews are trivially Sybil-farmed by LLM swarms.
+//!   [`ReputationLedger::record_receipt_backed_attestation`] fails closed with
+//!   [`WebMcpGateError::UnverifiedReceiptRejected`] unless `trusted_gate_verifying_keys` contains
+//!   `receipt.audit_receipt.signer_kid`, verifies `receipt.audit_receipt` against that pinned gate
+//!   Ed25519 verifying key with explicit JOSE `typ` [`JwsArtifactTyp::WebMcpAuditReceipt`]
+//!   (rejecting `WebMcpSimulationReceipt` and unsigned/forged JWS), recomputes the exact 14-field
+//!   canonical AP2 settlement `audit_payload` JSON (`payload_sha256` + `payload_blake3`) and
+//!   `transaction_id == BASE64URL_NO_PAD(hex_decode(checkout_hash_sha256))`, requires the attestor
+//!   to be a registered, non-revoked, non-quarantined KYA principal from a **distinct**
+//!   [`CompanyId`] (`subject_company != attestor_company`), pins `attestor_vk` to the registered
+//!   KYA public key, and verifies the attestation signature with
+//!   [`JwsArtifactTyp::Erc8004ReputationAttestation`].
+//! - **Complete-Mediation Capability Witnesses (`SOTA-01`):** Every mutation of
+//!   `ReputationLedger::attestations` or `ReputationLedger::security_slashes` requires an
+//!   unforgeable [`VerifiedReputationMutation`] witness minted solely by
+//!   [`crate::verified_kernel::decide_reputation_mutation`].
+//! - **Fail-Closed Quotient Identifiers Across Read, Write & Deserialization (`RT-06`):**
+//!   Asymmetric `.trim()` on write paired with raw lookups on read permitted 100% quarantine slash
+//!   evasion (`"seller-1 "` vs `"seller-1"`), case-split Sybil buckets, and currency graph
+//!   partitioning. Every read, write, signing, verification, and `serde::Deserialize` snapshot
+//!   boundary validates agent/merchant IDs via [`PrincipalId::parse`], company IDs via
+//!   [`CompanyId::parse`], and currencies via [`CurrencyCode::from_registry`] without silent
+//!   trimming or case folding.
+//! - **Anti-Reputation-Armor, Gate-Only Quarantine Slashes & Tag Deduplication (`RT-29`):**
+//!   Counterparty [`ReputationAttestation`]s are strictly forbidden from carrying
+//!   `SecurityViolation*` quarantine tags (preventing `$0.01` rival quarantine DoS); quarantine
+//!   slashes enter exclusively through [`ReputationLedger::record_security_slash`] /
+//!   [`ReputationLedger::record_signed_security_slash`] verified against
+//!   `trusted_gate_verifying_keys` with [`JwsArtifactTyp::WebMcpSecuritySlash`]. Attestation tags
+//!   are deduplicated into a `BTreeSet` prior to scoring, and
+//!   [`crate::verified_kernel::compute_bounded_reputation_score`] clamps
+//!   `(base_prior + positive_points).min(100)` **before** subtracting penalties while enforcing
+//!   unconditional `quarantined = true, score = 0` dominance (`TrustGateDecision::HardBlocked`) on
+//!   any gate security slash across all `principal_owner_epoch`s.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 
 use ed25519_dalek::VerifyingKey;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
 
-use crate::attestation::{Ed25519Identity, verify_detached_jws};
+use crate::attestation::{
+    Ed25519Identity, JwsArtifactTyp, base64url_encode, verify_detached_jws_with_typ,
+};
 use crate::error::WebMcpGateError;
 use crate::jcs::{jcs_blake3_hex, jcs_sha256_hex};
 use crate::sales::{SalesPaymentRail, SalesSettlementReceipt};
+use crate::types::{
+    CanonicalHex64, CanonicalOrigin, CompanyId, CurrencyCode, MAX_CANONICAL_ID_BYTES, PrincipalId,
+};
+use crate::unicode_guard::{has_invisible_bidi_or_control, is_any_control_char};
+use crate::verified_kernel::{
+    KernelErrorClass, capabilities::VerifiedReputationMutation, compute_bounded_reputation_score,
+    decide_reputation_mutation,
+};
 use crate::yaml_safe::GovernanceYamlRules;
 
 /// JOSE `typ` header emitted on [`ReputationAttestation`] detached Ed25519 JWS signatures.
 pub const REPUTATION_ATTESTATION_JWS_TYP: &str = "erc8004-reputation+jws";
+
+/// JOSE `typ` header emitted on gate-signed [`SignedSecuritySlash`] detached Ed25519 JWS signatures.
+pub const SECURITY_SLASH_JWS_TYP: &str = "webmcp-security-slash+jws";
 
 /// Maximum permitted `rating_bps` (`10_000` = `100.00%`).
 pub const MAX_RATING_BPS: u16 = 10_000;
@@ -64,19 +90,66 @@ const PENALTY_DISPUTE_LOST: i64 = 25;
 const PENALTY_WASH_TRADING: i64 = 20;
 const PENALTY_SLA_BREACH: i64 = 15;
 
-/// Validates and decodes a 64-character hex-encoded 32-byte Ed25519 public verifying key.
+/// Validates a non-empty single-line printable ASCII token (such as `attestation_id`, `slash_id`,
+/// `gate_signer_kid`, `transaction_id`, `idempotency_key`, or `evidence_hash`) without silent
+/// whitespace trimming (`RT-06`).
+fn validate_strict_ascii_token(kind: &'static str, raw: &str) -> Result<(), WebMcpGateError> {
+    if raw.is_empty() {
+        return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: kind.to_string(),
+            reason: "token must not be empty".to_string(),
+        });
+    }
+    if raw.len() > MAX_CANONICAL_ID_BYTES {
+        return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: kind.to_string(),
+            reason: format!(
+                "token length {} exceeds maximum {} bytes",
+                raw.len(),
+                MAX_CANONICAL_ID_BYTES
+            ),
+        });
+    }
+    if raw != raw.trim() {
+        return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: kind.to_string(),
+            reason: "leading or trailing whitespace is strictly forbidden".to_string(),
+        });
+    }
+    if !raw.is_ascii()
+        || has_invisible_bidi_or_control(raw)
+        || raw
+            .chars()
+            .any(|c| is_any_control_char(c) || c.is_ascii_whitespace())
+    {
+        return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: kind.to_string(),
+            reason: "token must be single-line printable ASCII without whitespace or control chars"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates and decodes a 64-character hex-encoded 32-byte Ed25519 public verifying key,
+/// rejecting leading/trailing whitespace and small-order weak Ed25519 points (`RT-06`, `RT-44`).
 fn decode_ed25519_verifying_key_hex(vk_hex: &str) -> Result<([u8; 32], String), WebMcpGateError> {
-    let trimmed = vk_hex.trim();
-    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+    if vk_hex != vk_hex.trim() {
+        return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: "Ed25519VerifyingKeyHex".to_string(),
+            reason: "verifying_key_hex must not contain leading or trailing whitespace".to_string(),
+        });
+    }
+    if vk_hex.len() != 64 || !vk_hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(WebMcpGateError::ReputationIntegrityViolation {
             reason: format!(
                 "verifying_key_hex must be exactly 64 hex characters (32-byte Ed25519 public key), found length {}",
-                trimmed.len()
+                vk_hex.len()
             ),
         });
     }
     let decoded =
-        hex::decode(trimmed).map_err(|e| WebMcpGateError::ReputationIntegrityViolation {
+        hex::decode(vk_hex).map_err(|e| WebMcpGateError::ReputationIntegrityViolation {
             reason: format!("invalid hex in verifying_key_hex: {e}"),
         })?;
     let bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
@@ -84,16 +157,59 @@ fn decode_ed25519_verifying_key_hex(vk_hex: &str) -> Result<([u8; 32], String), 
             reason: "verifying_key_hex did not decode to 32 bytes".to_string(),
         }
     })?;
-    VerifyingKey::from_bytes(&bytes).map_err(|e| {
+    let vk = VerifyingKey::from_bytes(&bytes).map_err(|e| {
         WebMcpGateError::ReputationIntegrityViolation {
             reason: format!("verifying_key_hex is not a valid Ed25519 public key: {e}"),
         }
     })?;
-    Ok((bytes, trimmed.to_ascii_lowercase()))
+    if vk.is_weak() {
+        return Err(WebMcpGateError::ReputationIntegrityViolation {
+            reason: "verifying_key_hex is a small-order / weak Ed25519 public key".to_string(),
+        });
+    }
+    Ok((bytes, vk_hex.to_ascii_lowercase()))
+}
+
+/// Validates a 32-byte trusted gate Ed25519 verifying key and its `kid` identifier (`RT-05`).
+fn validate_trusted_gate_key(kid: &str, vk: &[u8; 32]) -> Result<(), WebMcpGateError> {
+    validate_strict_ascii_token("GateSignerKid", kid)?;
+    let parsed = VerifyingKey::from_bytes(vk).map_err(|e| {
+        WebMcpGateError::AttestationError(format!(
+            "invalid trusted gate Ed25519 verifying key for kid '{kid}': {e}"
+        ))
+    })?;
+    if parsed.is_weak() {
+        return Err(WebMcpGateError::AttestationError(format!(
+            "rejected small-order / weak trusted gate Ed25519 verifying key for kid '{kid}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Recomputes the exact 14-field canonical AP2 settlement `audit_payload` JSON sealed by
+/// [`crate::sales::verify_ap2_checkout_gate`] (`src/sales.rs:1497-1512`, `RT-05`).
+#[must_use]
+pub fn canonical_settlement_audit_payload(receipt: &SalesSettlementReceipt) -> serde_json::Value {
+    json!({
+        "transactionId": receipt.transaction_id,
+        "intentHashSha256": receipt.intent_hash_sha256,
+        "checkoutHashSha256": receipt.checkout_hash_sha256,
+        "paymentHashSha256": receipt.payment_hash_sha256,
+        "hitlTicketHashSha256": receipt.hitl_ticket_hash_sha256,
+        "merchantId": receipt.merchant_id,
+        "merchantOrigin": receipt.merchant_origin,
+        "buyerAgentId": receipt.buyer_agent_id,
+        "buyerCompanyId": receipt.buyer_company_id,
+        "stateVersion": receipt.state_version,
+        "totalAmountMinor": receipt.total_amount_minor,
+        "currency": receipt.currency,
+        "paymentRail": receipt.payment_rail,
+        "idempotencyKey": receipt.idempotency_key,
+    })
 }
 
 /// Pairwise anti-Sybil diminishing weight in integer percent for the `occurrence` (1-indexed)
-/// trade between the same `(attestor_agent_id, subject_agent_id)` pair.
+/// trade between the same `(attestor_company, subject_agent_id)` pair.
 ///
 /// 1st trade = `100%`, 2nd = `50%`, 3rd = `25%`, 4th = `10%`, 5th+ = `0%` (hard mathematical ceiling).
 #[must_use]
@@ -189,71 +305,55 @@ impl KyaVerificationTier {
     }
 }
 
-/// ERC-8004-compatible KYA binding linking an agent identifier to its Ed25519 public verifying key,
-/// legal principal (`principal_company_id`), anti-transfer `principal_owner_epoch`, discovery URLs,
-/// and kill-switch revocation status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// ERC-8004-compatible KYA binding linking a canonical [`PrincipalId`] (`agent_id`) to its Ed25519
+/// public verifying key, legal [`CompanyId`] (`principal_company_id`), anti-transfer
+/// `principal_owner_epoch`, discovery URLs, and kill-switch revocation status (`RT-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentPrincipalBinding {
-    #[serde(alias = "agent_id")]
     pub agent_id: String,
-    #[serde(alias = "verifying_key_hex")]
     pub verifying_key_hex: String,
-    #[serde(alias = "principal_company_id")]
     pub principal_company_id: String,
-    #[serde(alias = "principal_owner_epoch")]
     pub principal_owner_epoch: u64,
-    #[serde(alias = "kya_tier")]
     pub kya_tier: KyaVerificationTier,
-    #[serde(
-        default,
-        alias = "a2a_card_url",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub a2a_card_url: Option<String>,
-    #[serde(
-        default,
-        alias = "mcp_endpoint",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_endpoint: Option<String>,
-    #[serde(
-        default,
-        alias = "x402_address",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub x402_address: Option<String>,
-    #[serde(alias = "created_at_unix")]
     pub created_at_unix: u64,
     #[serde(default)]
     pub revoked: bool,
-    #[serde(
-        default,
-        alias = "revocation_reason",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub revocation_reason: Option<String>,
 }
 
 impl AgentPrincipalBinding {
-    /// Validates required identifiers and decodes `verifying_key_hex` as a valid 32-byte Ed25519
-    /// public key.
+    /// Validates strict canonical [`PrincipalId`] / [`CompanyId`] identifiers and decodes
+    /// `verifying_key_hex` as a valid non-weak 32-byte Ed25519 public key (`RT-06`).
     pub fn validate(&self) -> Result<[u8; 32], WebMcpGateError> {
-        if self.agent_id.trim().is_empty() {
+        let _ = PrincipalId::parse(&self.agent_id)?;
+        let _ = CompanyId::parse(&self.principal_company_id)?;
+        if let Some(reason) = self.revocation_reason.as_deref()
+            && (reason.trim().is_empty() || has_invisible_bidi_or_control(reason))
+        {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "AgentPrincipalBinding agent_id must not be empty".to_string(),
-            });
-        }
-        if self.principal_company_id.trim().is_empty() {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "AgentPrincipalBinding '{}' principal_company_id must not be empty",
-                    self.agent_id
-                ),
+                reason: "AgentPrincipalBinding revocation_reason must be non-empty without invisible/control chars".to_string(),
             });
         }
         let (bytes, _) = decode_ed25519_verifying_key_hex(&self.verifying_key_hex)?;
         Ok(bytes)
+    }
+
+    /// Parses and returns the canonical [`PrincipalId`] for this binding.
+    pub fn principal_id(&self) -> Result<PrincipalId, WebMcpGateError> {
+        PrincipalId::parse(&self.agent_id)
+    }
+
+    /// Parses and returns the canonical [`CompanyId`] for this binding.
+    pub fn company_id(&self) -> Result<CompanyId, WebMcpGateError> {
+        CompanyId::parse(&self.principal_company_id)
     }
 
     /// Returns the decoded 32-byte Ed25519 verifying key bytes for this agent binding.
@@ -264,15 +364,72 @@ impl AgentPrincipalBinding {
 
     /// Computes the deterministic 64-character hex RFC 8785 JCS BLAKE3 digest of this binding.
     pub fn binding_jcs_blake3(&self) -> Result<String, WebMcpGateError> {
+        self.validate()?;
         jcs_blake3_hex(self)
     }
 }
 
-/// Immediate cryptographic kill-switch registry tracking revoked agent identifiers and reasons.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+impl<'de> Deserialize<'de> for AgentPrincipalBinding {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawAgentPrincipalBinding {
+            #[serde(alias = "agent_id")]
+            agent_id: String,
+            #[serde(alias = "verifying_key_hex")]
+            verifying_key_hex: String,
+            #[serde(alias = "principal_company_id")]
+            principal_company_id: String,
+            #[serde(alias = "principal_owner_epoch")]
+            principal_owner_epoch: u64,
+            #[serde(alias = "kya_tier")]
+            kya_tier: KyaVerificationTier,
+            #[serde(default, alias = "a2a_card_url")]
+            a2a_card_url: Option<String>,
+            #[serde(default, alias = "mcp_endpoint")]
+            mcp_endpoint: Option<String>,
+            #[serde(default, alias = "x402_address")]
+            x402_address: Option<String>,
+            #[serde(alias = "created_at_unix")]
+            created_at_unix: u64,
+            #[serde(default)]
+            revoked: bool,
+            #[serde(default, alias = "revocation_reason")]
+            revocation_reason: Option<String>,
+        }
+
+        let raw = RawAgentPrincipalBinding::deserialize(deserializer)?;
+        let (_, normalized_vk_hex) = decode_ed25519_verifying_key_hex(&raw.verifying_key_hex)
+            .map_err(serde::de::Error::custom)?;
+        let binding = Self {
+            agent_id: raw.agent_id,
+            verifying_key_hex: normalized_vk_hex,
+            principal_company_id: raw.principal_company_id,
+            principal_owner_epoch: raw.principal_owner_epoch,
+            kya_tier: raw.kya_tier,
+            a2a_card_url: raw.a2a_card_url,
+            mcp_endpoint: raw.mcp_endpoint,
+            x402_address: raw.x402_address,
+            created_at_unix: raw.created_at_unix,
+            revoked: raw.revoked,
+            revocation_reason: raw.revocation_reason,
+        };
+        binding.validate().map_err(serde::de::Error::custom)?;
+        Ok(binding)
+    }
+}
+
+/// Immediate cryptographic kill-switch registry tracking revoked canonical [`PrincipalId`]s,
+/// revoked Ed25519 verifying keys, and audit reasons (`RT-06`, `RT-29`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RevokedAgentRegistry {
     revoked_agents: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked_verifying_keys: BTreeMap<String, String>,
 }
 
 impl RevokedAgentRegistry {
@@ -282,43 +439,89 @@ impl RevokedAgentRegistry {
         Self::default()
     }
 
-    /// Permanently revokes `agent_id` with a mandatory human-readable audit `reason`.
+    /// Permanently revokes canonical `agent_id` (`PrincipalId::parse`) with a mandatory
+    /// human-readable audit `reason` (`RT-06`).
     pub fn revoke_agent(
         &mut self,
         agent_id: impl Into<String>,
         reason: impl Into<String>,
     ) -> Result<(), WebMcpGateError> {
-        let id = agent_id.into();
-        let trimmed_id = id.trim();
+        let id_raw = agent_id.into();
+        let canonical_id = PrincipalId::parse(&id_raw)?;
         let why = reason.into();
         let trimmed_reason = why.trim();
-        if trimmed_id.is_empty() || trimmed_reason.is_empty() {
+        if trimmed_reason.is_empty() || has_invisible_bidi_or_control(&why) {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "revoke_agent requires non-empty agent_id and reason".to_string(),
+                reason: "revoke_agent requires non-empty audit reason without invisible/control characters"
+                    .to_string(),
             });
         }
         self.revoked_agents
-            .insert(trimmed_id.to_string(), trimmed_reason.to_string());
+            .insert(canonical_id.into_inner(), trimmed_reason.to_string());
         Ok(())
     }
 
-    /// Returns `true` if `agent_id` has been revoked.
-    #[must_use]
-    pub fn is_revoked(&self, agent_id: &str) -> bool {
-        self.revoked_agents.contains_key(agent_id.trim())
+    /// Permanently revokes a 64-character hex Ed25519 verifying key so a revoked key cannot be
+    /// re-registered under a fresh principal alias (`RT-29`).
+    pub fn revoke_verifying_key_hex(
+        &mut self,
+        verifying_key_hex: &str,
+        reason: impl Into<String>,
+    ) -> Result<(), WebMcpGateError> {
+        let (_, normalized_hex) = decode_ed25519_verifying_key_hex(verifying_key_hex)?;
+        let why = reason.into();
+        let trimmed_reason = why.trim();
+        if trimmed_reason.is_empty() || has_invisible_bidi_or_control(&why) {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: "revoke_verifying_key_hex requires non-empty audit reason".to_string(),
+            });
+        }
+        self.revoked_verifying_keys
+            .insert(normalized_hex, trimmed_reason.to_string());
+        Ok(())
     }
 
-    /// Returns the recorded revocation reason for `agent_id`, if revoked.
-    #[must_use]
-    pub fn revocation_reason(&self, agent_id: &str) -> Option<&str> {
-        self.revoked_agents.get(agent_id.trim()).map(String::as_str)
+    /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns `Ok(true)` if revoked (`RT-06`).
+    pub fn is_revoked(&self, agent_id: &str) -> Result<bool, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        Ok(self.is_principal_revoked(&pid))
     }
 
-    /// Fail-closed assertion returning [`WebMcpGateError::AgentKeyRevoked`] if `agent_id` is revoked.
+    /// Infallible revocation lookup for an already-validated [`PrincipalId`].
+    #[must_use]
+    pub fn is_principal_revoked(&self, agent_id: &PrincipalId) -> bool {
+        self.revoked_agents.contains_key(agent_id.as_str())
+    }
+
+    /// Returns the revocation reason if `verifying_key_hex` (lowercase 64-hex) is revoked.
+    #[must_use]
+    pub fn verifying_key_revocation_reason(&self, normalized_vk_hex: &str) -> Option<&str> {
+        self.revoked_verifying_keys
+            .get(normalized_vk_hex)
+            .map(String::as_str)
+    }
+
+    /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns the recorded
+    /// revocation reason, if revoked (`RT-06`).
+    pub fn revocation_reason(&self, agent_id: &str) -> Result<Option<&str>, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        Ok(self.principal_revocation_reason(&pid))
+    }
+
+    #[must_use]
+    pub fn principal_revocation_reason(&self, agent_id: &PrincipalId) -> Option<&str> {
+        self.revoked_agents
+            .get(agent_id.as_str())
+            .map(String::as_str)
+    }
+
+    /// Fail-closed assertion validating `agent_id` via [`PrincipalId::parse`] and returning
+    /// [`WebMcpGateError::AgentKeyRevoked`] if `agent_id` is revoked (`RT-06`).
     pub fn ensure_not_revoked(&self, agent_id: &str) -> Result<(), WebMcpGateError> {
-        if let Some(reason) = self.revocation_reason(agent_id) {
+        let pid = PrincipalId::parse(agent_id)?;
+        if let Some(reason) = self.principal_revocation_reason(&pid) {
             return Err(WebMcpGateError::AgentKeyRevoked {
-                agent_id: agent_id.to_string(),
+                agent_id: pid.into_inner(),
                 reason: reason.to_string(),
             });
         }
@@ -334,12 +537,39 @@ impl RevokedAgentRegistry {
     /// Returns `true` when no agents have been revoked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.revoked_agents.is_empty()
+        self.revoked_agents.is_empty() && self.revoked_verifying_keys.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for RevokedAgentRegistry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawRevokedAgentRegistry {
+            revoked_agents: BTreeMap<String, String>,
+            #[serde(default, alias = "revoked_verifying_keys")]
+            revoked_verifying_keys: BTreeMap<String, String>,
+        }
+
+        let raw = RawRevokedAgentRegistry::deserialize(deserializer)?;
+        let mut reg = Self::new();
+        for (agent_id, reason) in raw.revoked_agents {
+            reg.revoke_agent(agent_id, reason)
+                .map_err(serde::de::Error::custom)?;
+        }
+        for (vk_hex, reason) in raw.revoked_verifying_keys {
+            reg.revoke_verifying_key_hex(&vk_hex, reason)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(reg)
     }
 }
 
 // ============================================================================
-// 2. ERC-8004-Compatible Receipt-Backed `ReputationAttestation`
+// 2. ERC-8004-Compatible Receipt-Backed `ReputationAttestation` & Gate Slashes
 // ============================================================================
 
 /// Commercial role played by the subject agent in the attested settlement.
@@ -352,7 +582,7 @@ pub enum ReputationRole {
     Seller,
 }
 
-/// Structured commercial performance or security-violation tag attached to an attestation or slash.
+/// Structured commercial performance or gate-only security-violation tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReputationTag {
@@ -376,7 +606,7 @@ pub enum ReputationTag {
 }
 
 impl ReputationTag {
-    /// Returns `true` for severe security-violation tags that trigger immediate quarantine.
+    /// Returns `true` for severe gate-only security-violation tags that trigger immediate quarantine.
     #[must_use]
     pub const fn is_security_quarantine_tag(self) -> bool {
         matches!(
@@ -429,37 +659,28 @@ struct UnsignedReputationAttestationClaims<'a> {
     attestor_kid: &'a str,
 }
 
-/// ERC-8004-compatible bilateral reputation attestation cryptographically bound to a settled
-/// [`SalesSettlementReceipt`] and signed via RFC 7515 Appendix F detached Ed25519 JWS.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// ERC-8004-compatible bilateral reputation attestation cryptographically bound to a gate-signed
+/// [`SalesSettlementReceipt`] and signed via RFC 7515 Appendix F detached Ed25519 JWS with explicit
+/// JOSE `typ` [`JwsArtifactTyp::Erc8004ReputationAttestation`] (`RT-05`, `RT-06`, `RT-30`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReputationAttestation {
-    #[serde(alias = "attestation_id")]
     pub attestation_id: String,
-    #[serde(alias = "subject_agent_id")]
     pub subject_agent_id: String,
-    #[serde(alias = "subject_role")]
     pub subject_role: ReputationRole,
-    #[serde(alias = "subject_owner_epoch")]
     pub subject_owner_epoch: u64,
-    #[serde(alias = "attestor_agent_id")]
     pub attestor_agent_id: String,
-    #[serde(alias = "transaction_id")]
     pub transaction_id: String,
-    #[serde(alias = "receipt_checkout_hash_sha256")]
     pub receipt_checkout_hash_sha256: String,
-    #[serde(alias = "settlement_amount_minor")]
     pub settlement_amount_minor: u64,
     pub currency: String,
-    #[serde(alias = "rating_bps")]
     pub rating_bps: u16,
     #[serde(default)]
     pub tags: Vec<ReputationTag>,
-    #[serde(alias = "issued_at_unix")]
     pub issued_at_unix: u64,
-    #[serde(default, alias = "attestor_kid")]
+    #[serde(default)]
     pub attestor_kid: String,
-    #[serde(default, alias = "attestor_detached_jws")]
+    #[serde(default)]
     pub attestor_detached_jws: String,
 }
 
@@ -482,49 +703,59 @@ impl ReputationAttestation {
         }
     }
 
+    fn validate_canonical_fields(&self) -> Result<(), WebMcpGateError> {
+        if self.rating_bps > MAX_RATING_BPS {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "rating_bps ({}) exceeds maximum {MAX_RATING_BPS}",
+                    self.rating_bps
+                ),
+            });
+        }
+        validate_strict_ascii_token("AttestationId", &self.attestation_id)?;
+        let _ = PrincipalId::parse(&self.subject_agent_id)?;
+        let _ = PrincipalId::parse(&self.attestor_agent_id)?;
+        validate_strict_ascii_token("TransactionId", &self.transaction_id)?;
+        let _ = CanonicalHex64::parse(&self.receipt_checkout_hash_sha256)?;
+        let _ = CurrencyCode::from_str(&self.currency)?;
+        Ok(())
+    }
+
     /// Computes the deterministic 64-character lowercase hex SHA-256 digest over the RFC 8785 JCS
     /// unsigned attestation claims.
     pub fn compute_attestation_hash_sha256(&self) -> Result<String, WebMcpGateError> {
         jcs_sha256_hex(&self.unsigned_claims())
     }
 
-    /// Sets `attestor_kid`, signs the RFC 8785 JCS unsigned claims as a detached Ed25519 JWS, and
-    /// returns the 64-hex SHA-256 attestation digest.
+    /// Validates canonical fields, sets `attestor_kid`, signs the RFC 8785 JCS unsigned claims as
+    /// a detached Ed25519 JWS with [`JwsArtifactTyp::Erc8004ReputationAttestation`], and returns
+    /// the 64-hex SHA-256 attestation digest.
     pub fn sign_with(&mut self, identity: &Ed25519Identity) -> Result<String, WebMcpGateError> {
-        if self.rating_bps > MAX_RATING_BPS {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "rating_bps ({}) exceeds maximum {MAX_RATING_BPS}",
-                    self.rating_bps
-                ),
-            });
-        }
+        self.validate_canonical_fields()?;
         self.attestor_kid = identity.kid().to_string();
-        self.attestor_detached_jws = identity
-            .sign_detached_jws_with_typ(&self.unsigned_claims(), REPUTATION_ATTESTATION_JWS_TYP)?;
+        self.attestor_detached_jws = identity.sign_detached_jws_typed(
+            &self.unsigned_claims(),
+            JwsArtifactTyp::Erc8004ReputationAttestation,
+        )?;
         self.compute_attestation_hash_sha256()
     }
 
-    /// Verifies `rating_bps` bounds, non-empty `attestor_kid`, Ed25519 detached JWS signature
-    /// against `attestor_vk`, and exact JOSE header `kid` alignment.
+    /// Verifies canonical identifier/currency bounds, `rating_bps <= 10_000`, non-empty
+    /// `attestor_kid`, Ed25519 detached JWS signature against `attestor_vk` with explicit JOSE
+    /// `typ` [`JwsArtifactTyp::Erc8004ReputationAttestation`], and exact `kid` alignment (`RT-30`).
     pub fn verify_signature(&self, attestor_vk: &[u8; 32]) -> Result<(), WebMcpGateError> {
-        if self.rating_bps > MAX_RATING_BPS {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "rating_bps ({}) exceeds maximum {MAX_RATING_BPS}",
-                    self.rating_bps
-                ),
-            });
-        }
-        if self.attestor_kid.trim().is_empty() {
+        self.validate_canonical_fields()?;
+        if self.attestor_kid.trim().is_empty() || self.attestor_kid != self.attestor_kid.trim() {
             return Err(WebMcpGateError::AttestationError(
-                "ReputationAttestation attestor_kid must not be empty".to_string(),
+                "ReputationAttestation attestor_kid must be non-empty without surrounding whitespace"
+                    .to_string(),
             ));
         }
-        let header = verify_detached_jws(
+        let header = verify_detached_jws_with_typ(
             &self.attestor_detached_jws,
             &self.unsigned_claims(),
             attestor_vk,
+            JwsArtifactTyp::Erc8004ReputationAttestation,
         )?;
         if header.kid != self.attestor_kid {
             return Err(WebMcpGateError::AttestationError(format!(
@@ -536,26 +767,307 @@ impl ReputationAttestation {
     }
 }
 
-/// Gate-issued security or compliance slash recorded directly without requiring a settled checkout
-/// (e.g., immediate quarantine on `ToolRugPullDetected` or prompt/secret injection).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SecurityIncidentSlash {
-    #[serde(alias = "subject_agent_id")]
+impl<'de> Deserialize<'de> for ReputationAttestation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawReputationAttestation {
+            #[serde(alias = "attestation_id")]
+            attestation_id: String,
+            #[serde(alias = "subject_agent_id")]
+            subject_agent_id: String,
+            #[serde(alias = "subject_role")]
+            subject_role: ReputationRole,
+            #[serde(alias = "subject_owner_epoch")]
+            subject_owner_epoch: u64,
+            #[serde(alias = "attestor_agent_id")]
+            attestor_agent_id: String,
+            #[serde(alias = "transaction_id")]
+            transaction_id: String,
+            #[serde(alias = "receipt_checkout_hash_sha256")]
+            receipt_checkout_hash_sha256: String,
+            #[serde(alias = "settlement_amount_minor")]
+            settlement_amount_minor: u64,
+            currency: String,
+            #[serde(alias = "rating_bps")]
+            rating_bps: u16,
+            #[serde(default)]
+            tags: Vec<ReputationTag>,
+            #[serde(alias = "issued_at_unix")]
+            issued_at_unix: u64,
+            #[serde(default, alias = "attestor_kid")]
+            attestor_kid: String,
+            #[serde(default, alias = "attestor_detached_jws")]
+            attestor_detached_jws: String,
+        }
+
+        let raw = RawReputationAttestation::deserialize(deserializer)?;
+        let att = Self {
+            attestation_id: raw.attestation_id,
+            subject_agent_id: raw.subject_agent_id,
+            subject_role: raw.subject_role,
+            subject_owner_epoch: raw.subject_owner_epoch,
+            attestor_agent_id: raw.attestor_agent_id,
+            transaction_id: raw.transaction_id,
+            receipt_checkout_hash_sha256: raw.receipt_checkout_hash_sha256,
+            settlement_amount_minor: raw.settlement_amount_minor,
+            currency: raw.currency,
+            rating_bps: raw.rating_bps,
+            tags: raw.tags,
+            issued_at_unix: raw.issued_at_unix,
+            attestor_kid: raw.attestor_kid,
+            attestor_detached_jws: raw.attestor_detached_jws,
+        };
+        att.validate_canonical_fields()
+            .map_err(serde::de::Error::custom)?;
+        if att.tags.iter().any(|t| t.is_security_quarantine_tag()) {
+            return Err(serde::de::Error::custom(
+                "counterparty ReputationAttestation must not contain security quarantine tags",
+            ));
+        }
+        Ok(att)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsignedSecuritySlashClaims<'a> {
+    slash_id: &'a str,
+    subject_agent_id: &'a str,
+    subject_owner_epoch: u64,
+    tag: ReputationTag,
+    evidence_hash: &'a str,
+    occurred_at_unix: u64,
+    gate_signer_kid: &'a str,
+}
+
+/// Cryptographically gate-signed security quarantine slash verified against
+/// [`ReputationLedger::trusted_gate_verifying_keys`] using [`JwsArtifactTyp::WebMcpSecuritySlash`]
+/// (`RT-05`, `RT-06`, `RT-29`, `RT-30`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedSecuritySlash {
+    pub slash_id: String,
     pub subject_agent_id: String,
-    #[serde(alias = "subject_owner_epoch")]
     pub subject_owner_epoch: u64,
     pub tag: ReputationTag,
-    #[serde(alias = "evidence_hash")]
     pub evidence_hash: String,
-    #[serde(alias = "occurred_at_unix")]
     pub occurred_at_unix: u64,
+    pub gate_signer_kid: String,
+    pub gate_detached_jws: String,
+}
+
+impl SignedSecuritySlash {
+    fn unsigned_claims(&self) -> UnsignedSecuritySlashClaims<'_> {
+        UnsignedSecuritySlashClaims {
+            slash_id: &self.slash_id,
+            subject_agent_id: &self.subject_agent_id,
+            subject_owner_epoch: self.subject_owner_epoch,
+            tag: self.tag,
+            evidence_hash: &self.evidence_hash,
+            occurred_at_unix: self.occurred_at_unix,
+            gate_signer_kid: &self.gate_signer_kid,
+        }
+    }
+
+    fn validate_canonical_fields(&self) -> Result<(), WebMcpGateError> {
+        validate_strict_ascii_token("SlashId", &self.slash_id)?;
+        let _ = PrincipalId::parse(&self.subject_agent_id)?;
+        validate_strict_ascii_token("EvidenceHash", &self.evidence_hash)?;
+        validate_strict_ascii_token("GateSignerKid", &self.gate_signer_kid)?;
+        if !self.tag.is_security_quarantine_tag() {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "SignedSecuritySlash requires a security quarantine tag (SecurityViolationRugPull or SecurityViolationInjection), got {:?}",
+                    self.tag
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Constructs and signs a [`SignedSecuritySlash`] with `gate_signer` using
+    /// [`JwsArtifactTyp::WebMcpSecuritySlash`].
+    pub fn seal_and_sign(
+        slash_id: impl Into<String>,
+        subject_agent_id: impl Into<String>,
+        subject_owner_epoch: u64,
+        tag: ReputationTag,
+        evidence_hash: impl Into<String>,
+        occurred_at_unix: u64,
+        gate_signer: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut slash = Self {
+            slash_id: slash_id.into(),
+            subject_agent_id: subject_agent_id.into(),
+            subject_owner_epoch,
+            tag,
+            evidence_hash: evidence_hash.into(),
+            occurred_at_unix,
+            gate_signer_kid: gate_signer.kid().to_string(),
+            gate_detached_jws: String::new(),
+        };
+        slash.validate_canonical_fields()?;
+        slash.gate_detached_jws = gate_signer.sign_detached_jws_typed(
+            &slash.unsigned_claims(),
+            JwsArtifactTyp::WebMcpSecuritySlash,
+        )?;
+        Ok(slash)
+    }
+
+    /// Verifies canonical identifier bounds, quarantine-tag membership, and detached Ed25519 JWS
+    /// signature against `gate_vk` with [`JwsArtifactTyp::WebMcpSecuritySlash`].
+    pub fn verify_signature(&self, gate_vk: &[u8; 32]) -> Result<(), WebMcpGateError> {
+        self.validate_canonical_fields()?;
+        let header = verify_detached_jws_with_typ(
+            &self.gate_detached_jws,
+            &self.unsigned_claims(),
+            gate_vk,
+            JwsArtifactTyp::WebMcpSecuritySlash,
+        )?;
+        if header.kid != self.gate_signer_kid {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "SignedSecuritySlash JWS header kid '{}' != gate_signer_kid '{}'",
+                header.kid, self.gate_signer_kid
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for SignedSecuritySlash {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawSignedSecuritySlash {
+            #[serde(alias = "slash_id")]
+            slash_id: String,
+            #[serde(alias = "subject_agent_id")]
+            subject_agent_id: String,
+            #[serde(alias = "subject_owner_epoch")]
+            subject_owner_epoch: u64,
+            tag: ReputationTag,
+            #[serde(alias = "evidence_hash")]
+            evidence_hash: String,
+            #[serde(alias = "occurred_at_unix")]
+            occurred_at_unix: u64,
+            #[serde(alias = "gate_signer_kid")]
+            gate_signer_kid: String,
+            #[serde(alias = "gate_detached_jws")]
+            gate_detached_jws: String,
+        }
+
+        let raw = RawSignedSecuritySlash::deserialize(deserializer)?;
+        let slash = Self {
+            slash_id: raw.slash_id,
+            subject_agent_id: raw.subject_agent_id,
+            subject_owner_epoch: raw.subject_owner_epoch,
+            tag: raw.tag,
+            evidence_hash: raw.evidence_hash,
+            occurred_at_unix: raw.occurred_at_unix,
+            gate_signer_kid: raw.gate_signer_kid,
+            gate_detached_jws: raw.gate_detached_jws,
+        };
+        slash
+            .validate_canonical_fields()
+            .map_err(serde::de::Error::custom)?;
+        Ok(slash)
+    }
+}
+
+/// Persisted gate-verified security slash record stored inside [`ReputationLedger`]
+/// (e.g., immediate permanent quarantine on `ToolRugPullDetected` or prompt/secret injection).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityIncidentSlash {
+    pub subject_agent_id: String,
+    pub subject_owner_epoch: u64,
+    pub tag: ReputationTag,
+    pub evidence_hash: String,
+    pub occurred_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_signer_kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_detached_jws: Option<String>,
+}
+
+impl SecurityIncidentSlash {
+    fn validate_canonical_fields(&self) -> Result<(), WebMcpGateError> {
+        let _ = PrincipalId::parse(&self.subject_agent_id)?;
+        validate_strict_ascii_token("EvidenceHash", &self.evidence_hash)?;
+        if !self.tag.is_security_quarantine_tag() {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "SecurityIncidentSlash requires a security quarantine tag, got {:?}",
+                    self.tag
+                ),
+            });
+        }
+        if let Some(slash_id) = self.slash_id.as_deref() {
+            validate_strict_ascii_token("SlashId", slash_id)?;
+        }
+        if let Some(kid) = self.gate_signer_kid.as_deref() {
+            validate_strict_ascii_token("GateSignerKid", kid)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecurityIncidentSlash {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawSecurityIncidentSlash {
+            #[serde(alias = "subject_agent_id")]
+            subject_agent_id: String,
+            #[serde(alias = "subject_owner_epoch")]
+            subject_owner_epoch: u64,
+            tag: ReputationTag,
+            #[serde(alias = "evidence_hash")]
+            evidence_hash: String,
+            #[serde(alias = "occurred_at_unix")]
+            occurred_at_unix: u64,
+            #[serde(default, alias = "slash_id")]
+            slash_id: Option<String>,
+            #[serde(default, alias = "gate_signer_kid")]
+            gate_signer_kid: Option<String>,
+            #[serde(default, alias = "gate_detached_jws")]
+            gate_detached_jws: Option<String>,
+        }
+
+        let raw = RawSecurityIncidentSlash::deserialize(deserializer)?;
+        let slash = Self {
+            subject_agent_id: raw.subject_agent_id,
+            subject_owner_epoch: raw.subject_owner_epoch,
+            tag: raw.tag,
+            evidence_hash: raw.evidence_hash,
+            occurred_at_unix: raw.occurred_at_unix,
+            slash_id: raw.slash_id,
+            gate_signer_kid: raw.gate_signer_kid,
+            gate_detached_jws: raw.gate_detached_jws,
+        };
+        slash
+            .validate_canonical_fields()
+            .map_err(serde::de::Error::custom)?;
+        Ok(slash)
+    }
 }
 
 /// Directed settlement trade edge (`buyer_agent_id -> seller_agent_id`) used for deterministic
 /// 2-node and 3-node circular wash-trading cycle detection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SettlementEdge {
     transaction_id: String,
     buyer_agent_id: String,
@@ -564,6 +1076,55 @@ struct SettlementEdge {
     seller_owner_epoch: Option<u64>,
     amount_minor: u64,
     currency: String,
+}
+
+impl SettlementEdge {
+    fn validate_canonical_fields(&self) -> Result<(), WebMcpGateError> {
+        validate_strict_ascii_token("TransactionId", &self.transaction_id)?;
+        let _ = PrincipalId::parse(&self.buyer_agent_id)?;
+        let _ = PrincipalId::parse(&self.seller_agent_id)?;
+        let _ = CurrencyCode::from_str(&self.currency)?;
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for SettlementEdge {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawSettlementEdge {
+            #[serde(alias = "transaction_id")]
+            transaction_id: String,
+            #[serde(alias = "buyer_agent_id")]
+            buyer_agent_id: String,
+            #[serde(alias = "seller_agent_id")]
+            seller_agent_id: String,
+            #[serde(default, alias = "buyer_owner_epoch")]
+            buyer_owner_epoch: Option<u64>,
+            #[serde(default, alias = "seller_owner_epoch")]
+            seller_owner_epoch: Option<u64>,
+            #[serde(alias = "amount_minor")]
+            amount_minor: u64,
+            currency: String,
+        }
+
+        let raw = RawSettlementEdge::deserialize(deserializer)?;
+        let edge = Self {
+            transaction_id: raw.transaction_id,
+            buyer_agent_id: raw.buyer_agent_id,
+            seller_agent_id: raw.seller_agent_id,
+            buyer_owner_epoch: raw.buyer_owner_epoch,
+            seller_owner_epoch: raw.seller_owner_epoch,
+            amount_minor: raw.amount_minor,
+            currency: raw.currency,
+        };
+        edge.validate_canonical_fields()
+            .map_err(serde::de::Error::custom)?;
+        Ok(edge)
+    }
 }
 
 // ============================================================================
@@ -598,12 +1159,15 @@ pub struct ReputationScoreBreakdown {
     pub revoked: bool,
 }
 
-/// Receipt-backed bilateral reputation ledger combining KYA principal bindings, ERC-8004
-/// anti-transfer epochs, kill-switch revocations, Ed25519-verified attestations, direct security
-/// incident slashes, and circular wash-trading cycle detection.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Receipt-backed bilateral reputation ledger combining pinned gate verifying keys, KYA principal
+/// bindings, ERC-8004 anti-transfer epochs, kill-switch revocations, Ed25519-verified attestations,
+/// gate-signed security quarantine slashes, and circular wash-trading cycle detection
+/// (`RT-05`, `RT-06`, `RT-29`, `SOTA-01`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReputationLedger {
+    #[serde(default)]
+    trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
     bindings: BTreeMap<String, AgentPrincipalBinding>,
     revoked_registry: RevokedAgentRegistry,
     attestations: Vec<ReputationAttestation>,
@@ -615,14 +1179,71 @@ pub struct ReputationLedger {
 }
 
 impl ReputationLedger {
-    /// Creates an empty [`ReputationLedger`].
+    /// Creates an empty [`ReputationLedger`] with zero trusted gate keys (fail-closed on receipt
+    /// or slash ingestion until [`Self::register_trusted_gate_key`] is called).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a new KYA [`AgentPrincipalBinding`] after validating its 32-byte Ed25519 verifying
-    /// key and non-empty principal identifiers.
+    /// Pins a trusted gate `SignedAuditReceipt` / `SignedSecuritySlash` Ed25519 verifying key by
+    /// JOSE `kid`, rejecting empty/whitespace `kid`s, invalid/weak Ed25519 keys, and conflicting
+    /// key re-registrations (`RT-05`).
+    pub fn register_trusted_gate_key(
+        &mut self,
+        kid: impl Into<String>,
+        vk: [u8; 32],
+    ) -> Result<(), WebMcpGateError> {
+        let kid_str = kid.into();
+        validate_trusted_gate_key(&kid_str, &vk)?;
+        if let Some(existing) = self.trusted_gate_verifying_keys.get(&kid_str)
+            && existing != &vk
+        {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "trusted gate kid '{kid_str}' is already registered with a different Ed25519 verifying key"
+                ),
+            });
+        }
+        self.trusted_gate_verifying_keys.insert(kid_str, vk);
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::register_trusted_gate_key`] returning `Result<Self, WebMcpGateError>`.
+    pub fn with_trusted_gate_key(
+        mut self,
+        kid: impl Into<String>,
+        vk: [u8; 32],
+    ) -> Result<Self, WebMcpGateError> {
+        self.register_trusted_gate_key(kid, vk)?;
+        Ok(self)
+    }
+
+    /// Convenience helper pinning `gate_identity.kid()` -> `gate_identity.verifying_key_bytes()`.
+    pub fn register_trusted_gate_identity(
+        &mut self,
+        gate_identity: &Ed25519Identity,
+    ) -> Result<(), WebMcpGateError> {
+        self.register_trusted_gate_key(gate_identity.kid(), gate_identity.verifying_key_bytes())
+    }
+
+    /// Builder convenience helper pinning `gate_identity`.
+    pub fn with_trusted_gate_identity(
+        self,
+        gate_identity: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        self.with_trusted_gate_key(gate_identity.kid(), gate_identity.verifying_key_bytes())
+    }
+
+    /// Returns a read-only view of pinned gate Ed25519 verifying keys indexed by JOSE `kid`.
+    #[must_use]
+    pub fn trusted_gate_verifying_keys(&self) -> &BTreeMap<String, [u8; 32]> {
+        &self.trusted_gate_verifying_keys
+    }
+
+    /// Registers a new KYA [`AgentPrincipalBinding`] after validating strict canonical
+    /// [`PrincipalId`] / [`CompanyId`] identifiers, non-weak 32-byte Ed25519 verifying key,
+    /// revocation status, and 1:1 public-key uniqueness (`RT-06`, `RT-29`).
     pub fn register_agent(
         &mut self,
         mut binding: AgentPrincipalBinding,
@@ -631,21 +1252,32 @@ impl ReputationLedger {
         binding.validate()?;
         binding.verifying_key_hex = normalized_vk_hex;
 
-        if self.revoked_registry.is_revoked(&binding.agent_id) {
-            let reason = self
-                .revoked_registry
-                .revocation_reason(&binding.agent_id)
-                .unwrap_or("agent key revoked")
-                .to_string();
+        let agent_pid = PrincipalId::parse(&binding.agent_id)?;
+        self.ensure_principal_not_revoked(&agent_pid)?;
+        if let Some(reason) = self
+            .revoked_registry
+            .verifying_key_revocation_reason(&binding.verifying_key_hex)
+        {
             return Err(WebMcpGateError::AgentKeyRevoked {
                 agent_id: binding.agent_id,
-                reason,
+                reason: reason.to_string(),
             });
         }
-        if self.bindings.contains_key(&binding.agent_id) {
+
+        if self.bindings.contains_key(agent_pid.as_str()) {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
                     "agent '{}' is already registered; use transfer_principal_owner for key or owner rotation",
+                    binding.agent_id
+                ),
+            });
+        }
+        if let Some(existing_owner) = self.bindings.values().find_map(|b| {
+            (b.verifying_key_hex == binding.verifying_key_hex).then_some(b.agent_id.as_str())
+        }) {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "verifying_key_hex for '{}' is already bound to registered principal '{existing_owner}' (1:1 key uniqueness required)",
                     binding.agent_id
                 ),
             });
@@ -657,17 +1289,37 @@ impl ReputationLedger {
                 .clone()
                 .unwrap_or_else(|| "registered in revoked state".to_string());
             self.revoked_registry
-                .revoke_agent(binding.agent_id.clone(), reason)?;
+                .revoke_agent(agent_pid.as_str(), reason.clone())?;
+            self.revoked_registry
+                .revoke_verifying_key_hex(&binding.verifying_key_hex, reason)?;
         }
 
-        self.bindings.insert(binding.agent_id.clone(), binding);
+        self.bindings.insert(agent_pid.into_inner(), binding);
         Ok(())
     }
 
-    /// Looks up the registered [`AgentPrincipalBinding`] for `agent_id`, if present.
+    /// Canonical alias for [`Self::register_agent`] (`RT-06`).
+    pub fn register_principal_binding(
+        &mut self,
+        binding: AgentPrincipalBinding,
+    ) -> Result<(), WebMcpGateError> {
+        self.register_agent(binding)
+    }
+
+    /// Fallible canonical lookup validating `agent_id` via [`PrincipalId::parse`] fail-closed (`RT-06`).
+    pub fn try_get_binding(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<&AgentPrincipalBinding>, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        Ok(self.bindings.get(pid.as_str()))
+    }
+
+    /// Looks up the registered [`AgentPrincipalBinding`] for canonical `agent_id`, returning `None`
+    /// if unregistered or non-canonical (never silently trimming, `RT-06`).
     #[must_use]
     pub fn get_binding(&self, agent_id: &str) -> Option<&AgentPrincipalBinding> {
-        self.bindings.get(agent_id)
+        self.try_get_binding(agent_id).ok().flatten()
     }
 
     /// Returns a read-only reference to the embedded [`RevokedAgentRegistry`].
@@ -676,43 +1328,68 @@ impl ReputationLedger {
         &self.revoked_registry
     }
 
-    /// Immediately revokes `agent_id` via the kill switch (even if not yet registered) and marks
-    /// any registered [`AgentPrincipalBinding`] as revoked.
+    /// Immediately revokes canonical `agent_id` (`PrincipalId::parse`) via the kill switch (even
+    /// if not yet registered) and revokes any bound Ed25519 verifying key (`RT-06`, `RT-29`).
     pub fn revoke_agent(&mut self, agent_id: &str, reason: &str) -> Result<(), WebMcpGateError> {
-        self.revoked_registry.revoke_agent(agent_id, reason)?;
-        if let Some(binding) = self.bindings.get_mut(agent_id.trim()) {
+        let pid = PrincipalId::parse(agent_id)?;
+        self.revoked_registry.revoke_agent(pid.as_str(), reason)?;
+        let trimmed_reason = reason.trim().to_string();
+        if let Some(binding) = self.bindings.get_mut(pid.as_str()) {
             binding.revoked = true;
-            binding.revocation_reason = Some(reason.trim().to_string());
+            binding.revocation_reason = Some(trimmed_reason.clone());
+            self.revoked_registry
+                .revoke_verifying_key_hex(&binding.verifying_key_hex, trimmed_reason)?;
         }
         Ok(())
     }
 
-    /// Returns `true` if `agent_id` has been revoked via the kill switch.
+    /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns `Ok(true)` if
+    /// revoked via the kill switch (`RT-06`).
+    pub fn is_revoked(&self, agent_id: &str) -> Result<bool, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        Ok(self.is_principal_revoked(&pid))
+    }
+
     #[must_use]
-    pub fn is_revoked(&self, agent_id: &str) -> bool {
-        self.revoked_registry.is_revoked(agent_id)
+    pub fn is_principal_revoked(&self, agent_id: &PrincipalId) -> bool {
+        self.revoked_registry.is_principal_revoked(agent_id)
             || self
                 .bindings
-                .get(agent_id.trim())
+                .get(agent_id.as_str())
                 .is_some_and(|b| b.revoked)
     }
 
-    /// Returns the recorded revocation reason for `agent_id`, if revoked.
+    /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns the recorded
+    /// revocation reason, if revoked (`RT-06`).
+    pub fn revocation_reason(&self, agent_id: &str) -> Result<Option<&str>, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        Ok(self.principal_revocation_reason(&pid))
+    }
+
     #[must_use]
-    pub fn revocation_reason(&self, agent_id: &str) -> Option<&str> {
+    pub fn principal_revocation_reason(&self, agent_id: &PrincipalId) -> Option<&str> {
         self.revoked_registry
-            .revocation_reason(agent_id)
+            .principal_revocation_reason(agent_id)
             .or_else(|| {
                 self.bindings
-                    .get(agent_id.trim())
+                    .get(agent_id.as_str())
                     .filter(|b| b.revoked)
                     .and_then(|b| b.revocation_reason.as_deref())
             })
     }
 
-    /// Atomically transfers principal ownership of `agent_id` to `(new_company_id, new_vk_hex)`,
-    /// incrementing `principal_owner_epoch` so all positive attestations accumulated under prior
-    /// owners are isolated and discounted (ERC-8004 anti-transfer lock).
+    /// Returns `true` if `agent_id` has an active gate security quarantine slash across any epoch.
+    #[must_use]
+    pub fn is_principal_quarantined(&self, agent_id: &PrincipalId) -> bool {
+        self.security_slashes
+            .iter()
+            .any(|s| s.subject_agent_id == agent_id.as_str() && s.tag.is_security_quarantine_tag())
+    }
+
+    /// Atomically transfers principal ownership of canonical `agent_id` (`PrincipalId::parse`) to
+    /// `(new_company_id, new_vk_hex)` (`CompanyId::parse`), incrementing `principal_owner_epoch` so
+    /// all positive attestations accumulated under prior owners are isolated and discounted
+    /// (ERC-8004 anti-transfer lock, `RT-06`, `RT-29`).
     ///
     /// Returns the newly assigned `principal_owner_epoch`.
     pub fn transfer_principal_owner(
@@ -721,17 +1398,36 @@ impl ReputationLedger {
         new_company_id: &str,
         new_vk_hex: &str,
     ) -> Result<u64, WebMcpGateError> {
-        self.ensure_not_revoked(agent_id)?;
-        if new_company_id.trim().is_empty() {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "transfer_principal_owner requires non-empty new_company_id".to_string(),
+        let pid = PrincipalId::parse(agent_id)?;
+        let company = CompanyId::parse(new_company_id)?;
+        self.ensure_principal_not_revoked(&pid)?;
+
+        let (_, normalized_vk_hex) = decode_ed25519_verifying_key_hex(new_vk_hex)?;
+        if let Some(reason) = self
+            .revoked_registry
+            .verifying_key_revocation_reason(&normalized_vk_hex)
+        {
+            return Err(WebMcpGateError::AgentKeyRevoked {
+                agent_id: pid.into_inner(),
+                reason: reason.to_string(),
             });
         }
-        let (_, normalized_vk_hex) = decode_ed25519_verifying_key_hex(new_vk_hex)?;
+        if let Some(existing_owner) = self
+            .bindings
+            .values()
+            .find_map(|b| (b.verifying_key_hex == normalized_vk_hex).then_some(b.agent_id.as_str()))
+        {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "new_vk_hex for '{}' is already bound to principal '{existing_owner}'",
+                    pid
+                ),
+            });
+        }
 
-        let binding = self.bindings.get_mut(agent_id).ok_or_else(|| {
+        let binding = self.bindings.get_mut(pid.as_str()).ok_or_else(|| {
             WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!("cannot transfer unregistered agent '{agent_id}'"),
+                reason: format!("cannot transfer unregistered agent '{pid}'"),
             }
         })?;
 
@@ -739,22 +1435,29 @@ impl ReputationLedger {
             .principal_owner_epoch
             .checked_add(1)
             .ok_or_else(|| WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!("principal_owner_epoch overflow for agent '{agent_id}'"),
+                reason: format!("principal_owner_epoch overflow for agent '{pid}'"),
             })?;
         binding.principal_owner_epoch = next_epoch;
-        binding.principal_company_id = new_company_id.trim().to_string();
+        binding.principal_company_id = company.into_inner();
         binding.verifying_key_hex = normalized_vk_hex;
         Ok(next_epoch)
     }
 
-    fn ensure_not_revoked(&self, agent_id: &str) -> Result<(), WebMcpGateError> {
-        if let Some(reason) = self.revocation_reason(agent_id) {
+    /// Validates `agent_id` via [`PrincipalId::parse`] fail-closed and returns
+    /// [`WebMcpGateError::AgentKeyRevoked`] if `agent_id` is revoked (`RT-06`).
+    pub fn ensure_not_revoked(&self, agent_id: &str) -> Result<(), WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        self.ensure_principal_not_revoked(&pid)
+    }
+
+    fn ensure_principal_not_revoked(&self, agent_id: &PrincipalId) -> Result<(), WebMcpGateError> {
+        if let Some(reason) = self.principal_revocation_reason(agent_id) {
             return Err(WebMcpGateError::AgentKeyRevoked {
                 agent_id: agent_id.to_string(),
                 reason: reason.to_string(),
             });
         }
-        if self.is_revoked(agent_id) {
+        if self.is_principal_revoked(agent_id) {
             return Err(WebMcpGateError::AgentKeyRevoked {
                 agent_id: agent_id.to_string(),
                 reason: "agent key revoked".to_string(),
@@ -763,207 +1466,13 @@ impl ReputationLedger {
         Ok(())
     }
 
-    /// **Rule #1: No Verified Settlement Receipt, No Reputation.**
-    ///
-    /// Verifies and records a receipt-backed [`ReputationAttestation`] against a settled AP2/UCP
-    /// [`SalesSettlementReceipt`], enforcing:
-    /// 1. Neither subject nor attestor is revoked (`AgentKeyRevoked`).
-    /// 2. Zero self-rating (`subject_agent_id != attestor_agent_id`).
-    /// 3. Subject is registered and `subject_owner_epoch` matches its active `principal_owner_epoch`.
-    /// 4. Exact binding to `receipt` (`transaction_id`, `checkout_hash_sha256`,
-    ///    `total_amount_minor`, `currency`, admitted audit receipt, and buyer/merchant party match).
-    /// 5. Zero duplicate `(transaction_id, subject_agent_id, attestor_agent_id)` or `attestation_id`.
-    /// 6. Valid Ed25519 detached JWS signature verified against `attestor_vk` (and matching the
-    ///    registered KYA public key when the attestor is registered).
-    pub fn record_receipt_backed_attestation(
+    fn commit_verified_attestation(
         &mut self,
+        _witness: VerifiedReputationMutation,
         attestation: ReputationAttestation,
         receipt: &SalesSettlementReceipt,
-        attestor_vk: &[u8; 32],
-    ) -> Result<(), WebMcpGateError> {
-        // 1. Structural & non-empty identifier bounds.
-        if attestation.attestation_id.trim().is_empty()
-            || attestation.subject_agent_id.trim().is_empty()
-            || attestation.attestor_agent_id.trim().is_empty()
-            || attestation.transaction_id.trim().is_empty()
-            || attestation.receipt_checkout_hash_sha256.trim().is_empty()
-            || attestation.currency.trim().is_empty()
-        {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason:
-                    "ReputationAttestation missing required identifier, receipt hash, or currency"
-                        .to_string(),
-            });
-        }
-        if attestation.rating_bps > MAX_RATING_BPS {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "ReputationAttestation rating_bps ({}) exceeds maximum {MAX_RATING_BPS}",
-                    attestation.rating_bps
-                ),
-            });
-        }
-        if attestation.settlement_amount_minor == 0 || receipt.total_amount_minor == 0 {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "zero-value settlement cannot mint reputation".to_string(),
-            });
-        }
-
-        // 2. Kill-switch check on both subject and attestor.
-        self.ensure_not_revoked(&attestation.subject_agent_id)?;
-        self.ensure_not_revoked(&attestation.attestor_agent_id)?;
-
-        // 3. Zero self-rating invariant.
-        if attestation.subject_agent_id.trim() == attestation.attestor_agent_id.trim() {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "self-rating rejected: subject_agent_id '{}' == attestor_agent_id",
-                    attestation.subject_agent_id
-                ),
-            });
-        }
-
-        // 4. Subject KYA registration & active ERC-8004 principal_owner_epoch check.
-        let subject_binding = self
-            .bindings
-            .get(&attestation.subject_agent_id)
-            .ok_or_else(|| WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "subject agent '{}' is not registered in ReputationLedger",
-                    attestation.subject_agent_id
-                ),
-            })?;
-        if attestation.subject_owner_epoch != subject_binding.principal_owner_epoch {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "stale or mismatched subject_owner_epoch for '{}': attestation epoch {}, active epoch {}",
-                    attestation.subject_agent_id,
-                    attestation.subject_owner_epoch,
-                    subject_binding.principal_owner_epoch
-                ),
-            });
-        }
-
-        // If attestor is also registered, enforce key pinning against its KYA verifying key.
-        if let Some(attestor_binding) = self.bindings.get(&attestation.attestor_agent_id) {
-            let registered_vk = attestor_binding.verifying_key_bytes()?;
-            if &registered_vk != attestor_vk {
-                return Err(WebMcpGateError::ReputationIntegrityViolation {
-                    reason: format!(
-                        "attestor '{}' verifying key does not match registered KYA binding",
-                        attestation.attestor_agent_id
-                    ),
-                });
-            }
-        }
-
-        // 5. Strict receipt binding verification (no receipt match -> no reputation).
-        if !receipt.audit_receipt.admitted {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "cannot record reputation against a non-admitted SalesSettlementReceipt"
-                    .to_string(),
-            });
-        }
-        if attestation.transaction_id != receipt.transaction_id {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "attestation transaction_id '{}' != receipt transaction_id '{}'",
-                    attestation.transaction_id, receipt.transaction_id
-                ),
-            });
-        }
-        if attestation.receipt_checkout_hash_sha256 != receipt.checkout_hash_sha256 {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "attestation receipt_checkout_hash_sha256 '{}' != receipt checkout_hash_sha256 '{}'",
-                    attestation.receipt_checkout_hash_sha256, receipt.checkout_hash_sha256
-                ),
-            });
-        }
-        if attestation.settlement_amount_minor != receipt.total_amount_minor {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "attestation settlement_amount_minor ({}) != receipt total_amount_minor ({})",
-                    attestation.settlement_amount_minor, receipt.total_amount_minor
-                ),
-            });
-        }
-        if attestation.currency != receipt.currency {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "attestation currency '{}' != receipt currency '{}'",
-                    attestation.currency, receipt.currency
-                ),
-            });
-        }
-
-        // Party-to-role alignment prevents unrelated third parties from hijacking a receipt.
-        match attestation.subject_role {
-            ReputationRole::Seller => {
-                if attestation.subject_agent_id != receipt.merchant_id
-                    || attestation.attestor_agent_id != receipt.buyer_agent_id
-                {
-                    return Err(WebMcpGateError::ReputationIntegrityViolation {
-                        reason: format!(
-                            "Seller attestation party mismatch: expected subject='{}' attestor='{}', got subject='{}' attestor='{}'",
-                            receipt.merchant_id,
-                            receipt.buyer_agent_id,
-                            attestation.subject_agent_id,
-                            attestation.attestor_agent_id
-                        ),
-                    });
-                }
-            }
-            ReputationRole::Buyer => {
-                if attestation.subject_agent_id != receipt.buyer_agent_id
-                    || attestation.attestor_agent_id != receipt.merchant_id
-                {
-                    return Err(WebMcpGateError::ReputationIntegrityViolation {
-                        reason: format!(
-                            "Buyer attestation party mismatch: expected subject='{}' attestor='{}', got subject='{}' attestor='{}'",
-                            receipt.buyer_agent_id,
-                            receipt.merchant_id,
-                            attestation.subject_agent_id,
-                            attestation.attestor_agent_id
-                        ),
-                    });
-                }
-            }
-        }
-
-        // 6. Zero duplicate attestation per `(transaction_id, subject_agent_id, attestor_agent_id)`
-        //    and globally unique `attestation_id`.
-        if self
-            .seen_attestation_ids
-            .contains(&attestation.attestation_id)
-        {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "duplicate attestation_id '{}' rejected",
-                    attestation.attestation_id
-                ),
-            });
-        }
-        let dedup_key = (
-            attestation.transaction_id.clone(),
-            attestation.subject_agent_id.clone(),
-            attestation.attestor_agent_id.clone(),
-        );
-        if self.seen_tx_subject_attestor.contains(&dedup_key) {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "duplicate reputation attestation for transaction '{}' (subject='{}', attestor='{}')",
-                    attestation.transaction_id,
-                    attestation.subject_agent_id,
-                    attestation.attestor_agent_id
-                ),
-            });
-        }
-
-        // 7. Cryptographic Ed25519 detached JWS verification over unsigned attestation claims.
-        attestation.verify_signature(attestor_vk)?;
-
-        // 8. Commit attestation and directed settlement edge `(buyer -> seller)` for cycle analysis.
+        dedup_key: (String, String, String),
+    ) {
         self.seen_attestation_ids
             .insert(attestation.attestation_id.clone());
         self.seen_tx_subject_attestor.insert(dedup_key);
@@ -989,61 +1498,508 @@ impl ReputationLedger {
             });
 
         self.attestations.push(attestation);
+    }
+
+    fn commit_verified_security_slash(
+        &mut self,
+        _witness: VerifiedReputationMutation,
+        record: SecurityIncidentSlash,
+        dedup_key: (String, ReputationTag, String),
+    ) {
+        self.seen_slash_keys.insert(dedup_key);
+        self.security_slashes.push(record);
+    }
+
+    /// Convenience wrapper over [`Self::record_receipt_backed_attestation`] deriving the attestor's
+    /// Ed25519 verifying key strictly from its registered KYA [`AgentPrincipalBinding`] (`RT-05`).
+    pub fn record_verified_attestation(
+        &mut self,
+        attestation: ReputationAttestation,
+        receipt: &SalesSettlementReceipt,
+    ) -> Result<(), WebMcpGateError> {
+        let attestor_id = PrincipalId::parse(&attestation.attestor_agent_id)?;
+        let pinned_vk = self
+            .bindings
+            .get(attestor_id.as_str())
+            .ok_or_else(|| {
+                WebMcpGateError::UnverifiedReceiptRejected(format!(
+                    "unregistered attestor '{attestor_id}' rejected (registered KYA binding required)"
+                ))
+            })?
+            .verifying_key_bytes()?;
+        self.record_receipt_backed_attestation(attestation, receipt, &pinned_vk)
+    }
+
+    /// **Rule #1: No Gate-Verified Production Settlement Receipt, No Reputation (`RT-05`, `RT-06`, `RT-29`).**
+    ///
+    /// Verifies and records a receipt-backed [`ReputationAttestation`] against a gate-signed
+    /// AP2/UCP [`SalesSettlementReceipt`], enforcing:
+    /// 1. Strict canonical [`PrincipalId`], [`CompanyId`], [`CurrencyCode`], [`CanonicalOrigin`],
+    ///    and [`CanonicalHex64`] validation across every attestation and receipt field (`RT-06`).
+    /// 2. Non-empty `trusted_gate_verifying_keys` lookup for `receipt.audit_receipt.signer_kid`,
+    ///    Ed25519 verification with [`JwsArtifactTyp::WebMcpAuditReceipt`], `admitted == true`,
+    ///    `operation == "invoke_gated_sales_tool"`, dual-digest verification against the recomputed
+    ///    14-field canonical `audit_payload` JSON, and
+    ///    `receipt.transaction_id == BASE64URL_NO_PAD(hex_decode(receipt.checkout_hash_sha256))` (`RT-05`).
+    /// 3. Both subject and attestor exist in `self.bindings`, are neither revoked nor quarantined,
+    ///    belong to distinct companies (`subject_company != attestor_company`), and
+    ///    `attestor_vk == pinned_attestor_vk` (`RT-05`).
+    /// 4. Zero `SecurityViolation*` quarantine tags inside counterparty attestations (`RT-29`).
+    /// 5. Valid Ed25519 signature on `attestation` with
+    ///    [`JwsArtifactTyp::Erc8004ReputationAttestation`] (`RT-30`), zero duplicate
+    ///    `(transaction_id, subject_agent_id, attestor_agent_id)` or `attestation_id`, and complete
+    ///    mediation via [`crate::verified_kernel::decide_reputation_mutation`] (`SOTA-01`).
+    pub fn record_receipt_backed_attestation(
+        &mut self,
+        attestation: ReputationAttestation,
+        receipt: &SalesSettlementReceipt,
+        attestor_vk: &[u8; 32],
+    ) -> Result<(), WebMcpGateError> {
+        // 1. Canonical quotient identifier, currency, origin, and digest validation (RT-06).
+        if attestation.rating_bps > MAX_RATING_BPS {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "ReputationAttestation rating_bps ({}) exceeds maximum {MAX_RATING_BPS}",
+                    attestation.rating_bps
+                ),
+            });
+        }
+        validate_strict_ascii_token("AttestationId", &attestation.attestation_id)?;
+        let subject_id = PrincipalId::parse(&attestation.subject_agent_id)?;
+        let attestor_id = PrincipalId::parse(&attestation.attestor_agent_id)?;
+        validate_strict_ascii_token("TransactionId", &attestation.transaction_id)?;
+        let _att_checkout_hex = CanonicalHex64::parse(&attestation.receipt_checkout_hash_sha256)?;
+        let att_currency = CurrencyCode::from_str(&attestation.currency)?;
+
+        validate_strict_ascii_token("TransactionId", &receipt.transaction_id)?;
+        let receipt_checkout_hex = CanonicalHex64::parse(&receipt.checkout_hash_sha256)?;
+        let _ = CanonicalHex64::parse(&receipt.intent_hash_sha256)?;
+        let _ = CanonicalHex64::parse(&receipt.payment_hash_sha256)?;
+        if let Some(hitl_hex) = receipt.hitl_ticket_hash_sha256.as_deref() {
+            let _ = CanonicalHex64::parse(hitl_hex)?;
+        }
+        let receipt_merchant_id = PrincipalId::parse(&receipt.merchant_id)?;
+        let receipt_buyer_id = PrincipalId::parse(&receipt.buyer_agent_id)?;
+        let _receipt_buyer_company = CompanyId::parse(&receipt.buyer_company_id)?;
+        let receipt_currency = CurrencyCode::from_str(&receipt.currency)?;
+        let receipt_origin = CanonicalOrigin::parse(&receipt.merchant_origin)?;
+        validate_strict_ascii_token("IdempotencyKey", &receipt.idempotency_key)?;
+
+        if attestation.settlement_amount_minor == 0 || receipt.total_amount_minor == 0 {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: "zero-value settlement cannot mint reputation".to_string(),
+            });
+        }
+
+        // 2. Kill-switch revocation check on both subject and attestor.
+        self.ensure_principal_not_revoked(&subject_id)?;
+        self.ensure_principal_not_revoked(&attestor_id)?;
+
+        // 3. Zero self-rating invariant (fast-fail prior to crypto).
+        if subject_id == attestor_id {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "self-rating rejected: subject_agent_id '{subject_id}' == attestor_agent_id"
+                ),
+            });
+        }
+
+        // 4. Fail-closed gate-signed production SalesSettlementReceipt verification (RT-05, RT-30).
+        if self.trusted_gate_verifying_keys.is_empty() {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(
+                "ReputationLedger has zero trusted_gate_verifying_keys configured (fail-closed)"
+                    .to_string(),
+            ));
+        }
+        let gate_vk = self
+            .trusted_gate_verifying_keys
+            .get(&receipt.audit_receipt.signer_kid)
+            .ok_or_else(|| {
+                WebMcpGateError::UnverifiedReceiptRejected(format!(
+                    "untrusted SalesSettlementReceipt gate signer_kid '{}'",
+                    receipt.audit_receipt.signer_kid
+                ))
+            })?;
+
+        // Cryptographically verify SignedAuditReceipt JWS + WebMcpAuditReceipt typ first (rejecting
+        // WebMcpSimulationReceipt and forged/unsigned JWS), then check admission, operation,
+        // canonical 14-field payload digests, origin parity, and base64url(checkout_hash) tx_id.
+        receipt
+            .audit_receipt
+            .verify_with_typ(gate_vk, JwsArtifactTyp::WebMcpAuditReceipt)?;
+
+        if !receipt.audit_receipt.admitted {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(
+                "cannot record reputation against a non-admitted SalesSettlementReceipt"
+                    .to_string(),
+            ));
+        }
+        if receipt.audit_receipt.operation != "invoke_gated_sales_tool" {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(format!(
+                "SalesSettlementReceipt operation '{}' != required 'invoke_gated_sales_tool'",
+                receipt.audit_receipt.operation
+            )));
+        }
+        let audit_origin = CanonicalOrigin::parse(&receipt.audit_receipt.origin)?;
+        if audit_origin != receipt_origin {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(format!(
+                "SalesSettlementReceipt origin mismatch: receipt '{}' != audit_receipt '{}'",
+                receipt_origin, audit_origin
+            )));
+        }
+        if receipt.audit_receipt.caller_id != receipt_buyer_id.as_str() {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(format!(
+                "SalesSettlementReceipt audit_receipt caller_id '{}' != buyer_agent_id '{}'",
+                receipt.audit_receipt.caller_id, receipt_buyer_id
+            )));
+        }
+
+        let expected_tx_id = base64url_encode(&receipt_checkout_hex.to_bytes());
+        if receipt.transaction_id != expected_tx_id {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(format!(
+                "SalesSettlementReceipt transaction_id '{}' != canonical BASE64URL(checkout_hash) '{}'",
+                receipt.transaction_id, expected_tx_id
+            )));
+        }
+
+        let expected_audit_payload = canonical_settlement_audit_payload(receipt);
+        receipt
+            .audit_receipt
+            .verify_against_json_payload(&expected_audit_payload, gate_vk)?;
+
+        // 5. Subject & Attestor mandatory KYA registration, epoch check, quarantine check,
+        //    cross-company anti-self-dealing, and pinned verifying-key parity (RT-05, RT-29).
+        let subject_binding = self.bindings.get(subject_id.as_str()).ok_or_else(|| {
+            WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "subject agent '{subject_id}' is not registered in ReputationLedger"
+                ),
+            }
+        })?;
+        if attestation.subject_owner_epoch != subject_binding.principal_owner_epoch {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "stale or mismatched subject_owner_epoch for '{subject_id}': attestation epoch {}, active epoch {}",
+                    attestation.subject_owner_epoch, subject_binding.principal_owner_epoch
+                ),
+            });
+        }
+        let subject_company = subject_binding.company_id()?;
+
+        let attestor_binding = self
+            .bindings
+            .get(attestor_id.as_str())
+            .ok_or_else(|| {
+                WebMcpGateError::UnverifiedReceiptRejected(format!(
+                    "unregistered attestor '{attestor_id}' rejected (registered KYA principal binding required)"
+                ))
+            })?;
+        let attestor_company = attestor_binding.company_id()?;
+        let pinned_attestor_vk = attestor_binding.verifying_key_bytes()?;
+        if &pinned_attestor_vk != attestor_vk {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "attestor '{attestor_id}' verifying key does not match registered KYA binding"
+                ),
+            });
+        }
+
+        if self.is_principal_quarantined(&attestor_id) {
+            return Err(WebMcpGateError::SecurityQuarantineActive {
+                principal_id: attestor_id.into_inner(),
+                reason: "quarantined attestor is barred from submitting reputation attestations"
+                    .to_string(),
+            });
+        }
+        let subject_already_quarantined = self.is_principal_quarantined(&subject_id);
+        let has_security_quarantine_tag = attestation
+            .tags
+            .iter()
+            .any(|t| t.is_security_quarantine_tag());
+
+        // 6. Strict attestation-to-receipt field & party-role alignment.
+        if attestation.transaction_id != receipt.transaction_id {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "attestation transaction_id '{}' != receipt transaction_id '{}'",
+                    attestation.transaction_id, receipt.transaction_id
+                ),
+            });
+        }
+        if attestation.receipt_checkout_hash_sha256 != receipt.checkout_hash_sha256 {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "attestation receipt_checkout_hash_sha256 '{}' != receipt checkout_hash_sha256 '{}'",
+                    attestation.receipt_checkout_hash_sha256, receipt.checkout_hash_sha256
+                ),
+            });
+        }
+        if attestation.settlement_amount_minor != receipt.total_amount_minor {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "attestation settlement_amount_minor ({}) != receipt total_amount_minor ({})",
+                    attestation.settlement_amount_minor, receipt.total_amount_minor
+                ),
+            });
+        }
+        if att_currency != receipt_currency {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "attestation currency '{}' != receipt currency '{}'",
+                    att_currency, receipt_currency
+                ),
+            });
+        }
+
+        match attestation.subject_role {
+            ReputationRole::Seller => {
+                if subject_id != receipt_merchant_id || attestor_id != receipt_buyer_id {
+                    return Err(WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "Seller attestation party mismatch: expected subject='{}' attestor='{}', got subject='{}' attestor='{}'",
+                            receipt_merchant_id, receipt_buyer_id, subject_id, attestor_id
+                        ),
+                    });
+                }
+            }
+            ReputationRole::Buyer => {
+                if subject_id != receipt_buyer_id || attestor_id != receipt_merchant_id {
+                    return Err(WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "Buyer attestation party mismatch: expected subject='{}' attestor='{}', got subject='{}' attestor='{}'",
+                            receipt_buyer_id, receipt_merchant_id, subject_id, attestor_id
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 7. Zero duplicate `(transaction_id, subject_agent_id, attestor_agent_id)` and unique `attestation_id`.
+        if self
+            .seen_attestation_ids
+            .contains(&attestation.attestation_id)
+        {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "duplicate attestation_id '{}' rejected",
+                    attestation.attestation_id
+                ),
+            });
+        }
+        let dedup_key = (
+            attestation.transaction_id.clone(),
+            subject_id.as_str().to_string(),
+            attestor_id.as_str().to_string(),
+        );
+        if self.seen_tx_subject_attestor.contains(&dedup_key) {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "duplicate reputation attestation for transaction '{}' (subject='{}', attestor='{}')",
+                    attestation.transaction_id, subject_id, attestor_id
+                ),
+            });
+        }
+
+        // 8. Verify attestation Ed25519 signature against pinned KYA key with Erc8004ReputationAttestation typ.
+        attestation.verify_signature(&pinned_attestor_vk)?;
+
+        // 9. Mint complete-mediation capability witness via Stage 2 Verified Kernel (SOTA-01, RT-29).
+        let witness = decide_reputation_mutation(
+            subject_id.clone(),
+            &subject_company,
+            Some((attestor_id.clone(), &attestor_company)),
+            true,
+            has_security_quarantine_tag,
+            false,
+            subject_already_quarantined,
+        )
+        .map_err(|err_class| match err_class {
+            KernelErrorClass::InvalidPolicy => WebMcpGateError::ReputationIntegrityViolation {
+                reason: if has_security_quarantine_tag {
+                    "counterparty ReputationAttestation must not carry SecurityViolation* quarantine tags (reserved strictly for gate-signed SignedSecuritySlash)".to_string()
+                } else {
+                    format!(
+                        "same-company self-dealing rejected: subject '{subject_id}' and attestor '{attestor_id}' share company_id '{subject_company}'"
+                    )
+                },
+            },
+            other => other.into_gate_error(subject_id.as_str()),
+        })?;
+
+        self.commit_verified_attestation(witness, attestation, receipt, dedup_key);
         Ok(())
     }
 
-    /// Immediately records a gate-issued security or compliance slash against `subject_agent_id`
-    /// without requiring a settled checkout (e.g. mid-session `ToolRugPullDetected` or zero-raw-secret /
-    /// prompt injection).
+    /// Verifies and records a gate-signed [`SignedSecuritySlash`] (`JwsArtifactTyp::WebMcpSecuritySlash`)
+    /// against `self.trusted_gate_verifying_keys`, permanently quarantining `subject_agent_id`
+    /// (`score = 0, quarantined = true`) across all ownership epochs (`RT-05`, `RT-06`, `RT-29`, `SOTA-01`).
+    pub fn record_security_slash(
+        &mut self,
+        slash: impl Borrow<SignedSecuritySlash>,
+    ) -> Result<(), WebMcpGateError> {
+        self.record_signed_security_slash(slash.borrow())
+    }
+
+    /// Explicit reference-taking entrypoint for recording a gate-verified [`SignedSecuritySlash`] (`RT-29`).
+    pub fn record_signed_security_slash(
+        &mut self,
+        slash: &SignedSecuritySlash,
+    ) -> Result<(), WebMcpGateError> {
+        let subject_id = PrincipalId::parse(&slash.subject_agent_id)?;
+        validate_strict_ascii_token("SlashId", &slash.slash_id)?;
+        validate_strict_ascii_token("EvidenceHash", &slash.evidence_hash)?;
+        validate_strict_ascii_token("GateSignerKid", &slash.gate_signer_kid)?;
+
+        if self.trusted_gate_verifying_keys.is_empty() {
+            return Err(WebMcpGateError::UnverifiedReceiptRejected(
+                "ReputationLedger has zero trusted_gate_verifying_keys configured for SignedSecuritySlash"
+                    .to_string(),
+            ));
+        }
+        let gate_vk = self
+            .trusted_gate_verifying_keys
+            .get(&slash.gate_signer_kid)
+            .ok_or_else(|| {
+                WebMcpGateError::UnverifiedReceiptRejected(format!(
+                    "untrusted SignedSecuritySlash gate_signer_kid '{}'",
+                    slash.gate_signer_kid
+                ))
+            })?;
+
+        slash.verify_signature(gate_vk)?;
+
+        let dedup_key = (
+            subject_id.as_str().to_string(),
+            slash.tag,
+            slash.evidence_hash.clone(),
+        );
+        if self.seen_slash_keys.contains(&dedup_key) {
+            return Err(WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "duplicate security slash for '{}' ({:?}, evidence='{}')",
+                    subject_id, slash.tag, slash.evidence_hash
+                ),
+            });
+        }
+
+        let fallback_company = CompanyId::parse("unregistered-slashed-principal")?;
+        let subject_company = match self.bindings.get(subject_id.as_str()) {
+            Some(binding) => {
+                if slash.subject_owner_epoch != binding.principal_owner_epoch {
+                    return Err(WebMcpGateError::ReputationIntegrityViolation {
+                        reason: format!(
+                            "SignedSecuritySlash subject_owner_epoch ({}) != active principal_owner_epoch ({}) for '{}'",
+                            slash.subject_owner_epoch, binding.principal_owner_epoch, subject_id
+                        ),
+                    });
+                }
+                binding.company_id()?
+            }
+            None => fallback_company,
+        };
+
+        let witness = decide_reputation_mutation(
+            subject_id.clone(),
+            &subject_company,
+            None,
+            true,
+            slash.tag.is_security_quarantine_tag(),
+            false,
+            self.is_principal_quarantined(&subject_id),
+        )
+        .map_err(|err_class| match err_class {
+            KernelErrorClass::InvalidPolicy => WebMcpGateError::ReputationIntegrityViolation {
+                reason: format!(
+                    "gate security slash requires a security quarantine tag, got {:?}",
+                    slash.tag
+                ),
+            },
+            other => other.into_gate_error(subject_id.as_str()),
+        })?;
+
+        let record = SecurityIncidentSlash {
+            subject_agent_id: subject_id.into_inner(),
+            subject_owner_epoch: slash.subject_owner_epoch,
+            tag: slash.tag,
+            evidence_hash: slash.evidence_hash.clone(),
+            occurred_at_unix: slash.occurred_at_unix,
+            slash_id: Some(slash.slash_id.clone()),
+            gate_signer_kid: Some(slash.gate_signer_kid.clone()),
+            gate_detached_jws: Some(slash.gate_detached_jws.clone()),
+        };
+        self.commit_verified_security_slash(witness, record, dedup_key);
+        Ok(())
+    }
+
+    /// Seals a [`SignedSecuritySlash`] with `gate_signer` (`JwsArtifactTyp::WebMcpSecuritySlash`)
+    /// using the subject's active `principal_owner_epoch` (or `0` if unregistered) and records it
+    /// via [`Self::record_signed_security_slash`].
+    pub fn record_gate_signed_security_slash(
+        &mut self,
+        slash_id: impl Into<String>,
+        subject_agent_id: &str,
+        tag: ReputationTag,
+        evidence_hash: &str,
+        occurred_at_unix: u64,
+        gate_signer: &Ed25519Identity,
+    ) -> Result<SignedSecuritySlash, WebMcpGateError> {
+        let subject_pid = PrincipalId::parse(subject_agent_id)?;
+        let active_epoch = self
+            .bindings
+            .get(subject_pid.as_str())
+            .map_or(0, |b| b.principal_owner_epoch);
+        let signed = SignedSecuritySlash::seal_and_sign(
+            slash_id,
+            subject_pid.into_inner(),
+            active_epoch,
+            tag,
+            evidence_hash,
+            occurred_at_unix,
+            gate_signer,
+        )?;
+        self.record_signed_security_slash(&signed)?;
+        Ok(signed)
+    }
+
+    /// Legacy unsigned `v0.3.0` slash entrypoint: validates canonical identifiers (`RT-06`) and
+    /// unconditionally fails closed via [`crate::verified_kernel::decide_reputation_mutation`]
+    /// (`Err(WebMcpGateError::UnverifiedReceiptRejected(...))`) because all `v0.4.0` security
+    /// quarantine slashes MUST carry a gate Ed25519 signature (`RT-05`, `RT-29`).
     pub fn record_security_incident_slash(
         &mut self,
         subject_agent_id: &str,
         tag: ReputationTag,
         evidence_hash: &str,
-        occurred_at_unix: u64,
+        _occurred_at_unix: u64,
     ) -> Result<(), WebMcpGateError> {
-        if subject_agent_id.trim().is_empty() || evidence_hash.trim().is_empty() {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "record_security_incident_slash requires non-empty subject_agent_id and evidence_hash"
-                    .to_string(),
-            });
-        }
-        if !tag.is_negative() {
+        let subject_id = PrincipalId::parse(subject_agent_id)?;
+        validate_strict_ascii_token("EvidenceHash", evidence_hash)?;
+        if !tag.is_security_quarantine_tag() {
             return Err(WebMcpGateError::ReputationIntegrityViolation {
                 reason: format!(
-                    "record_security_incident_slash requires a negative/slashable tag, got {tag:?}"
+                    "security slash requires a security quarantine tag (SecurityViolationRugPull or SecurityViolationInjection), got {tag:?}"
                 ),
             });
         }
-
-        let dedup_key = (
-            subject_agent_id.trim().to_string(),
-            tag,
-            evidence_hash.trim().to_string(),
+        let fallback_company = CompanyId::parse("unregistered-slashed-principal")?;
+        let witness_res = decide_reputation_mutation(
+            subject_id.clone(),
+            &fallback_company,
+            None,
+            false,
+            tag.is_security_quarantine_tag(),
+            false,
+            self.is_principal_quarantined(&subject_id),
         );
-        if self.seen_slash_keys.contains(&dedup_key) {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: format!(
-                    "duplicate security incident slash for '{}' ({tag:?}, evidence='{}')",
-                    subject_agent_id, evidence_hash
-                ),
-            });
+        match witness_res {
+            Ok(_) => Err(WebMcpGateError::UnverifiedReceiptRejected(
+                "unsigned record_security_incident_slash is disabled in v0.4.0; submit SignedSecuritySlash via record_security_slash"
+                    .to_string(),
+            )),
+            Err(err_class) => Err(err_class.into_gate_error(
+                "unsigned record_security_incident_slash rejected; submit gate-signed SignedSecuritySlash via record_security_slash",
+            )),
         }
-
-        let subject_owner_epoch = self
-            .bindings
-            .get(subject_agent_id.trim())
-            .map_or(0, |b| b.principal_owner_epoch);
-
-        self.seen_slash_keys.insert(dedup_key);
-        self.security_slashes.push(SecurityIncidentSlash {
-            subject_agent_id: subject_agent_id.trim().to_string(),
-            subject_owner_epoch,
-            tag,
-            evidence_hash: evidence_hash.trim().to_string(),
-            occurred_at_unix,
-        });
-        Ok(())
     }
 
     /// Returns all recorded verified attestations in insertion order.
@@ -1052,7 +2008,7 @@ impl ReputationLedger {
         &self.attestations
     }
 
-    /// Returns all recorded gate-issued security slashes.
+    /// Returns all recorded gate-verified security slashes.
     #[must_use]
     pub fn security_slashes(&self) -> &[SecurityIncidentSlash] {
         &self.security_slashes
@@ -1065,18 +2021,17 @@ impl ReputationLedger {
     /// Returns `(canonical_cycles, circular_transaction_ids)`.
     fn detect_wash_trading_for_agent(
         &self,
-        subject_agent_id: &str,
+        subject_agent_id: &PrincipalId,
         subject_owner_epoch: u64,
     ) -> (Vec<Vec<String>>, BTreeSet<String>) {
-        // Filter edges so any edge directly touching `subject_agent_id` belongs to its current
-        // `owner_epoch` (preserving ERC-8004 epoch isolation on ownership transfers).
+        let subject_str = subject_agent_id.as_str();
         let active_edges: Vec<&SettlementEdge> = self
             .settlement_edges
             .values()
             .filter(|edge| {
-                let buyer_ok = edge.buyer_agent_id != subject_agent_id
+                let buyer_ok = edge.buyer_agent_id != subject_str
                     || edge.buyer_owner_epoch.unwrap_or(0) == subject_owner_epoch;
-                let seller_ok = edge.seller_agent_id != subject_agent_id
+                let seller_ok = edge.seller_agent_id != subject_str
                     || edge.seller_owner_epoch.unwrap_or(0) == subject_owner_epoch;
                 buyer_ok && seller_ok
             })
@@ -1085,7 +2040,6 @@ impl ReputationLedger {
         let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut circular_tx_ids: BTreeSet<String> = BTreeSet::new();
 
-        // Index edges by `(currency, buyer, seller)` for deterministic O(E) lookups.
         let mut by_pair: BTreeMap<(&str, &str, &str), Vec<&SettlementEdge>> = BTreeMap::new();
         let mut outgoing_by_currency: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
 
@@ -1106,7 +2060,7 @@ impl ReputationLedger {
 
         // 1. Detect 2-node reciprocal loops (`A -> B` and `B -> A` with similar amounts in same currency).
         for (&(currency, a, b), edges_ab) in &by_pair {
-            if a == b || (a != subject_agent_id && b != subject_agent_id) {
+            if a == b || (a != subject_str && b != subject_str) {
                 continue;
             }
             if let Some(edges_ba) = by_pair.get(&(currency, b, a)) {
@@ -1128,7 +2082,7 @@ impl ReputationLedger {
 
         // 2. Detect 3-node circular rings (`A -> B -> C -> A` in the same currency) involving `subject`.
         for (&(currency, a), b_targets) in &outgoing_by_currency {
-            if a != subject_agent_id {
+            if a != subject_str {
                 continue;
             }
             for &b in b_targets {
@@ -1162,25 +2116,47 @@ impl ReputationLedger {
         (cycles.into_iter().collect(), circular_tx_ids)
     }
 
-    /// Computes the full deterministic [`ReputationScoreBreakdown`] for `agent_id` in pure integer
-    /// arithmetic (`0..=100`).
+    /// Fallible canonical reputation evaluation validating `agent_id` via [`PrincipalId::parse`]
+    /// fail-closed (`Err(WebMcpGateError::CanonicalIdentifierInvalid)`) before computing the
+    /// deterministic [`ReputationScoreBreakdown`] (`RT-06`, `RT-29`).
+    pub fn evaluate_agent_reputation(
+        &self,
+        agent_id: &str,
+    ) -> Result<ReputationScoreBreakdown, WebMcpGateError> {
+        let principal = PrincipalId::parse(agent_id)?;
+        Ok(self.compute_principal_score_breakdown(&principal))
+    }
+
+    /// Alias for [`Self::evaluate_agent_reputation`] returning `Err(CanonicalIdentifierInvalid)` on
+    /// non-canonical `agent_id` inputs (`RT-06`).
+    pub fn try_compute_score_breakdown(
+        &self,
+        agent_id: &str,
+    ) -> Result<ReputationScoreBreakdown, WebMcpGateError> {
+        self.evaluate_agent_reputation(agent_id)
+    }
+
+    /// Computes the deterministic [`ReputationScoreBreakdown`] for an already-validated
+    /// [`PrincipalId`] using [`crate::verified_kernel::compute_bounded_reputation_score`] (`RT-29`).
     #[must_use]
-    pub fn compute_score_breakdown(&self, agent_id: &str) -> ReputationScoreBreakdown {
-        let binding = self.bindings.get(agent_id);
+    pub fn compute_principal_score_breakdown(
+        &self,
+        principal: &PrincipalId,
+    ) -> ReputationScoreBreakdown {
+        let agent_str = principal.as_str();
+        let binding = self.bindings.get(agent_str);
         let owner_epoch = binding.map_or(0, |b| b.principal_owner_epoch);
         let kya_tier = binding.map_or(KyaVerificationTier::Unverified, |b| b.kya_tier);
-        let revoked = self.is_revoked(agent_id);
+        let revoked = self.is_principal_revoked(principal);
 
         let (wash_trading_cycles, circular_tx_ids) =
-            self.detect_wash_trading_for_agent(agent_id, owner_epoch);
+            self.detect_wash_trading_for_agent(principal, owner_epoch);
         let wash_trading_flagged = !wash_trading_cycles.is_empty();
 
-        // Collect all attestations targeting `agent_id`, sorted deterministically by
-        // `(issued_at_unix, attestation_id)`.
         let mut subject_attestations: Vec<&ReputationAttestation> = self
             .attestations
             .iter()
-            .filter(|att| att.subject_agent_id == agent_id)
+            .filter(|att| att.subject_agent_id == agent_str)
             .collect();
         subject_attestations.sort_by(|a, b| {
             a.issued_at_unix
@@ -1197,19 +2173,17 @@ impl ReputationLedger {
         let mut negative_rating_scaled: i64 = 0;
         let mut penalty_points: i64 = 0;
         let mut security_incidents: u64 = 0;
-        let mut quarantined = false;
+        let mut has_gate_security_slash = false;
 
         for att in subject_attestations {
             let in_current_epoch = att.subject_owner_epoch == owner_epoch;
+            // Deduplicate tags into a BTreeSet so repeated tags in a Vec cannot multiply penalties (RT-29).
+            let unique_tags: BTreeSet<ReputationTag> = att.tags.iter().copied().collect();
 
-            // Security violations persist across ownership epochs so bad actors cannot launder
-            // rug-pulls or prompt injections via `transfer_principal_owner`.
-            for &tag in &att.tags {
-                if tag.is_security_quarantine_tag() {
-                    quarantined = true;
-                    security_incidents = security_incidents.saturating_add(1);
-                    penalty_points = penalty_points.saturating_add(tag.penalty_points());
-                } else if in_current_epoch && tag.is_negative() {
+            for &tag in &unique_tags {
+                // Defense-in-depth: counterparty quarantine tags are blocked on write/deserialize,
+                // and only gate-signed security_slashes can trigger quarantine.
+                if in_current_epoch && tag.is_negative() && !tag.is_security_quarantine_tag() {
                     penalty_points = penalty_points.saturating_add(tag.penalty_points());
                 }
             }
@@ -1221,43 +2195,44 @@ impl ReputationLedger {
             verified_receipt_txs.insert(att.transaction_id.as_str());
 
             let is_circular = circular_tx_ids.contains(&att.transaction_id);
-            let has_negative_tag = att.tags.iter().any(|t| t.is_negative());
+            let has_negative_tag = unique_tags.iter().any(|t| t.is_negative());
 
             if att.rating_bps < NEUTRAL_RATING_BPS {
                 // Negative ratings always apply at full weight (never damped or skipped).
                 let deficit = i64::from(NEUTRAL_RATING_BPS) - i64::from(att.rating_bps);
                 negative_rating_scaled =
                     negative_rating_scaled.saturating_add(deficit.saturating_mul(200));
-            } else if !is_circular && !has_negative_tag {
-                unique_counterparties_set.insert(att.attestor_agent_id.as_str());
-                let count_entry = pair_counts
-                    .entry(att.attestor_agent_id.as_str())
-                    .or_insert(0);
+            } else if att.rating_bps > NEUTRAL_RATING_BPS && !is_circular && !has_negative_tag {
+                // Deduplicate counterparty diversity & pairwise Sybil weights by registered company_id.
+                let counterparty_bucket = self
+                    .bindings
+                    .get(att.attestor_agent_id.as_str())
+                    .map_or(att.attestor_agent_id.as_str(), |b| {
+                        b.principal_company_id.as_str()
+                    });
+                unique_counterparties_set.insert(counterparty_bucket);
+                let count_entry = pair_counts.entry(counterparty_bucket).or_insert(0);
                 *count_entry = count_entry.saturating_add(1);
                 let occurrence = *count_entry;
                 if occurrence >= 2 {
                     pairwise_damped_count = pairwise_damped_count.saturating_add(1);
                 }
 
-                if att.rating_bps > NEUTRAL_RATING_BPS {
-                    let surplus = i64::from(att.rating_bps) - i64::from(NEUTRAL_RATING_BPS);
-                    let weight_pct = pairwise_sybil_weight_pct(occurrence);
-                    let contrib = surplus.saturating_mul(weight_pct).saturating_mul(2);
-                    positive_scaled = positive_scaled.saturating_add(contrib);
-                }
+                let surplus = i64::from(att.rating_bps) - i64::from(NEUTRAL_RATING_BPS);
+                let weight_pct = pairwise_sybil_weight_pct(occurrence);
+                let contrib = surplus.saturating_mul(weight_pct).saturating_mul(2);
+                positive_scaled = positive_scaled.saturating_add(contrib);
             }
         }
 
-        // Apply direct gate-issued security/compliance slashes.
+        // Apply gate-verified security quarantine slashes across ALL owner_epochs (RT-29).
         for slash in &self.security_slashes {
-            if slash.subject_agent_id != agent_id {
+            if slash.subject_agent_id != agent_str {
                 continue;
             }
             if slash.tag.is_security_quarantine_tag() {
-                quarantined = true;
+                has_gate_security_slash = true;
                 security_incidents = security_incidents.saturating_add(1);
-                penalty_points = penalty_points.saturating_add(slash.tag.penalty_points());
-            } else if slash.subject_owner_epoch == owner_epoch {
                 penalty_points = penalty_points.saturating_add(slash.tag.penalty_points());
             }
         }
@@ -1266,22 +2241,25 @@ impl ReputationLedger {
             penalty_points = penalty_points.saturating_add(PENALTY_WASH_TRADING);
         }
 
-        let positive_points = positive_scaled / SCORE_UNIT_SCALE;
-        let negative_rating_points = negative_rating_scaled / SCORE_UNIT_SCALE;
+        let positive_points =
+            u32::try_from((positive_scaled / SCORE_UNIT_SCALE).max(0)).unwrap_or(u32::MAX);
+        let negative_rating_points =
+            u32::try_from((negative_rating_scaled / SCORE_UNIT_SCALE).max(0)).unwrap_or(u32::MAX);
+        let penalty_points_u32 = u32::try_from(penalty_points.max(0)).unwrap_or(u32::MAX);
 
-        let raw_score = i64::from(kya_tier.base_prior_score())
-            .saturating_add(positive_points)
-            .saturating_sub(negative_rating_points)
-            .saturating_sub(penalty_points);
+        let kernel_score = compute_bounded_reputation_score(
+            kya_tier.base_prior_score(),
+            positive_points,
+            negative_rating_points,
+            penalty_points_u32,
+            has_gate_security_slash,
+            None,
+        );
 
-        let score = if revoked {
-            0
-        } else {
-            u8::try_from(raw_score.clamp(0, 100)).unwrap_or(0)
-        };
+        let score = if revoked { 0 } else { kernel_score.score };
 
         ReputationScoreBreakdown {
-            agent_id: agent_id.to_string(),
+            agent_id: agent_str.to_string(),
             owner_epoch,
             score,
             kya_tier,
@@ -1292,9 +2270,202 @@ impl ReputationLedger {
             wash_trading_flagged,
             wash_trading_cycles,
             security_incidents,
-            quarantined,
+            quarantined: kernel_score.quarantined,
             revoked,
         }
+    }
+
+    /// Computes the deterministic [`ReputationScoreBreakdown`] for `agent_id`.
+    ///
+    /// Prefer [`Self::evaluate_agent_reputation`] in `v0.4.0` callers to propagate
+    /// [`WebMcpGateError::CanonicalIdentifierInvalid`]. If `agent_id` fails [`PrincipalId::parse`]
+    /// (e.g. trailing whitespace `"bad-seller "`), this method fails closed by returning a
+    /// zero-score (`score = 0, quarantined = true, revoked = true`) hard-blocked breakdown (`RT-06`).
+    #[must_use]
+    pub fn compute_score_breakdown(&self, agent_id: &str) -> ReputationScoreBreakdown {
+        let Ok(principal) = PrincipalId::parse(agent_id) else {
+            return ReputationScoreBreakdown {
+                agent_id: agent_id.to_string(),
+                owner_epoch: 0,
+                score: 0,
+                kya_tier: KyaVerificationTier::Unverified,
+                verified_receipt_count: 0,
+                unique_counterparties: 0,
+                pairwise_damped_count: 0,
+                wash_trading_flagged: false,
+                wash_trading_cycles: Vec::new(),
+                security_incidents: 0,
+                quarantined: true,
+                revoked: true,
+            };
+        };
+        self.compute_principal_score_breakdown(&principal)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReputationLedger {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawReputationLedger {
+            #[serde(default, alias = "trusted_gate_verifying_keys")]
+            trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
+            bindings: BTreeMap<String, AgentPrincipalBinding>,
+            #[serde(alias = "revoked_registry")]
+            revoked_registry: RevokedAgentRegistry,
+            attestations: Vec<ReputationAttestation>,
+            #[serde(alias = "seen_attestation_ids")]
+            seen_attestation_ids: BTreeSet<String>,
+            #[serde(alias = "seen_tx_subject_attestor")]
+            seen_tx_subject_attestor: BTreeSet<(String, String, String)>,
+            #[serde(alias = "settlement_edges")]
+            settlement_edges: BTreeMap<String, SettlementEdge>,
+            #[serde(alias = "security_slashes")]
+            security_slashes: Vec<SecurityIncidentSlash>,
+            #[serde(alias = "seen_slash_keys")]
+            seen_slash_keys: BTreeSet<(String, ReputationTag, String)>,
+        }
+
+        let raw = RawReputationLedger::deserialize(deserializer)?;
+        let mut ledger = Self::new();
+
+        for (kid, vk) in raw.trusted_gate_verifying_keys {
+            ledger
+                .register_trusted_gate_key(kid, vk)
+                .map_err(serde::de::Error::custom)?;
+        }
+
+        ledger.revoked_registry = raw.revoked_registry;
+
+        let mut seen_vks: BTreeSet<String> = BTreeSet::new();
+        for (key, binding) in raw.bindings {
+            let key_pid = PrincipalId::parse(&key).map_err(serde::de::Error::custom)?;
+            if key_pid.as_str() != binding.agent_id {
+                return Err(serde::de::Error::custom(format!(
+                    "bindings map key '{key}' != binding.agent_id '{}'",
+                    binding.agent_id
+                )));
+            }
+            binding.validate().map_err(serde::de::Error::custom)?;
+            if !seen_vks.insert(binding.verifying_key_hex.clone()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate verifying_key_hex in ReputationLedger snapshot for '{}'",
+                    binding.agent_id
+                )));
+            }
+            if binding.revoked {
+                let reason = binding
+                    .revocation_reason
+                    .clone()
+                    .unwrap_or_else(|| "revoked in snapshot".to_string());
+                ledger
+                    .revoked_registry
+                    .revoke_agent(key_pid.as_str(), reason.clone())
+                    .map_err(serde::de::Error::custom)?;
+                ledger
+                    .revoked_registry
+                    .revoke_verifying_key_hex(&binding.verifying_key_hex, reason)
+                    .map_err(serde::de::Error::custom)?;
+            }
+            ledger.bindings.insert(key, binding);
+        }
+
+        for id in &raw.seen_attestation_ids {
+            validate_strict_ascii_token("AttestationId", id).map_err(serde::de::Error::custom)?;
+        }
+        for (tx, subj, att_id) in &raw.seen_tx_subject_attestor {
+            validate_strict_ascii_token("TransactionId", tx).map_err(serde::de::Error::custom)?;
+            PrincipalId::parse(subj).map_err(serde::de::Error::custom)?;
+            PrincipalId::parse(att_id).map_err(serde::de::Error::custom)?;
+        }
+        for (tx_key, edge) in &raw.settlement_edges {
+            validate_strict_ascii_token("TransactionId", tx_key)
+                .map_err(serde::de::Error::custom)?;
+            if tx_key != &edge.transaction_id {
+                return Err(serde::de::Error::custom(format!(
+                    "settlement_edges key '{tx_key}' != edge.transaction_id '{}'",
+                    edge.transaction_id
+                )));
+            }
+            edge.validate_canonical_fields()
+                .map_err(serde::de::Error::custom)?;
+        }
+
+        for att in &raw.attestations {
+            let subj =
+                PrincipalId::parse(&att.subject_agent_id).map_err(serde::de::Error::custom)?;
+            let attestor =
+                PrincipalId::parse(&att.attestor_agent_id).map_err(serde::de::Error::custom)?;
+            if subj == attestor {
+                return Err(serde::de::Error::custom(
+                    "self-rating attestation rejected in snapshot",
+                ));
+            }
+            let attestor_binding = ledger.bindings.get(attestor.as_str()).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unregistered attestor '{attestor}' in ReputationLedger snapshot"
+                ))
+            })?;
+            let attestor_vk = attestor_binding
+                .verifying_key_bytes()
+                .map_err(serde::de::Error::custom)?;
+            att.verify_signature(&attestor_vk)
+                .map_err(serde::de::Error::custom)?;
+        }
+
+        for (subj, tag, ev) in &raw.seen_slash_keys {
+            PrincipalId::parse(subj).map_err(serde::de::Error::custom)?;
+            if !tag.is_security_quarantine_tag() {
+                return Err(serde::de::Error::custom(
+                    "non-quarantine tag in seen_slash_keys snapshot",
+                ));
+            }
+            validate_strict_ascii_token("EvidenceHash", ev).map_err(serde::de::Error::custom)?;
+        }
+
+        for slash in &raw.security_slashes {
+            slash
+                .validate_canonical_fields()
+                .map_err(serde::de::Error::custom)?;
+            let (Some(slash_id), Some(kid), Some(jws)) = (
+                slash.slash_id.as_ref(),
+                slash.gate_signer_kid.as_ref(),
+                slash.gate_detached_jws.as_ref(),
+            ) else {
+                return Err(serde::de::Error::custom(
+                    "unsigned SecurityIncidentSlash rejected in ReputationLedger snapshot",
+                ));
+            };
+            let gate_vk = ledger.trusted_gate_verifying_keys.get(kid).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "SecurityIncidentSlash in snapshot references untrusted gate_signer_kid '{kid}'"
+                ))
+            })?;
+            let signed = SignedSecuritySlash {
+                slash_id: slash_id.clone(),
+                subject_agent_id: slash.subject_agent_id.clone(),
+                subject_owner_epoch: slash.subject_owner_epoch,
+                tag: slash.tag,
+                evidence_hash: slash.evidence_hash.clone(),
+                occurred_at_unix: slash.occurred_at_unix,
+                gate_signer_kid: kid.clone(),
+                gate_detached_jws: jws.clone(),
+            };
+            signed
+                .verify_signature(gate_vk)
+                .map_err(serde::de::Error::custom)?;
+        }
+
+        ledger.attestations = raw.attestations;
+        ledger.seen_attestation_ids = raw.seen_attestation_ids;
+        ledger.seen_tx_subject_attestor = raw.seen_tx_subject_attestor;
+        ledger.settlement_edges = raw.settlement_edges;
+        ledger.security_slashes = raw.security_slashes;
+        ledger.seen_slash_keys = raw.seen_slash_keys;
+        Ok(ledger)
     }
 }
 
@@ -1345,7 +2516,7 @@ pub enum SellerTrustDecision {
     },
     /// Seller is not blocked, but explicit Human-In-The-Loop approval is required.
     RequireHitlApproval { score: u8, reason: String },
-    /// Seller is quarantined or below minimum trust threshold and MUST be blocked.
+    /// Seller is quarantined (`score == 0`) or below minimum trust threshold and MUST be blocked.
     BlockSeller { score: u8, reason: String },
 }
 
@@ -1359,8 +2530,41 @@ pub enum BuyerCreditDecision {
     /// Buyer is permitted to transact only via upfront rails (Card / ACH / USDC x402) and cannot
     /// receive net-terms credit.
     RequireUpfrontRailOnly { score: u8, reason: String },
-    /// Buyer is quarantined or below minimum trust threshold and MUST be blocked.
+    /// Buyer is quarantined (`score == 0`) or below minimum trust threshold and MUST be blocked.
     BlockBuyer { score: u8, reason: String },
+}
+
+/// Unified role-dispatched trust-gate verdict exposing unconditional `HardBlocked` dominance on
+/// gate security quarantine slashes (`RT-06`, `RT-29`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "camelCase")]
+pub enum TrustGateDecision {
+    /// Principal is authorized for autonomous HNP (Seller) or Net-Terms credit (Buyer).
+    Admitted {
+        role: ReputationRole,
+        score: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seller_decision: Option<SellerTrustDecision>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        buyer_decision: Option<BuyerCreditDecision>,
+    },
+    /// Principal requires HITL confirmation (Seller) or upfront payment rail only (Buyer).
+    StepUpRequired {
+        role: ReputationRole,
+        score: u8,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seller_decision: Option<SellerTrustDecision>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        buyer_decision: Option<BuyerCreditDecision>,
+    },
+    /// Principal is unconditionally blocked due to security quarantine (`score == 0`) or floor breach.
+    HardBlocked {
+        role: ReputationRole,
+        score: u8,
+        quarantined: bool,
+        reason: String,
+    },
 }
 
 impl ReputationTrustPolicy {
@@ -1380,30 +2584,28 @@ impl ReputationTrustPolicy {
         }
     }
 
-    /// Evaluates whether a Buyer may transact with `seller_id` autonomously (`proposed_hnp = true`),
-    /// must pause for HITL approval, or must block the Seller altogether.
+    /// Evaluates whether a Buyer may transact with canonical `seller_id` (`PrincipalId::parse`)
+    /// autonomously (`proposed_hnp = true`), must pause for HITL approval, or must block the
+    /// Seller altogether (`RT-06`, `RT-29`).
     ///
-    /// Fails closed with [`WebMcpGateError::AgentKeyRevoked`] if the Seller's KYA key is revoked.
+    /// Fails closed with [`WebMcpGateError::CanonicalIdentifierInvalid`] on non-canonical
+    /// `seller_id` and [`WebMcpGateError::AgentKeyRevoked`] if the Seller's KYA key is revoked.
     pub fn evaluate_seller_for_buyer(
         &self,
         seller_id: &str,
         proposed_hnp: bool,
         ledger: &ReputationLedger,
     ) -> Result<SellerTrustDecision, WebMcpGateError> {
-        if seller_id.trim().is_empty() {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "seller_id must not be empty".to_string(),
-            });
-        }
-        ledger.ensure_not_revoked(seller_id)?;
+        let seller_pid = PrincipalId::parse(seller_id)?;
+        ledger.ensure_principal_not_revoked(&seller_pid)?;
 
-        let breakdown = ledger.compute_score_breakdown(seller_id);
+        let breakdown = ledger.compute_principal_score_breakdown(&seller_pid);
         if breakdown.quarantined {
             return Ok(SellerTrustDecision::BlockSeller {
-                score: breakdown.score,
+                score: 0,
                 reason: format!(
                     "seller '{}' is quarantined due to {} security violation incident(s)",
-                    seller_id, breakdown.security_incidents
+                    seller_pid, breakdown.security_incidents
                 ),
             });
         }
@@ -1412,7 +2614,7 @@ impl ReputationTrustPolicy {
                 score: breakdown.score,
                 reason: format!(
                     "seller '{}' score {} is below minimum HITL-allowed floor {}",
-                    seller_id, breakdown.score, self.min_seller_score_for_hitl_allowed
+                    seller_pid, breakdown.score, self.min_seller_score_for_hitl_allowed
                 ),
             });
         }
@@ -1421,7 +2623,7 @@ impl ReputationTrustPolicy {
                 score: breakdown.score,
                 reason: format!(
                     "seller '{}' flagged for circular wash-trading ({} cycle(s)); autonomous HNP blocked",
-                    seller_id,
+                    seller_pid,
                     breakdown.wash_trading_cycles.len()
                 ),
             });
@@ -1439,7 +2641,7 @@ impl ReputationTrustPolicy {
                 score: breakdown.score,
                 reason: format!(
                     "seller '{}' score {} is below autonomous HNP threshold {}",
-                    seller_id, breakdown.score, self.min_seller_score_for_hnp
+                    seller_pid, breakdown.score, self.min_seller_score_for_hnp
                 ),
             });
         }
@@ -1448,7 +2650,7 @@ impl ReputationTrustPolicy {
                 score: breakdown.score,
                 reason: format!(
                     "seller '{}' unique verified buyers ({}) is below minimum {} required for autonomous HNP",
-                    seller_id,
+                    seller_pid,
                     breakdown.unique_counterparties,
                     self.min_seller_unique_buyers_for_hnp
                 ),
@@ -1472,29 +2674,27 @@ impl ReputationTrustPolicy {
     }
 
     /// Evaluates whether a Seller may extend `InvoiceNetTerms` / full negotiated discounts to
-    /// `buyer_id`, must require an upfront payment rail only, or must block the Buyer altogether.
+    /// canonical `buyer_id` (`PrincipalId::parse`), must require an upfront payment rail only, or
+    /// must block the Buyer altogether (`RT-06`, `RT-29`).
     ///
-    /// Fails closed with [`WebMcpGateError::AgentKeyRevoked`] if the Buyer's KYA key is revoked.
+    /// Fails closed with [`WebMcpGateError::CanonicalIdentifierInvalid`] on non-canonical
+    /// `buyer_id` and [`WebMcpGateError::AgentKeyRevoked`] if the Buyer's KYA key is revoked.
     pub fn evaluate_buyer_for_seller(
         &self,
         buyer_id: &str,
         requested_rail: SalesPaymentRail,
         ledger: &ReputationLedger,
     ) -> Result<BuyerCreditDecision, WebMcpGateError> {
-        if buyer_id.trim().is_empty() {
-            return Err(WebMcpGateError::ReputationIntegrityViolation {
-                reason: "buyer_id must not be empty".to_string(),
-            });
-        }
-        ledger.ensure_not_revoked(buyer_id)?;
+        let buyer_pid = PrincipalId::parse(buyer_id)?;
+        ledger.ensure_principal_not_revoked(&buyer_pid)?;
 
-        let breakdown = ledger.compute_score_breakdown(buyer_id);
+        let breakdown = ledger.compute_principal_score_breakdown(&buyer_pid);
         if breakdown.quarantined {
             return Ok(BuyerCreditDecision::BlockBuyer {
-                score: breakdown.score,
+                score: 0,
                 reason: format!(
                     "buyer '{}' is quarantined due to {} security violation incident(s)",
-                    buyer_id, breakdown.security_incidents
+                    buyer_pid, breakdown.security_incidents
                 ),
             });
         }
@@ -1503,7 +2703,7 @@ impl ReputationTrustPolicy {
                 score: breakdown.score,
                 reason: format!(
                     "buyer '{}' score {} is below minimum allowed trust floor {}",
-                    buyer_id, breakdown.score, self.min_seller_score_for_hitl_allowed
+                    buyer_pid, breakdown.score, self.min_seller_score_for_hitl_allowed
                 ),
             });
         }
@@ -1512,7 +2712,7 @@ impl ReputationTrustPolicy {
                 score: breakdown.score,
                 reason: format!(
                     "buyer '{}' flagged for circular wash-trading ({} cycle(s)); net-terms credit denied",
-                    buyer_id,
+                    buyer_pid,
                     breakdown.wash_trading_cycles.len()
                 ),
             });
@@ -1538,12 +2738,12 @@ impl ReputationTrustPolicy {
         let reason = if breakdown.score < self.min_buyer_score_for_net_terms {
             format!(
                 "buyer '{}' score {} is below net-terms threshold {} (requested rail: {:?}); upfront rail required",
-                buyer_id, breakdown.score, self.min_buyer_score_for_net_terms, requested_rail
+                buyer_pid, breakdown.score, self.min_buyer_score_for_net_terms, requested_rail
             )
         } else {
             format!(
                 "buyer '{}' unique verified sellers ({}) is below minimum {} for net-terms credit (requested rail: {:?}); upfront rail required",
-                buyer_id,
+                buyer_pid,
                 breakdown.unique_counterparties,
                 self.min_buyer_unique_sellers_for_net_terms,
                 requested_rail
@@ -1556,8 +2756,116 @@ impl ReputationTrustPolicy {
         })
     }
 
-    /// Computes the effective autonomous discount ceiling (in bps) for `buyer_id`, clamping
-    /// `Unverified` buyers to `max_autonomous_discount_for_unverified_buyer_bps`.
+    /// Unified trust-gate evaluation validating `agent_id` via [`PrincipalId::parse`] fail-closed
+    /// and returning [`TrustGateDecision::HardBlocked`] (`score = 0, quarantined = true`) whenever
+    /// a gate security slash is active (`RT-06`, `RT-29`).
+    pub fn evaluate_trust_gate(
+        &self,
+        agent_id: &str,
+        role: ReputationRole,
+        proposed_hnp: bool,
+        requested_rail: SalesPaymentRail,
+        ledger: &ReputationLedger,
+    ) -> Result<TrustGateDecision, WebMcpGateError> {
+        let pid = PrincipalId::parse(agent_id)?;
+        let breakdown = ledger.compute_principal_score_breakdown(&pid);
+        match role {
+            ReputationRole::Seller => {
+                let decision =
+                    self.evaluate_seller_for_buyer(pid.as_str(), proposed_hnp, ledger)?;
+                Ok(match decision {
+                    SellerTrustDecision::AllowAutonomousHnp { score, .. } => {
+                        TrustGateDecision::Admitted {
+                            role,
+                            score,
+                            seller_decision: Some(decision),
+                            buyer_decision: None,
+                        }
+                    }
+                    SellerTrustDecision::RequireHitlApproval { score, ref reason } => {
+                        let reason_str = reason.clone();
+                        TrustGateDecision::StepUpRequired {
+                            role,
+                            score,
+                            reason: reason_str,
+                            seller_decision: Some(decision),
+                            buyer_decision: None,
+                        }
+                    }
+                    SellerTrustDecision::BlockSeller { score, reason } => {
+                        TrustGateDecision::HardBlocked {
+                            role,
+                            score,
+                            quarantined: breakdown.quarantined,
+                            reason,
+                        }
+                    }
+                })
+            }
+            ReputationRole::Buyer => {
+                let decision =
+                    self.evaluate_buyer_for_seller(pid.as_str(), requested_rail, ledger)?;
+                Ok(match decision {
+                    BuyerCreditDecision::UnlockNetTermsAndDiscounts { score, .. } => {
+                        TrustGateDecision::Admitted {
+                            role,
+                            score,
+                            seller_decision: None,
+                            buyer_decision: Some(decision),
+                        }
+                    }
+                    BuyerCreditDecision::RequireUpfrontRailOnly { score, ref reason } => {
+                        let reason_str = reason.clone();
+                        TrustGateDecision::StepUpRequired {
+                            role,
+                            score,
+                            reason: reason_str,
+                            seller_decision: None,
+                            buyer_decision: Some(decision),
+                        }
+                    }
+                    BuyerCreditDecision::BlockBuyer { score, reason } => {
+                        TrustGateDecision::HardBlocked {
+                            role,
+                            score,
+                            quarantined: breakdown.quarantined,
+                            reason,
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::effective_max_autonomous_discount_bps`] returning
+    /// [`WebMcpGateError::CanonicalIdentifierInvalid`] on non-canonical `buyer_id` (`RT-06`).
+    pub fn try_effective_max_autonomous_discount_bps(
+        &self,
+        buyer_id: &str,
+        default_max_discount_bps: u16,
+        ledger: &ReputationLedger,
+    ) -> Result<u16, WebMcpGateError> {
+        let buyer_pid = PrincipalId::parse(buyer_id)?;
+        let breakdown = ledger.compute_principal_score_breakdown(&buyer_pid);
+        if breakdown.revoked
+            || breakdown.quarantined
+            || breakdown.wash_trading_flagged
+            || breakdown.score < self.min_seller_score_for_hitl_allowed
+        {
+            return Ok(0);
+        }
+        if !breakdown.kya_tier.is_verified() {
+            return Ok(
+                default_max_discount_bps.min(self.max_autonomous_discount_for_unverified_buyer_bps)
+            );
+        }
+        Ok(default_max_discount_bps)
+    }
+
+    /// Computes the effective autonomous discount ceiling (in bps) for `buyer_id`, returning `0`
+    /// fail-closed on non-canonical IDs, revoked/quarantined/wash-flagged principals, or scores
+    /// below the allowed trust floor, and clamping `Unverified` buyers to
+    /// `max_autonomous_discount_for_unverified_buyer_bps`.
     #[must_use]
     pub fn effective_max_autonomous_discount_bps(
         &self,
@@ -1565,31 +2873,26 @@ impl ReputationTrustPolicy {
         default_max_discount_bps: u16,
         ledger: &ReputationLedger,
     ) -> u16 {
-        let breakdown = ledger.compute_score_breakdown(buyer_id);
-        if breakdown.revoked || breakdown.quarantined {
-            return 0;
-        }
-        if !breakdown.kya_tier.is_verified() {
-            return default_max_discount_bps
-                .min(self.max_autonomous_discount_for_unverified_buyer_bps);
-        }
-        default_max_discount_bps
+        self.try_effective_max_autonomous_discount_bps(buyer_id, default_max_discount_bps, ledger)
+            .unwrap_or(0)
     }
 
-    /// Fail-closed helper asserting that `agent_id` is neither revoked nor quarantined and meets
-    /// `min_required`, returning [`WebMcpGateError::ReputationInsufficient`] otherwise.
+    /// Fail-closed helper validating `agent_id` via [`PrincipalId::parse`] and asserting that
+    /// `agent_id` is not revoked, quarantined, or wash-trading flagged and meets `min_required`,
+    /// returning [`WebMcpGateError::ReputationInsufficient`] otherwise (`RT-06`, `RT-29`).
     pub fn require_minimum_reputation(
         &self,
         agent_id: &str,
         min_required: u8,
         ledger: &ReputationLedger,
     ) -> Result<ReputationScoreBreakdown, WebMcpGateError> {
-        ledger.ensure_not_revoked(agent_id)?;
-        let breakdown = ledger.compute_score_breakdown(agent_id);
+        let pid = PrincipalId::parse(agent_id)?;
+        ledger.ensure_principal_not_revoked(&pid)?;
+        let breakdown = ledger.compute_principal_score_breakdown(&pid);
         if breakdown.quarantined {
             return Err(WebMcpGateError::ReputationInsufficient {
-                agent_id: agent_id.to_string(),
-                score: breakdown.score,
+                agent_id: pid.into_inner(),
+                score: 0,
                 min_required,
                 reason: format!(
                     "agent is quarantined after {} security violation incident(s)",
@@ -1597,9 +2900,20 @@ impl ReputationTrustPolicy {
                 ),
             });
         }
+        if breakdown.wash_trading_flagged {
+            return Err(WebMcpGateError::ReputationInsufficient {
+                agent_id: pid.into_inner(),
+                score: breakdown.score,
+                min_required,
+                reason: format!(
+                    "agent is flagged for circular wash-trading ({} cycle(s))",
+                    breakdown.wash_trading_cycles.len()
+                ),
+            });
+        }
         if breakdown.score < min_required {
             return Err(WebMcpGateError::ReputationInsufficient {
-                agent_id: agent_id.to_string(),
+                agent_id: pid.into_inner(),
                 score: breakdown.score,
                 min_required,
                 reason: format!(
@@ -1615,12 +2929,16 @@ impl ReputationTrustPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attestation::{Ed25519Identity, SignedAuditReceipt};
+    use crate::attestation::{Ed25519Identity, JwsArtifactTyp, SignedAuditReceipt};
     use serde_json::json;
 
     fn derive_identity(label: &str) -> Ed25519Identity {
         let seed = [0xA7_u8; 32];
         Ed25519Identity::derive_scoped("webmcp-gate.reputation.test.v1", label, &seed)
+    }
+
+    fn make_ledger_with_gate(gate: &Ed25519Identity) -> Result<ReputationLedger, WebMcpGateError> {
+        ReputationLedger::new().with_trusted_gate_key(gate.kid(), gate.verifying_key_bytes())
     }
 
     fn make_binding(
@@ -1647,7 +2965,7 @@ mod tests {
     }
 
     fn make_settlement_receipt(
-        tx_id: &str,
+        tx_seed: &str,
         buyer_agent_id: &str,
         merchant_id: &str,
         amount_minor: u64,
@@ -1655,40 +2973,65 @@ mod tests {
         gate_signer: &Ed25519Identity,
     ) -> Result<SalesSettlementReceipt, WebMcpGateError> {
         let checkout_hash = jcs_sha256_hex(&json!({
-            "tx": tx_id,
+            "tx": tx_seed,
             "buyer": buyer_agent_id,
             "merchant": merchant_id,
             "amountMinor": amount_minor,
             "currency": currency,
         }))?;
-        let intent_hash = jcs_sha256_hex(&json!({ "intentFor": tx_id }))?;
-        let payment_hash = jcs_sha256_hex(&json!({ "paymentFor": tx_id }))?;
+        let checkout_bytes = CanonicalHex64::parse(&checkout_hash)?.to_bytes();
+        let transaction_id = base64url_encode(&checkout_bytes);
+        let intent_hash = jcs_sha256_hex(&json!({ "intentFor": tx_seed }))?;
+        let payment_hash = jcs_sha256_hex(&json!({ "paymentFor": tx_seed }))?;
+        let idempotency_key = format!("idem-{tx_seed}");
+        let merchant_origin = "https://seller.example.com".to_string();
+        let buyer_company_id = "buyer_corp".to_string();
+        let state_version = 1_u64;
+        let payment_rail = SalesPaymentRail::CardNetworkAp2;
+        let hitl_ticket_hash_sha256: Option<String> = None;
+
+        let audit_payload = json!({
+            "transactionId": transaction_id,
+            "intentHashSha256": intent_hash,
+            "checkoutHashSha256": checkout_hash,
+            "paymentHashSha256": payment_hash,
+            "hitlTicketHashSha256": hitl_ticket_hash_sha256,
+            "merchantId": merchant_id,
+            "merchantOrigin": merchant_origin,
+            "buyerAgentId": buyer_agent_id,
+            "buyerCompanyId": buyer_company_id,
+            "stateVersion": state_version,
+            "totalAmountMinor": amount_minor,
+            "currency": currency,
+            "paymentRail": payment_rail,
+            "idempotencyKey": idempotency_key,
+        });
         let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
             "invoke_gated_sales_tool",
             buyer_agent_id,
-            "https://seller.example.com",
+            &merchant_origin,
             Some("complete_checkout"),
             false,
             true,
-            &json!({ "transactionId": tx_id, "amountMinor": amount_minor }),
+            &audit_payload,
             None,
             gate_signer,
         )?;
         Ok(SalesSettlementReceipt {
-            transaction_id: tx_id.to_string(),
+            transaction_id,
             intent_hash_sha256: intent_hash,
             checkout_hash_sha256: checkout_hash,
             payment_hash_sha256: payment_hash,
-            hitl_ticket_hash_sha256: None,
+            hitl_ticket_hash_sha256,
             merchant_id: merchant_id.to_string(),
-            merchant_origin: "https://seller.example.com".to_string(),
+            merchant_origin,
             buyer_agent_id: buyer_agent_id.to_string(),
-            buyer_company_id: "buyer_corp".to_string(),
-            state_version: 1,
+            buyer_company_id,
+            state_version,
             total_amount_minor: amount_minor,
             currency: currency.to_string(),
-            payment_rail: SalesPaymentRail::CardNetworkAp2,
-            idempotency_key: format!("idem-{tx_id}"),
+            payment_rail,
+            idempotency_key,
             human_present: false,
             audit_receipt,
         })
@@ -1753,17 +3096,17 @@ mod tests {
             &seller_id,
         );
         assert_eq!(binding.binding_jcs_blake3()?.len(), 64);
-        ledger.register_agent(binding)?;
+        ledger.register_principal_binding(binding)?;
 
-        let pre = ledger.compute_score_breakdown("did:web:seller.example.com");
+        let pre = ledger.evaluate_agent_reputation("did:web:seller.example.com")?;
         assert_eq!(pre.score, 60);
         assert!(!pre.revoked);
         assert_eq!(pre.owner_epoch, 1);
 
         // Kill-switch revocation immediately zeroes score and blocks evaluation with AgentKeyRevoked.
         ledger.revoke_agent("did:web:seller.example.com", "compromised Ed25519 key")?;
-        assert!(ledger.is_revoked("did:web:seller.example.com"));
-        let post = ledger.compute_score_breakdown("did:web:seller.example.com");
+        assert!(ledger.is_revoked("did:web:seller.example.com")?);
+        let post = ledger.evaluate_agent_reputation("did:web:seller.example.com")?;
         assert_eq!(post.score, 0);
         assert!(post.revoked);
 
@@ -1786,8 +3129,8 @@ mod tests {
     #[test]
     fn receipt_backed_attestation_verifies_valid_and_rejects_tampered_self_and_duplicate()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let buyer = derive_identity("buyer-1");
         let seller = derive_identity("seller-1");
         let rogue = derive_identity("rogue-signer");
@@ -1936,14 +3279,10 @@ mod tests {
             1_700_000_101,
             &seller,
         )?;
-        ledger.record_receipt_backed_attestation(
-            valid_for_buyer,
-            &receipt,
-            &seller.verifying_key_bytes(),
-        )?;
+        ledger.record_verified_attestation(valid_for_buyer, &receipt)?;
 
-        assert_eq!(ledger.compute_score_breakdown("seller-1").score, 60);
-        assert_eq!(ledger.compute_score_breakdown("buyer-1").score, 60);
+        assert_eq!(ledger.evaluate_agent_reputation("seller-1")?.score, 60);
+        assert_eq!(ledger.evaluate_agent_reputation("buyer-1")?.score, 60);
 
         // 6. Duplicate attestation for `(tx-001, seller-1, buyer-1)` rejected even with fresh ID!
         let dup_att = make_signed_attestation(
@@ -1972,8 +3311,8 @@ mod tests {
     #[test]
     fn erc8004_owner_epoch_transfer_resets_legacy_positive_score_and_blocks_stale_epoch_attestations()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let seller_orig = derive_identity("seller-orig");
         let seller_new_owner = derive_identity("seller-new-owner");
 
@@ -2021,7 +3360,7 @@ mod tests {
             )?;
         }
 
-        let before = ledger.compute_score_breakdown("seller-erc8004");
+        let before = ledger.evaluate_agent_reputation("seller-erc8004")?;
         assert_eq!(before.owner_epoch, 1);
         assert_eq!(before.score, 80);
         assert_eq!(before.unique_counterparties, 3);
@@ -2035,7 +3374,7 @@ mod tests {
         assert_eq!(new_epoch, 2);
 
         // Legacy epoch-1 positive attestations are strictly isolated; score resets to base prior (50)!
-        let after = ledger.compute_score_breakdown("seller-erc8004");
+        let after = ledger.evaluate_agent_reputation("seller-erc8004")?;
         assert_eq!(after.owner_epoch, 2);
         assert_eq!(after.score, 50);
         assert_eq!(after.verified_receipt_count, 0);
@@ -2083,8 +3422,8 @@ mod tests {
     #[test]
     fn pairwise_sybil_dampening_imposes_hard_ceiling_for_repeat_counterparty()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let sybil_buyer = derive_identity("sybil-buyer");
         let seller = derive_identity("sybil-target-seller");
 
@@ -2131,7 +3470,7 @@ mod tests {
             )?;
         }
 
-        let bd = ledger.compute_score_breakdown("sybil-target-seller");
+        let bd = ledger.evaluate_agent_reputation("sybil-target-seller")?;
         assert_eq!(bd.verified_receipt_count, 8);
         assert_eq!(bd.unique_counterparties, 1);
         assert_eq!(bd.pairwise_damped_count, 7);
@@ -2151,7 +3490,7 @@ mod tests {
         let gate = derive_identity("gate");
 
         // --- Case A: 2-node reciprocal wash-trading loop (`A -> B` $100, `B -> A` $95) ---
-        let mut ledger_2 = ReputationLedger::new();
+        let mut ledger_2 = make_ledger_with_gate(&gate)?;
         let a_id = derive_identity("wash-a");
         let b_id = derive_identity("wash-b");
         ledger_2.register_agent(make_binding(
@@ -2197,8 +3536,8 @@ mod tests {
         )?;
         ledger_2.record_receipt_backed_attestation(att_a, &r_ba, &b_id.verifying_key_bytes())?;
 
-        let bd_a = ledger_2.compute_score_breakdown("wash-a");
-        let bd_b = ledger_2.compute_score_breakdown("wash-b");
+        let bd_a = ledger_2.evaluate_agent_reputation("wash-a")?;
+        let bd_b = ledger_2.evaluate_agent_reputation("wash-b")?;
         assert!(bd_a.wash_trading_flagged);
         assert!(bd_b.wash_trading_flagged);
         assert_eq!(
@@ -2215,7 +3554,7 @@ mod tests {
         assert_eq!(bd_a.unique_counterparties, 0);
 
         // --- Case B: Legitimate asymmetric reciprocal commerce ($100 vs $50,000) NOT flagged ---
-        let mut ledger_asym = ReputationLedger::new();
+        let mut ledger_asym = make_ledger_with_gate(&gate)?;
         ledger_asym.register_agent(make_binding(
             "wash-a",
             "a_corp",
@@ -2264,12 +3603,12 @@ mod tests {
             &r_large,
             &b_id.verifying_key_bytes(),
         )?;
-        let bd_asym = ledger_asym.compute_score_breakdown("wash-a");
+        let bd_asym = ledger_asym.evaluate_agent_reputation("wash-a")?;
         assert!(!bd_asym.wash_trading_flagged);
         assert_eq!(bd_asym.score, 60);
 
         // --- Case C: 3-node circular wash-trading ring (`A -> B -> C -> A`) ---
-        let mut ledger_3 = ReputationLedger::new();
+        let mut ledger_3 = make_ledger_with_gate(&gate)?;
         let c_id = derive_identity("wash-c");
         for (name, id) in [("ring-a", &a_id), ("ring-b", &b_id), ("ring-c", &c_id)] {
             ledger_3.register_agent(make_binding(
@@ -2302,7 +3641,7 @@ mod tests {
         }
 
         for member in ["ring-a", "ring-b", "ring-c"] {
-            let bd = ledger_3.compute_score_breakdown(member);
+            let bd = ledger_3.evaluate_agent_reputation(member)?;
             assert!(bd.wash_trading_flagged);
             assert_eq!(
                 bd.wash_trading_cycles,
@@ -2322,7 +3661,8 @@ mod tests {
     #[test]
     fn security_incident_rug_pull_slash_quarantines_and_persists_across_owner_transfer()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
+        let gate = derive_identity("gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let seller_id = derive_identity("rugpull-seller");
         let shell_owner = derive_identity("shell-owner");
         ledger.register_agent(make_binding(
@@ -2332,42 +3672,61 @@ mod tests {
             &seller_id,
         ))?;
 
-        // Immediate gate-issued rug-pull slash without needing any settled checkout!
-        ledger.record_security_incident_slash(
+        // Immediate gate-signed rug-pull slash unconditionally forces quarantined=true, score=0!
+        let slash = SignedSecuritySlash::seal_and_sign(
+            "slash-rugpull-001",
             "rugpull-seller",
+            1,
             ReputationTag::SecurityViolationRugPull,
             "blake3:deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd",
             1_700_000_999,
+            &gate,
         )?;
+        ledger.record_security_slash(&slash)?;
 
-        let bd = ledger.compute_score_breakdown("rugpull-seller");
+        let bd = ledger.evaluate_agent_reputation("rugpull-seller")?;
         assert!(bd.quarantined);
         assert_eq!(bd.security_incidents, 1);
-        assert_eq!(bd.score, 15); // 60 - 45 = 15
+        assert_eq!(bd.score, 0);
 
         let policy = ReputationTrustPolicy::default();
         assert!(matches!(
             policy.evaluate_seller_for_buyer("rugpull-seller", true, &ledger)?,
-            SellerTrustDecision::BlockSeller { score: 15, .. }
+            SellerTrustDecision::BlockSeller { score: 0, .. }
+        ));
+        assert!(matches!(
+            policy.evaluate_trust_gate(
+                "rugpull-seller",
+                ReputationRole::Seller,
+                true,
+                SalesPaymentRail::CardNetworkAp2,
+                &ledger
+            )?,
+            TrustGateDecision::HardBlocked {
+                score: 0,
+                quarantined: true,
+                ..
+            }
         ));
         assert!(matches!(
             policy.require_minimum_reputation("rugpull-seller", 50, &ledger),
-            Err(WebMcpGateError::ReputationInsufficient { score: 15, .. })
+            Err(WebMcpGateError::ReputationInsufficient { score: 0, .. })
         ));
 
-        // Bad actor attempts to launder quarantine via principal ownership transfer -> still quarantined!
+        // Bad actor attempts to launder quarantine via principal ownership transfer -> still quarantined & score 0!
         let next_epoch = ledger.transfer_principal_owner(
             "rugpull-seller",
             "new_shell_co",
             &shell_owner.verifying_key_hex(),
         )?;
         assert_eq!(next_epoch, 2);
-        let bd_after = ledger.compute_score_breakdown("rugpull-seller");
+        let bd_after = ledger.evaluate_agent_reputation("rugpull-seller")?;
         assert!(bd_after.quarantined);
         assert_eq!(bd_after.security_incidents, 1);
+        assert_eq!(bd_after.score, 0);
         assert!(matches!(
             policy.evaluate_seller_for_buyer("rugpull-seller", false, &ledger)?,
-            SellerTrustDecision::BlockSeller { .. }
+            SellerTrustDecision::BlockSeller { score: 0, .. }
         ));
         Ok(())
     }
@@ -2375,8 +3734,8 @@ mod tests {
     #[test]
     fn dynamic_commerce_policy_gates_seller_hnp_and_buyer_invoice_net_terms()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let seller = derive_identity("trusted-seller");
         let buyer_kyb = derive_identity("trusted-buyer");
         let buyer_unverified = derive_identity("unverified-buyer");
@@ -2527,8 +3886,8 @@ mod tests {
     #[test]
     fn asymmetric_sla_breach_and_dispute_lost_penalties_reduce_score_without_quarantine()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let buyer = derive_identity("dispute-buyer");
         let seller = derive_identity("dispute-seller");
 
@@ -2566,7 +3925,7 @@ mod tests {
             &buyer,
         )?;
         ledger.record_receipt_backed_attestation(att1, &r1, &buyer.verifying_key_bytes())?;
-        let bd1 = ledger.compute_score_breakdown("dispute-seller");
+        let bd1 = ledger.evaluate_agent_reputation("dispute-seller")?;
         assert_eq!(bd1.score, 50); // 65 - 15 = 50
         assert!(!bd1.quarantined);
 
@@ -2591,7 +3950,7 @@ mod tests {
             &buyer,
         )?;
         ledger.record_receipt_backed_attestation(att2, &r2, &buyer.verifying_key_bytes())?;
-        let bd2 = ledger.compute_score_breakdown("dispute-seller");
+        let bd2 = ledger.evaluate_agent_reputation("dispute-seller")?;
         assert_eq!(bd2.score, 25); // 65 - 15 - 25 = 25 (< 30 HITL floor!)
         assert!(!bd2.quarantined);
 
@@ -2683,9 +4042,15 @@ mod tests {
     fn binding_validation_key_decoding_revocation_registry_and_epoch_overflow_guards()
     -> Result<(), WebMcpGateError> {
         let valid_id = derive_identity("valid-agent");
+        let born_revoked_id = derive_identity("born-revoked-agent");
+        let max_epoch_id = derive_identity("max-epoch-agent-key");
         let valid_hex_upper = valid_id.verifying_key_hex().to_ascii_uppercase();
 
-        // Short hex, non-hex, and invalid Ed25519 curve point are all rejected.
+        // Short hex, non-hex, leading/trailing whitespace, and invalid Ed25519 curve point are all rejected.
+        assert!(matches!(
+            decode_ed25519_verifying_key_hex(&format!("{} ", valid_id.verifying_key_hex())),
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+        ));
         assert!(matches!(
             decode_ed25519_verifying_key_hex("abcd"),
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
@@ -2701,7 +4066,7 @@ mod tests {
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
 
-        // Empty agent_id and empty principal_company_id rejected by validate().
+        // Non-canonical agent_id and principal_company_id rejected by validate() with CanonicalIdentifierInvalid.
         let mut bad_agent = make_binding(
             "   ",
             "acme",
@@ -2710,13 +4075,13 @@ mod tests {
         );
         assert!(matches!(
             bad_agent.validate(),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
         bad_agent.agent_id = "agent-ok".to_string();
         bad_agent.principal_company_id = "  ".to_string();
         assert!(matches!(
             bad_agent.validate(),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
 
         // Standalone RevokedAgentRegistry edge cases.
@@ -2726,7 +4091,7 @@ mod tests {
         assert!(rev_reg.ensure_not_revoked("clean-agent").is_ok());
         assert!(matches!(
             rev_reg.revoke_agent("", "reason"),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
         assert!(matches!(
             rev_reg.revoke_agent("agent-x", "   "),
@@ -2735,14 +4100,14 @@ mod tests {
         rev_reg.revoke_agent("agent-x", "key leak")?;
         assert!(!rev_reg.is_empty());
         assert_eq!(rev_reg.len(), 1);
-        assert!(rev_reg.is_revoked("agent-x"));
-        assert_eq!(rev_reg.revocation_reason("agent-x"), Some("key leak"));
+        assert!(rev_reg.is_revoked("agent-x")?);
+        assert_eq!(rev_reg.revocation_reason("agent-x")?, Some("key leak"));
         assert!(matches!(
             rev_reg.ensure_not_revoked("agent-x"),
             Err(WebMcpGateError::AgentKeyRevoked { .. })
         ));
 
-        // Ledger registration normalization, duplicate rejection, pre-revocation, and epoch overflow.
+        // Ledger registration normalization, duplicate agent/key rejection, pre-revocation, and epoch overflow.
         let mut ledger = ReputationLedger::new();
         let mut upper_binding = make_binding(
             "upper-agent",
@@ -2752,44 +4117,64 @@ mod tests {
         );
         upper_binding.verifying_key_hex = valid_hex_upper;
         ledger.register_agent(upper_binding.clone())?;
-        let stored = ledger.get_binding("upper-agent");
+        let stored = ledger.try_get_binding("upper-agent")?;
         assert!(stored.is_some());
         if let Some(b) = stored {
             assert_eq!(b.verifying_key_hex, valid_id.verifying_key_hex());
             assert_eq!(b.verifying_key_bytes()?, valid_id.verifying_key_bytes());
         }
-        // Duplicate registration rejected.
+        // Duplicate agent_id registration rejected.
         assert!(matches!(
             ledger.register_agent(upper_binding),
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
+        // Duplicate Ed25519 verifying_key_hex under a different agent_id rejected (1:1 key uniqueness!).
+        assert!(matches!(
+            ledger.register_agent(make_binding(
+                "shared-key-alias",
+                "corp_alias",
+                KyaVerificationTier::DomainVerifiedDidWeb,
+                &valid_id,
+            )),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
 
         // Pre-revoked agent cannot register later.
+        let pre_rev_key = derive_identity("pre-rev-key");
         ledger.revoke_agent("pre-revoked", "sanctioned")?;
-        assert!(ledger.revoked_registry().is_revoked("pre-revoked"));
-        assert_eq!(ledger.revocation_reason("pre-revoked"), Some("sanctioned"));
+        assert!(ledger.revoked_registry().is_revoked("pre-revoked")?);
+        assert_eq!(ledger.revocation_reason("pre-revoked")?, Some("sanctioned"));
         assert!(matches!(
             ledger.register_agent(make_binding(
                 "pre-revoked",
                 "corp_b",
                 KyaVerificationTier::Unverified,
-                &valid_id
+                &pre_rev_key
             )),
             Err(WebMcpGateError::AgentKeyRevoked { .. })
         ));
 
-        // Registering a binding already marked `revoked: true` populates the kill switch.
+        // Registering a binding already marked `revoked: true` populates both principal & key kill switches.
         let mut already_revoked = make_binding(
             "born-revoked",
             "corp_c",
             KyaVerificationTier::Unverified,
-            &valid_id,
+            &born_revoked_id,
         );
         already_revoked.revoked = true;
         ledger.register_agent(already_revoked)?;
-        assert!(ledger.is_revoked("born-revoked"));
+        assert!(ledger.is_revoked("born-revoked")?);
+        assert!(matches!(
+            ledger.register_agent(make_binding(
+                "born-revoked-rebind",
+                "corp_d",
+                KyaVerificationTier::Unverified,
+                &born_revoked_id,
+            )),
+            Err(WebMcpGateError::AgentKeyRevoked { .. })
+        ));
 
-        // `transfer_principal_owner` rejects revoked, unregistered, empty company, bad vk, and u64::MAX overflow.
+        // `transfer_principal_owner` rejects revoked, unregistered, non-canonical company, bad vk, and u64::MAX overflow.
         let new_id = derive_identity("new-key");
         assert!(matches!(
             ledger.transfer_principal_owner("born-revoked", "co2", &new_id.verifying_key_hex()),
@@ -2801,7 +4186,7 @@ mod tests {
         ));
         assert!(matches!(
             ledger.transfer_principal_owner("upper-agent", "  ", &new_id.verifying_key_hex()),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
         assert!(matches!(
             ledger.transfer_principal_owner("upper-agent", "co2", "badhex"),
@@ -2812,7 +4197,7 @@ mod tests {
             "max-epoch-agent",
             "corp_max",
             KyaVerificationTier::DomainVerifiedDidWeb,
-            &valid_id,
+            &max_epoch_id,
         );
         max_epoch_binding.principal_owner_epoch = u64::MAX;
         ledger.register_agent(max_epoch_binding)?;
@@ -2826,8 +4211,8 @@ mod tests {
     #[test]
     fn record_attestation_and_slash_reject_every_malformed_or_violating_branch()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate-err");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let buyer = derive_identity("buyer-err");
         let seller = derive_identity("seller-err");
         let external_buyer = derive_identity("ext-buyer-err");
@@ -2899,9 +4284,9 @@ mod tests {
             Err(WebMcpGateError::AttestationError(_))
         ));
 
-        // 2. Empty required field & zero settlement amount rejected.
-        let mut empty_id = make_signed_attestation(
-            " ",
+        // 2. Whitespace/empty required field & zero settlement amount rejected.
+        let mut ws_id = make_signed_attestation(
+            "att-ws",
             "seller-err",
             ReputationRole::Seller,
             1,
@@ -2912,23 +4297,20 @@ mod tests {
             1_700_000_100,
             &buyer,
         )?;
+        ws_id.attestation_id = " ".to_string();
         assert!(matches!(
             ledger.record_receipt_backed_attestation(
-                empty_id.clone(),
+                ws_id.clone(),
                 &receipt,
                 &buyer.verifying_key_bytes()
             ),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
-        empty_id.attestation_id = "att-zero-amt".to_string();
-        empty_id.settlement_amount_minor = 0;
-        empty_id.sign_with(&buyer)?;
+        ws_id.attestation_id = "att-zero-amt".to_string();
+        ws_id.settlement_amount_minor = 0;
+        ws_id.sign_with(&buyer)?;
         assert!(matches!(
-            ledger.record_receipt_backed_attestation(
-                empty_id,
-                &receipt,
-                &buyer.verifying_key_bytes()
-            ),
+            ledger.record_receipt_backed_attestation(ws_id, &receipt, &buyer.verifying_key_bytes()),
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
 
@@ -2978,9 +4360,20 @@ mod tests {
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
 
-        // 5. Non-admitted audit receipt rejected.
+        // 5. Non-admitted audit receipt (re-signed by gate with admitted=false) rejected with UnverifiedReceiptRejected!
         let mut unadmitted = receipt.clone();
-        unadmitted.audit_receipt.admitted = false;
+        let unadmitted_payload = canonical_settlement_audit_payload(&unadmitted);
+        unadmitted.audit_receipt = SignedAuditReceipt::seal_json_and_sign(
+            "invoke_gated_sales_tool",
+            &unadmitted.buyer_agent_id,
+            &unadmitted.merchant_origin,
+            Some("complete_checkout"),
+            false,
+            false,
+            &unadmitted_payload,
+            None,
+            &gate,
+        )?;
         let att_unadmitted = make_signed_attestation(
             "att-unadmitted",
             "seller-err",
@@ -2999,7 +4392,7 @@ mod tests {
                 &unadmitted,
                 &buyer.verifying_key_bytes()
             ),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
         ));
 
         // 6. Mismatched transaction_id, mismatched currency, and wrong party for both Seller & Buyer roles.
@@ -3093,7 +4486,8 @@ mod tests {
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
 
-        // 7. Unregistered external attestor with valid key & matching receipt succeeds, and duplicate attestation_id across txs fails.
+        // 7. Unregistered external attestor is now REJECTED fail-closed (RT-05); once registered,
+        //    valid attestation succeeds and duplicate attestation_id across txs fails.
         let ext_r1 =
             make_settlement_receipt("tx-ext-1", "ext-buyer", "seller-err", 10_000, "USD", &gate)?;
         let ext_r2 =
@@ -3110,6 +4504,21 @@ mod tests {
             1_700_000_100,
             &external_buyer,
         )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                ext_att1.clone(),
+                &ext_r1,
+                &external_buyer.verifying_key_bytes(),
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        ledger.register_agent(make_binding(
+            "ext-buyer",
+            "ext_buyer_co",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &external_buyer,
+        ))?;
         ledger.record_receipt_backed_attestation(
             ext_att1,
             &ext_r1,
@@ -3138,7 +4547,8 @@ mod tests {
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
 
-        // 8. `record_security_incident_slash` error branches & unregistered agent slash.
+        // 8. Legacy unsigned `record_security_incident_slash` rejects malformed IDs/tags and fails closed,
+        //    while `record_signed_security_slash` quarantines even unregistered principals and rejects duplicates.
         assert!(matches!(
             ledger.record_security_incident_slash(
                 "",
@@ -3146,7 +4556,7 @@ mod tests {
                 "blake3:abc",
                 1_700_000_100
             ),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
         assert!(matches!(
             ledger.record_security_incident_slash(
@@ -3155,7 +4565,7 @@ mod tests {
                 "   ",
                 1_700_000_100
             ),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
         assert!(matches!(
             ledger.record_security_incident_slash(
@@ -3166,26 +4576,33 @@ mod tests {
             ),
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
-        ledger.record_security_incident_slash(
-            "unknown-attacker",
-            ReputationTag::SecurityViolationInjection,
-            "blake3:inj001",
-            1_700_000_200,
-        )?;
-        assert_eq!(ledger.security_slashes().len(), 1);
-        // Duplicate slash rejected.
         assert!(matches!(
             ledger.record_security_incident_slash(
                 "unknown-attacker",
                 ReputationTag::SecurityViolationInjection,
                 "blake3:inj001",
-                1_700_000_201
+                1_700_000_200,
             ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        let signed_unreg_slash = ledger.record_gate_signed_security_slash(
+            "slash-unreg-001",
+            "unknown-attacker",
+            ReputationTag::SecurityViolationInjection,
+            "blake3:inj001",
+            1_700_000_200,
+            &gate,
+        )?;
+        assert_eq!(ledger.security_slashes().len(), 1);
+        // Duplicate signed slash rejected.
+        assert!(matches!(
+            ledger.record_signed_security_slash(&signed_unreg_slash),
             Err(WebMcpGateError::ReputationIntegrityViolation { .. })
         ));
-        let unreg_slashed = ledger.compute_score_breakdown("unknown-attacker");
+        let unreg_slashed = ledger.evaluate_agent_reputation("unknown-attacker")?;
         assert!(unreg_slashed.quarantined);
-        assert_eq!(unreg_slashed.score, 0); // 35 - 45 clamped to 0
+        assert_eq!(unreg_slashed.score, 0);
 
         // Revoked attestor or subject cannot record attestations.
         ledger.revoke_agent("buyer-err", "compromised")?;
@@ -3215,22 +4632,22 @@ mod tests {
     #[test]
     fn scoring_handles_negative_ratings_clamping_currency_separation_and_policy_tiers()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate-pol");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let policy = ReputationTrustPolicy::default();
 
-        // Empty seller_id / buyer_id fail closed.
+        // Non-canonical whitespace seller_id / buyer_id fail closed with CanonicalIdentifierInvalid.
         assert!(matches!(
             policy.evaluate_seller_for_buyer("  ", true, &ledger),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
         assert!(matches!(
             policy.evaluate_buyer_for_seller("  ", SalesPaymentRail::CardNetworkAp2, &ledger),
-            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
         ));
 
         // Unregistered agent starts at Unverified prior 35, requires HITL / upfront rail.
-        let unreg = ledger.compute_score_breakdown("brand-new-agent");
+        let unreg = ledger.evaluate_agent_reputation("brand-new-agent")?;
         assert_eq!(unreg.score, 35);
         assert_eq!(unreg.kya_tier, KyaVerificationTier::Unverified);
         assert!(matches!(
@@ -3419,7 +4836,7 @@ mod tests {
             "single-buyer",
             "low-rating-seller",
             10_000,
-            "EUR", // Different currency than USD
+            "EUR",
             &gate,
         )?;
         let att_bad = make_signed_attestation(
@@ -3440,11 +4857,11 @@ mod tests {
             &single_buyer.verifying_key_bytes(),
         )?;
         assert_eq!(
-            ledger.compute_score_breakdown("low-rating-seller").score,
+            ledger.evaluate_agent_reputation("low-rating-seller")?.score,
             40
         );
 
-        // Quarantined buyer -> BlockBuyer & effective discount = 0.
+        // Quarantined buyer -> BlockBuyer (score = 0) & effective discount = 0.
         let bad_buyer = derive_identity("bad-buyer");
         ledger.register_agent(make_binding(
             "bad-buyer",
@@ -3452,22 +4869,24 @@ mod tests {
             KyaVerificationTier::VerifiedEnterpriseKyb,
             &bad_buyer,
         ))?;
-        ledger.record_security_incident_slash(
+        ledger.record_gate_signed_security_slash(
+            "slash-bad-buyer-1",
             "bad-buyer",
             ReputationTag::SecurityViolationInjection,
             "blake3:prompt-inj-999",
             1_700_000_500,
+            &gate,
         )?;
         assert!(matches!(
             policy.evaluate_buyer_for_seller("bad-buyer", SalesPaymentRail::UsdcX402, &ledger)?,
-            BuyerCreditDecision::BlockBuyer { score: 15, .. }
+            BuyerCreditDecision::BlockBuyer { score: 0, .. }
         ));
         assert_eq!(
             policy.effective_max_autonomous_discount_bps("bad-buyer", 1_000, &ledger),
             0
         );
 
-        // Wash-trading flagged seller & buyer get downgraded to HITL / upfront rail only!
+        // Wash-trading flagged seller & buyer get downgraded to HITL / upfront rail only & 0 discount!
         let wt_a = derive_identity("wt-pol-a");
         let wt_b = derive_identity("wt-pol-b");
         ledger.register_agent(make_binding(
@@ -3531,8 +4950,12 @@ mod tests {
             )?,
             BuyerCreditDecision::RequireUpfrontRailOnly { score: 40, .. }
         ));
+        assert_eq!(
+            policy.effective_max_autonomous_discount_bps("wt-pol-a", 1_000, &ledger),
+            0
+        );
 
-        // Non-quarantined buyer below score 30 -> BlockBuyer!
+        // Non-quarantined buyer below score 30 (35 prior - 15 SlaBreach attestation = 20) -> BlockBuyer!
         let low_buyer = derive_identity("low-buyer");
         ledger.register_agent(make_binding(
             "low-buyer",
@@ -3540,11 +4963,30 @@ mod tests {
             KyaVerificationTier::Unverified,
             &low_buyer,
         ))?;
-        ledger.record_security_incident_slash(
+        let r_sla = make_settlement_receipt(
+            "tx-low-buyer-sla",
             "low-buyer",
-            ReputationTag::SlaBreach,
-            "blake3:sla-low-1",
+            "second-seller",
+            10_000,
+            "USD",
+            &gate,
+        )?;
+        let att_sla_buyer = make_signed_attestation(
+            "att-low-buyer-sla",
+            "low-buyer",
+            ReputationRole::Buyer,
+            1,
+            "second-seller",
+            &r_sla,
+            5_000,
+            vec![ReputationTag::SlaBreach],
             1_700_000_700,
+            &second_seller,
+        )?;
+        ledger.record_receipt_backed_attestation(
+            att_sla_buyer,
+            &r_sla,
+            &second_seller.verifying_key_bytes(),
         )?;
         assert!(matches!(
             policy.evaluate_buyer_for_seller(
@@ -3566,6 +5008,12 @@ mod tests {
         for i in 1..=3_u64 {
             let bn = format!("bh-buyer-{i}");
             let bid = derive_identity(&bn);
+            ledger.register_agent(make_binding(
+                &bn,
+                &format!("bh_buyer_co_{i}"),
+                KyaVerificationTier::DomainVerifiedDidWeb,
+                &bid,
+            ))?;
             let r = make_settlement_receipt(
                 &format!("tx-bh-{i}"),
                 &bn,
@@ -3602,8 +5050,8 @@ mod tests {
         let restored: ReputationLedger = serde_json::from_str(&serialized)
             .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         assert_eq!(
-            restored.compute_score_breakdown("base-hnp-seller"),
-            ledger.compute_score_breakdown("base-hnp-seller")
+            restored.evaluate_agent_reputation("base-hnp-seller")?,
+            ledger.evaluate_agent_reputation("base-hnp-seller")?
         );
 
         let gov_default = GovernanceYamlRules::default();
@@ -3618,10 +5066,10 @@ mod tests {
     }
 
     #[test]
-    fn attestation_security_tag_quarantines_and_non_circular_or_cross_currency_trades_are_clean()
+    fn non_circular_and_cross_currency_trades_are_clean_while_counterparty_security_tags_fail_closed()
     -> Result<(), WebMcpGateError> {
-        let mut ledger = ReputationLedger::new();
         let gate = derive_identity("gate-sec");
+        let mut ledger = make_ledger_with_gate(&gate)?;
         let a = derive_identity("chain-a");
         let b = derive_identity("chain-b");
         let c = derive_identity("chain-c");
@@ -3692,36 +5140,885 @@ mod tests {
         )?;
 
         for name in ["chain-a", "chain-b", "chain-c"] {
-            let bd = ledger.compute_score_breakdown(name);
+            let bd = ledger.evaluate_agent_reputation(name)?;
             assert!(!bd.wash_trading_flagged);
             assert!(bd.wash_trading_cycles.is_empty());
             assert_eq!(bd.score, 60);
         }
 
-        // Receipt-backed attestation carrying `SecurityViolationInjection` immediately quarantines
-        // even if `rating_bps` was high (cannot award positive points alongside a negative tag!).
+        // RT-29: Counterparty attestation attempting to attach `SecurityViolationInjection` is REJECTED fail-closed!
         let r_inj = make_settlement_receipt("tx-inj", "chain-a", "chain-c", 5_000, "USD", &gate)?;
-        ledger.record_receipt_backed_attestation(
-            make_signed_attestation(
-                "att-inj",
-                "chain-c",
+        let rival_quarantine_att = make_signed_attestation(
+            "att-inj",
+            "chain-c",
+            ReputationRole::Seller,
+            1,
+            "chain-a",
+            &r_inj,
+            10_000,
+            vec![ReputationTag::SecurityViolationInjection],
+            1_700_000_200,
+            &a,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                rival_quarantine_att,
+                &r_inj,
+                &a.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+        let bd_c = ledger.evaluate_agent_reputation("chain-c")?;
+        assert!(!bd_c.quarantined);
+        assert_eq!(bd_c.score, 60);
+        Ok(())
+    }
+
+    // ========================================================================
+    // v0.4.0 Wave 1 Negative-Path Security Regression Tests (RT-05, RT-06, RT-29)
+    // ========================================================================
+
+    #[test]
+    fn rt05_rejects_empty_gate_keys_forged_unsigned_receipt_tampered_payload_and_simulation_typ()
+    -> Result<(), WebMcpGateError> {
+        let trusted_gate = derive_identity("trusted-gate");
+        let rogue_gate = derive_identity("rogue-gate");
+        let buyer = derive_identity("rt05-buyer");
+        let seller = derive_identity("rt05-seller");
+
+        let valid_receipt = make_settlement_receipt(
+            "rt05-tx-1",
+            "rt05-buyer",
+            "rt05-seller",
+            25_000,
+            "USD",
+            &trusted_gate,
+        )?;
+        let valid_att = make_signed_attestation(
+            "rt05-att-1",
+            "rt05-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-buyer",
+            &valid_receipt,
+            10_000,
+            vec![ReputationTag::FulfillmentOnTime],
+            1_700_100_000,
+            &buyer,
+        )?;
+
+        // (a) Ledger with empty `trusted_gate_verifying_keys` MUST fail closed.
+        let mut unconfigured_ledger = ReputationLedger::new();
+        unconfigured_ledger.register_agent(make_binding(
+            "rt05-buyer",
+            "rt05_buyer_co",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &buyer,
+        ))?;
+        unconfigured_ledger.register_agent(make_binding(
+            "rt05-seller",
+            "rt05_seller_co",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &seller,
+        ))?;
+        assert!(matches!(
+            unconfigured_ledger.record_receipt_backed_attestation(
+                valid_att.clone(),
+                &valid_receipt,
+                &buyer.verifying_key_bytes(),
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        let mut ledger = unconfigured_ledger
+            .with_trusted_gate_key(trusted_gate.kid(), trusted_gate.verifying_key_bytes())?;
+        // Conflicting gate key re-registration for the same `kid` MUST fail closed.
+        assert!(matches!(
+            ledger.register_trusted_gate_key(trusted_gate.kid(), rogue_gate.verifying_key_bytes()),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        // (b) Receipt signed by an untrusted rogue gate key (`signer_kid` unknown) -> UnverifiedReceiptRejected.
+        let rogue_receipt = make_settlement_receipt(
+            "rt05-tx-rogue",
+            "rt05-buyer",
+            "rt05-seller",
+            25_000,
+            "USD",
+            &rogue_gate,
+        )?;
+        let rogue_att = make_signed_attestation(
+            "rt05-att-rogue",
+            "rt05-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-buyer",
+            &rogue_receipt,
+            10_000,
+            vec![],
+            1_700_100_001,
+            &buyer,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                rogue_att,
+                &rogue_receipt,
+                &buyer.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        // (c) Forged unsigned receipt (`admitted: true`, empty detached JWS) -> rejected!
+        let mut unsigned_receipt = valid_receipt.clone();
+        unsigned_receipt.audit_receipt.ed25519_detached_jws.clear();
+        assert!(
+            ledger
+                .record_receipt_backed_attestation(
+                    valid_att.clone(),
+                    &unsigned_receipt,
+                    &buyer.verifying_key_bytes()
+                )
+                .is_err()
+        );
+
+        // (d) Sandbox `WebMcpSimulationReceipt` JOSE `typ` signed by the real trusted gate key -> JwsTypMismatch!
+        let mut sim_receipt = valid_receipt.clone();
+        let sim_payload = canonical_settlement_audit_payload(&sim_receipt);
+        sim_receipt.audit_receipt = SignedAuditReceipt::seal_json_and_sign_typed(
+            0,
+            1_700_100_000,
+            "invoke_gated_sales_tool",
+            "rt05-buyer",
+            &sim_receipt.merchant_origin,
+            Some("complete_checkout"),
+            false,
+            true,
+            &sim_payload,
+            None,
+            JwsArtifactTyp::WebMcpSimulationReceipt,
+            &trusted_gate,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                valid_att.clone(),
+                &sim_receipt,
+                &buyer.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::JwsTypMismatch { .. })
+        ));
+
+        // (e) Wrong audit receipt `operation` (even when signed by trusted gate) -> UnverifiedReceiptRejected!
+        let mut wrong_op_receipt = valid_receipt.clone();
+        wrong_op_receipt.audit_receipt = SignedAuditReceipt::seal_json_and_sign(
+            "historical_ap2_settlement",
+            "rt05-buyer",
+            &wrong_op_receipt.merchant_origin,
+            Some("complete_checkout"),
+            false,
+            true,
+            &sim_payload,
+            None,
+            &trusted_gate,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                valid_att,
+                &wrong_op_receipt,
+                &buyer.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        // (f) Mutated receipt field (`total_amount_minor` inflated after gate sealed `audit_receipt`) -> UnverifiedReceiptRejected!
+        let mut tampered_amount_receipt = valid_receipt.clone();
+        tampered_amount_receipt.total_amount_minor = 999_999;
+        let tampered_amount_att = make_signed_attestation(
+            "rt05-att-tampered-amt",
+            "rt05-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-buyer",
+            &tampered_amount_receipt,
+            10_000,
+            vec![],
+            1_700_100_002,
+            &buyer,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                tampered_amount_att,
+                &tampered_amount_receipt,
+                &buyer.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        // (g) Non-canonical `transaction_id != BASE64URL(checkout_hash)` (even if re-signed by gate!) -> UnverifiedReceiptRejected!
+        let mut fake_txid_receipt = valid_receipt;
+        fake_txid_receipt.transaction_id = "forged-tx-id-not-base64url-checkout-hash".to_string();
+        let fake_txid_payload = canonical_settlement_audit_payload(&fake_txid_receipt);
+        fake_txid_receipt.audit_receipt = SignedAuditReceipt::seal_json_and_sign(
+            "invoke_gated_sales_tool",
+            "rt05-buyer",
+            &fake_txid_receipt.merchant_origin,
+            Some("complete_checkout"),
+            false,
+            true,
+            &fake_txid_payload,
+            None,
+            &trusted_gate,
+        )?;
+        let fake_txid_att = make_signed_attestation(
+            "rt05-att-fake-txid",
+            "rt05-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-buyer",
+            &fake_txid_receipt,
+            10_000,
+            vec![],
+            1_700_100_003,
+            &buyer,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                fake_txid_att,
+                &fake_txid_receipt,
+                &buyer.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+        assert!(ledger.attestations().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rt05_rejects_unregistered_sockpuppet_attestor_same_company_self_dealing_and_wrong_jws_typ()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt05-gate-2");
+        let mut ledger = make_ledger_with_gate(&gate)?;
+        let seller = derive_identity("rt05-target-seller");
+        let sockpuppet = derive_identity("rt05-sockpuppet");
+        let sister_agent = derive_identity("rt05-sister-agent");
+
+        ledger.register_agent(make_binding(
+            "rt05-target-seller",
+            "shared_holding_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &seller,
+        ))?;
+
+        // 1. Unregistered sockpuppet attestor MUST fail closed with UnverifiedReceiptRejected.
+        let sock_receipt = make_settlement_receipt(
+            "rt05-sock-tx",
+            "rt05-sockpuppet",
+            "rt05-target-seller",
+            10_000,
+            "USD",
+            &gate,
+        )?;
+        let sock_att = make_signed_attestation(
+            "rt05-sock-att",
+            "rt05-target-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-sockpuppet",
+            &sock_receipt,
+            10_000,
+            vec![ReputationTag::FulfillmentOnTime],
+            1_700_100_100,
+            &sockpuppet,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                sock_att,
+                &sock_receipt,
+                &sockpuppet.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        // 2. Registered attestor belonging to the SAME `CompanyId` (`shared_holding_co`) MUST fail closed!
+        ledger.register_agent(make_binding(
+            "rt05-sister-agent",
+            "shared_holding_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &sister_agent,
+        ))?;
+        let self_deal_receipt = make_settlement_receipt(
+            "rt05-selfdeal-tx",
+            "rt05-sister-agent",
+            "rt05-target-seller",
+            10_000,
+            "USD",
+            &gate,
+        )?;
+        let self_deal_att = make_signed_attestation(
+            "rt05-selfdeal-att",
+            "rt05-target-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-sister-agent",
+            &self_deal_receipt,
+            10_000,
+            vec![ReputationTag::FulfillmentOnTime],
+            1_700_100_101,
+            &sister_agent,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                self_deal_att,
+                &self_deal_receipt,
+                &sister_agent.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        // 3. Attestation signed with wrong JOSE `typ` (`Ap2IntentMandate` instead of `Erc8004ReputationAttestation`) -> JwsTypMismatch!
+        ledger.register_agent(make_binding(
+            "rt05-sockpuppet",
+            "independent_buyer_co",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &sockpuppet,
+        ))?;
+        let mut wrong_typ_att = make_signed_attestation(
+            "rt05-wrong-typ-att",
+            "rt05-target-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-sockpuppet",
+            &sock_receipt,
+            10_000,
+            vec![],
+            1_700_100_102,
+            &sockpuppet,
+        )?;
+        wrong_typ_att.attestor_detached_jws = sockpuppet.sign_detached_jws_typed(
+            &wrong_typ_att.unsigned_claims(),
+            JwsArtifactTyp::Ap2IntentMandate,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                wrong_typ_att,
+                &sock_receipt,
+                &sockpuppet.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::JwsTypMismatch { .. })
+        ));
+
+        // 4. Quarantined attestor is barred from submitting attestations (`SecurityQuarantineActive`).
+        ledger.record_gate_signed_security_slash(
+            "slash-sockpuppet-1",
+            "rt05-sockpuppet",
+            ReputationTag::SecurityViolationInjection,
+            "blake3:sockpuppet-injection",
+            1_700_100_103,
+            &gate,
+        )?;
+        let quarantined_att = make_signed_attestation(
+            "rt05-quarantined-attestor",
+            "rt05-target-seller",
+            ReputationRole::Seller,
+            1,
+            "rt05-sockpuppet",
+            &sock_receipt,
+            10_000,
+            vec![],
+            1_700_100_104,
+            &sockpuppet,
+        )?;
+        assert!(matches!(
+            ledger.record_receipt_backed_attestation(
+                quarantined_att,
+                &sock_receipt,
+                &sockpuppet.verifying_key_bytes()
+            ),
+            Err(WebMcpGateError::SecurityQuarantineActive { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rt06_rejects_whitespace_uppercase_unicode_and_noncanonical_currency_on_all_rw_and_deserialization_paths()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt06-gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
+        let policy = ReputationTrustPolicy::default();
+        let bad_seller_key = derive_identity("bad-seller");
+        let new_key = derive_identity("rt06-new-key");
+
+        ledger.register_agent(make_binding(
+            "bad-seller",
+            "bad_corp",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &bad_seller_key,
+        ))?;
+        ledger.record_gate_signed_security_slash(
+            "rt06-slash-1",
+            "bad-seller",
+            ReputationTag::SecurityViolationRugPull,
+            "blake3:rt06-rugpull-evidence",
+            1_700_200_000,
+            &gate,
+        )?;
+
+        // Canonical lookup sees quarantined=true, score=0, BlockSeller / HardBlocked.
+        assert_eq!(ledger.evaluate_agent_reputation("bad-seller")?.score, 0);
+        assert!(matches!(
+            policy.evaluate_seller_for_buyer("bad-seller", true, &ledger)?,
+            SellerTrustDecision::BlockSeller { score: 0, .. }
+        ));
+
+        // Every non-canonical evasion alias ("bad-seller ", " bad-seller", "Bad-Seller", invisible ZWSP, "")
+        // MUST fail closed with CanonicalIdentifierInvalid across EVERY read and write API!
+        for alias in [
+            "bad-seller ",
+            " bad-seller",
+            "Bad-Seller",
+            "bad-seller\u{200B}",
+            "",
+        ] {
+            let alias_key = derive_identity(&format!("k-{alias}"));
+            assert!(matches!(
+                ledger.register_principal_binding(make_binding(
+                    alias,
+                    "valid_co",
+                    KyaVerificationTier::Unverified,
+                    &alias_key,
+                )),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.register_principal_binding(make_binding(
+                    "valid-agent",
+                    alias,
+                    KyaVerificationTier::Unverified,
+                    &alias_key,
+                )),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.transfer_principal_owner(alias, "valid_co", &new_key.verifying_key_hex()),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.transfer_principal_owner("bad-seller", alias, &new_key.verifying_key_hex()),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.revoke_agent(alias, "evasion attempt"),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.is_revoked(alias),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.revocation_reason(alias),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.ensure_not_revoked(alias),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.try_get_binding(alias),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(ledger.get_binding(alias).is_none());
+            assert!(matches!(
+                SignedSecuritySlash::seal_and_sign(
+                    "slash-alias",
+                    alias,
+                    1,
+                    ReputationTag::SecurityViolationRugPull,
+                    "blake3:ev",
+                    1_700_200_001,
+                    &gate,
+                ),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.evaluate_agent_reputation(alias),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                policy.evaluate_seller_for_buyer(alias, true, &ledger),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                policy.evaluate_buyer_for_seller(alias, SalesPaymentRail::CardNetworkAp2, &ledger),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                policy.evaluate_trust_gate(
+                    alias,
+                    ReputationRole::Seller,
+                    true,
+                    SalesPaymentRail::CardNetworkAp2,
+                    &ledger
+                ),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                policy.require_minimum_reputation(alias, 1, &ledger),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                policy.try_effective_max_autonomous_discount_bps(alias, 1_000, &ledger),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            // Legacy non-Result shims also fail closed to score=0 / quarantined=true / discount=0!
+            let legacy_bd = ledger.compute_score_breakdown(alias);
+            assert_eq!(legacy_bd.score, 0);
+            assert!(legacy_bd.quarantined);
+            assert!(legacy_bd.revoked);
+            assert_eq!(
+                policy.effective_max_autonomous_discount_bps(alias, 1_000, &ledger),
+                0
+            );
+        }
+
+        // Non-canonical currencies ("usd", "USD ", "BTC") fail closed with CanonicalIdentifierInvalid!
+        let buyer_key = derive_identity("rt06-buyer");
+        let clean_seller_key = derive_identity("rt06-clean-seller");
+        ledger.register_agent(make_binding(
+            "rt06-buyer",
+            "rt06_buyer_co",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &buyer_key,
+        ))?;
+        ledger.register_agent(make_binding(
+            "rt06-clean-seller",
+            "rt06_seller_co",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &clean_seller_key,
+        ))?;
+        for bad_curr in ["usd", "USD ", "BTC", ""] {
+            let rec = make_settlement_receipt(
+                "rt06-curr-tx",
+                "rt06-buyer",
+                "rt06-clean-seller",
+                10_000,
+                bad_curr,
+                &gate,
+            )?;
+            let mut att = ReputationAttestation {
+                attestation_id: "rt06-curr-att".to_string(),
+                subject_agent_id: "rt06-clean-seller".to_string(),
+                subject_role: ReputationRole::Seller,
+                subject_owner_epoch: 1,
+                attestor_agent_id: "rt06-buyer".to_string(),
+                transaction_id: rec.transaction_id.clone(),
+                receipt_checkout_hash_sha256: rec.checkout_hash_sha256.clone(),
+                settlement_amount_minor: 10_000,
+                currency: bad_curr.to_string(),
+                rating_bps: 10_000,
+                tags: vec![],
+                issued_at_unix: 1_700_200_100,
+                attestor_kid: buyer_key.kid().to_string(),
+                attestor_detached_jws: String::new(),
+            };
+            assert!(matches!(
+                att.sign_with(&buyer_key),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+            assert!(matches!(
+                ledger.record_receipt_backed_attestation(
+                    att,
+                    &rec,
+                    &buyer_key.verifying_key_bytes()
+                ),
+                Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+            ));
+        }
+
+        // Snapshot deserialization MUST also reject trailing-space agent IDs and tampered unsigned slashes!
+        let snapshot_json = serde_json::to_string(&ledger)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let tampered_whitespace_snapshot =
+            snapshot_json.replace("\"bad-seller\"", "\"bad-seller \"");
+        assert!(serde_json::from_str::<ReputationLedger>(&tampered_whitespace_snapshot).is_err());
+
+        let tampered_uppercase_snapshot = snapshot_json.replace("\"bad-seller\"", "\"Bad-Seller\"");
+        assert!(serde_json::from_str::<ReputationLedger>(&tampered_uppercase_snapshot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rt29_blocks_rival_1cent_quarantine_dos_dedups_tags_and_enforces_signed_gate_slash()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt29-gate");
+        let rogue_gate = derive_identity("rt29-rogue-gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
+        let rival_buyer = derive_identity("rival-buyer");
+        let honest_seller = derive_identity("honest-seller");
+
+        ledger.register_agent(make_binding(
+            "rival-buyer",
+            "rival_llc",
+            KyaVerificationTier::DomainVerifiedDidWeb,
+            &rival_buyer,
+        ))?;
+        ledger.register_agent(make_binding(
+            "honest-seller",
+            "honest_inc",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &honest_seller,
+        ))?;
+
+        // 1. Rival executes a $0.01 (`amount_minor = 1`) settlement and attaches `SecurityViolationRugPull` /
+        //    `SecurityViolationInjection` -> REJECTED fail-closed; honest seller stays unquarantined!
+        for (idx, q_tag) in [
+            ReputationTag::SecurityViolationRugPull,
+            ReputationTag::SecurityViolationInjection,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r_cent = make_settlement_receipt(
+                &format!("rt29-1cent-{idx}"),
+                "rival-buyer",
+                "honest-seller",
+                1,
+                "USD",
+                &gate,
+            )?;
+            let malicious_att = make_signed_attestation(
+                &format!("rt29-rival-q-{idx}"),
+                "honest-seller",
                 ReputationRole::Seller,
                 1,
-                "chain-a",
-                &r_inj,
-                10_000,
-                vec![ReputationTag::SecurityViolationInjection],
-                1_700_000_200,
-                &a,
-            )?,
-            &r_inj,
-            &a.verifying_key_bytes(),
+                "rival-buyer",
+                &r_cent,
+                0,
+                vec![q_tag],
+                1_700_300_000 + idx as u64,
+                &rival_buyer,
+            )?;
+            assert!(matches!(
+                ledger.record_receipt_backed_attestation(
+                    malicious_att,
+                    &r_cent,
+                    &rival_buyer.verifying_key_bytes()
+                ),
+                Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+            ));
+        }
+        let clean_bd = ledger.evaluate_agent_reputation("honest-seller")?;
+        assert!(!clean_bd.quarantined);
+        assert_eq!(clean_bd.score, 60);
+
+        // 2. Duplicate tags in `Vec` (`vec![DisputeLost; 10]`) are deduplicated into a `BTreeSet` before scoring:
+        //    deducts -25 ONCE (60 - 25 = 35), NOT -250 (0)!
+        let r_dup_tags = make_settlement_receipt(
+            "rt29-dup-tags-tx",
+            "rival-buyer",
+            "honest-seller",
+            10_000,
+            "USD",
+            &gate,
         )?;
-        let bd_c = ledger.compute_score_breakdown("chain-c");
-        assert!(bd_c.quarantined);
-        assert_eq!(bd_c.security_incidents, 1);
-        // 50 prior + 10 (from chain-b) + 0 (blocked positive on negative-tag att) - 45 = 15.
-        assert_eq!(bd_c.score, 15);
+        let dup_tags_att = make_signed_attestation(
+            "rt29-dup-tags-att",
+            "honest-seller",
+            ReputationRole::Seller,
+            1,
+            "rival-buyer",
+            &r_dup_tags,
+            5_000,
+            vec![ReputationTag::DisputeLost; 10],
+            1_700_300_050,
+            &rival_buyer,
+        )?;
+        ledger.record_receipt_backed_attestation(
+            dup_tags_att,
+            &r_dup_tags,
+            &rival_buyer.verifying_key_bytes(),
+        )?;
+        let dedup_bd = ledger.evaluate_agent_reputation("honest-seller")?;
+        assert!(!dedup_bd.quarantined);
+        assert_eq!(dedup_bd.score, 35); // 60 - 25 = 35 (NOT 0!)
+
+        // 3. Untrusted-gate `SignedSecuritySlash`, wrong-`typ` JWS, and non-quarantine `SlaBreach` slash all fail closed!
+        assert!(matches!(
+            SignedSecuritySlash::seal_and_sign(
+                "slash-non-quarantine",
+                "honest-seller",
+                1,
+                ReputationTag::SlaBreach,
+                "blake3:not-a-quarantine-tag",
+                1_700_300_100,
+                &gate,
+            ),
+            Err(WebMcpGateError::ReputationIntegrityViolation { .. })
+        ));
+
+        let rogue_slash = SignedSecuritySlash::seal_and_sign(
+            "slash-rogue-gate",
+            "honest-seller",
+            1,
+            ReputationTag::SecurityViolationRugPull,
+            "blake3:rogue-slash",
+            1_700_300_101,
+            &rogue_gate,
+        )?;
+        assert!(matches!(
+            ledger.record_security_slash(&rogue_slash),
+            Err(WebMcpGateError::UnverifiedReceiptRejected(_))
+        ));
+
+        let mut wrong_typ_slash = SignedSecuritySlash::seal_and_sign(
+            "slash-wrong-typ",
+            "honest-seller",
+            1,
+            ReputationTag::SecurityViolationRugPull,
+            "blake3:wrong-typ-slash",
+            1_700_300_102,
+            &gate,
+        )?;
+        wrong_typ_slash.gate_detached_jws = gate.sign_detached_jws_typed(
+            &wrong_typ_slash.unsigned_claims(),
+            JwsArtifactTyp::WebMcpAuditReceipt,
+        )?;
+        assert!(matches!(
+            ledger.record_signed_security_slash(&wrong_typ_slash),
+            Err(WebMcpGateError::JwsTypMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rt29_kills_reputation_armor_and_enforces_unconditional_gate_slash_zero_dominance()
+    -> Result<(), WebMcpGateError> {
+        let gate = derive_identity("rt29-armor-gate");
+        let mut ledger = make_ledger_with_gate(&gate)?;
+        let policy = ReputationTrustPolicy::default();
+        let armored_seller = derive_identity("armored-seller");
+
+        ledger.register_agent(make_binding(
+            "armored-seller",
+            "armored_seller_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb, // base_prior = 60
+            &armored_seller,
+        ))?;
+
+        // Farm 20 distinct verified buyer companies (+200 raw positive points; under v0.3.0 raw_pre = 260!).
+        for idx in 1..=20_u64 {
+            let b_name = format!("armor-buyer-{idx}");
+            let b_co = format!("armor_buyer_co_{idx}");
+            let b_key = derive_identity(&b_name);
+            ledger.register_agent(make_binding(
+                &b_name,
+                &b_co,
+                KyaVerificationTier::DomainVerifiedDidWeb,
+                &b_key,
+            ))?;
+            let r = make_settlement_receipt(
+                &format!("rt29-armor-tx-{idx}"),
+                &b_name,
+                "armored-seller",
+                50_000,
+                "USD",
+                &gate,
+            )?;
+            let att = make_signed_attestation(
+                &format!("rt29-armor-att-{idx}"),
+                "armored-seller",
+                ReputationRole::Seller,
+                1,
+                &b_name,
+                &r,
+                10_000,
+                vec![ReputationTag::FulfillmentOnTime],
+                1_700_400_000 + idx,
+                &b_key,
+            )?;
+            ledger.record_receipt_backed_attestation(att, &r, &b_key.verifying_key_bytes())?;
+        }
+
+        assert_eq!(
+            ledger.evaluate_agent_reputation("armored-seller")?.score,
+            100
+        );
+        assert!(matches!(
+            policy.evaluate_seller_for_buyer("armored-seller", true, &ledger)?,
+            SellerTrustDecision::AllowAutonomousHnp { score: 100, .. }
+        ));
+
+        // 1. Single lost dispute (`DisputeLost` = -25) MUST deduct from capped `100` -> `75` (< 80 HNP floor!),
+        //    proving +200 raw positive points CANNOT armor the seller at 100!
+        let dispute_buyer = derive_identity("dispute-victim-buyer");
+        ledger.register_agent(make_binding(
+            "dispute-victim-buyer",
+            "dispute_victim_co",
+            KyaVerificationTier::VerifiedEnterpriseKyb,
+            &dispute_buyer,
+        ))?;
+        let r_dispute = make_settlement_receipt(
+            "rt29-armor-dispute-tx",
+            "dispute-victim-buyer",
+            "armored-seller",
+            50_000,
+            "USD",
+            &gate,
+        )?;
+        let dispute_att = make_signed_attestation(
+            "rt29-armor-dispute-att",
+            "armored-seller",
+            ReputationRole::Seller,
+            1,
+            "dispute-victim-buyer",
+            &r_dispute,
+            5_000,
+            vec![ReputationTag::DisputeLost],
+            1_700_400_500,
+            &dispute_buyer,
+        )?;
+        ledger.record_receipt_backed_attestation(
+            dispute_att,
+            &r_dispute,
+            &dispute_buyer.verifying_key_bytes(),
+        )?;
+
+        let post_dispute = ledger.evaluate_agent_reputation("armored-seller")?;
+        assert_eq!(post_dispute.score, 75);
+        assert!(matches!(
+            policy.evaluate_seller_for_buyer("armored-seller", true, &ledger)?,
+            SellerTrustDecision::RequireHitlApproval { score: 75, .. }
+        ));
+
+        // 2. Single gate-signed `SignedSecuritySlash` unconditionally forces `quarantined = true`, `score = 0`,
+        //    and `TrustGateDecision::HardBlocked` regardless of prior +200 positive points!
+        let gate_slash = SignedSecuritySlash::seal_and_sign(
+            "rt29-armor-kill-slash",
+            "armored-seller",
+            1,
+            ReputationTag::SecurityViolationRugPull,
+            "blake3:armored-rugpull-caught",
+            1_700_400_600,
+            &gate,
+        )?;
+        ledger.record_security_slash(gate_slash)?;
+
+        let post_slash = ledger.evaluate_agent_reputation("armored-seller")?;
+        assert!(post_slash.quarantined);
+        assert_eq!(post_slash.score, 0);
+        assert!(matches!(
+            policy.evaluate_trust_gate(
+                "armored-seller",
+                ReputationRole::Seller,
+                true,
+                SalesPaymentRail::CardNetworkAp2,
+                &ledger
+            )?,
+            TrustGateDecision::HardBlocked {
+                role: ReputationRole::Seller,
+                score: 0,
+                quarantined: true,
+                ..
+            }
+        ));
         Ok(())
     }
 }
