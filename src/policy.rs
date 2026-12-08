@@ -1,20 +1,22 @@
 //! Zero-trust policy contracts, 3-tier A2A sales safety classification, and progressive-disclosure
 //! rug-pull tool pinning for Chrome 149–162 `document.modelContext` (WebMCP).
 //!
-//! # Architectural Rationale & Decision Record (`v0.2.0`)
+//! # Architectural Rationale & Decision Record (`v0.2.0` -> `v0.4.0`)
 //! - **Backward-Compatible Projection Upgrade:** [`ProjectedWebMcpTool`] and
 //!   [`WebMcpToolAnnotations`] retain `#[serde(deny_unknown_fields)]` while adding `#[serde(default)]`
 //!   fields for Chrome 149–162 / native CDP `WebMCP` metadata (`title`, `tool_id`, `frame_id`,
 //!   `source_kind`, `autosubmit`, `schema_jcs_blake3`) so `v0.1.0` payloads continue to deserialize.
-//! - **3-Tier A2A Sales Safety Classification ([`SalesToolSafetyTier`]):** Replaces a purely binary
-//!   read-only lock with skeptical verb + source-kind classification (`ReadOnlyDiscovery`,
-//!   `HumanStagedFormOrCartDraft`, `ConsequentialMandateGated`), defeating malicious pages that
-//!   set `readOnlyHint: true` or omit `consequentialHint` on checkout/payment mutations while
-//!   recognizing native HITL declarative `<form>` surfaces that omit `toolautosubmit`.
-//! - **Progressive Disclosure & Rug-Pull Pinning ([`PinnedToolRegistry`]):** Implements Anthropic's
-//!   `code-execution-with-mcp` 3-level progressive search (`NamesOnly`, `Summary`, `Full`) to cut
-//!   upfront schema token bloat while pinning each tool's RFC 8785 JCS + BLAKE3 digest to block
-//!   CVE-2025-54136 mid-session TOCTOU schema/annotation mutations (`ToolRugPullDetected`).
+//! - **Verified Kernel Safety-Tier Parity (`RT-13`):** [`classify_tool_safety_tier`] and
+//!   [`WebMcpGatePolicy::validate_tool_invocation_allowed`] delegate identifier tokenization to
+//!   [`crate::verified_kernel::tokenize_tool_identifier`] (splitting camelCase `completeCheckout`,
+//!   PascalCase `ACHWireTransfer`, digit boundaries, and inflection stems) and unconditionally
+//!   treat [`WebMcpToolSourceKind::Imperative`] as `is_human_staged_form_without_autosubmit == false`
+//!   regardless of `annotations.autosubmit`.
+//! - **Strict CDP Path Grammar & Complete-Mediation Witness Admission (`RT-08`, `RT-10`):**
+//!   [`WebMcpGatePolicy::validate_cdp_endpoint`] rejects CR, LF, whitespace, ASCII control bytes,
+//!   `?`, `#`, `\`, `%`, empty segments, and `..` traversal in `/devtools/...` paths, while
+//!   [`WebMcpGatePolicy::admit_live_tool_invocation`] re-verifies live browser descriptors and
+//!   mints unforgeable [`AdmittedToolInvocation`] capability witnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +24,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_blake3_hex;
+use crate::types::{CanonicalCallerId, CanonicalHex64, CanonicalOrigin};
+use crate::verified_kernel::{
+    self, KernelSafetyTier, KernelToolSourceKind, ToolInvocationDecisionInput,
+    capabilities::AdmittedToolInvocation,
+};
 
 /// Standard host ports permanently reserved for external production workloads.
 pub const FORBIDDEN_STANDARD_PORTS: &[u16] = &[3000, 5432, 7474, 7687, 8080];
@@ -188,13 +195,119 @@ pub enum SalesToolSafetyTier {
     ConsequentialMandateGated,
 }
 
-fn name_contains_verb_from(name: &str, verbs: &[&str]) -> bool {
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .any(|token| {
-            let lower = token.to_ascii_lowercase();
-            verbs.contains(&lower.as_str())
-        })
+/// Maps [`WebMcpToolSourceKind`] into the pure verified-kernel [`KernelToolSourceKind`] (`RT-13`).
+#[must_use]
+pub const fn to_kernel_source_kind(source_kind: &WebMcpToolSourceKind) -> KernelToolSourceKind {
+    match source_kind {
+        WebMcpToolSourceKind::Imperative => KernelToolSourceKind::Imperative,
+        WebMcpToolSourceKind::DeclarativeForm { autosubmit, .. } => {
+            KernelToolSourceKind::DeclarativeForm {
+                autosubmit: *autosubmit,
+                browser_attested: true,
+            }
+        }
+    }
+}
+
+fn token_matches_verb_or_stem(token: &str, verbs: &[&str]) -> bool {
+    if verbs.contains(&token) {
+        return true;
+    }
+
+    if let Some(stem) = token.strip_suffix('s')
+        && stem.len() >= 3
+        && verbs.contains(&stem)
+    {
+        return true;
+    }
+    if let Some(stem) = token.strip_suffix("es")
+        && stem.len() >= 3
+        && verbs.contains(&stem)
+    {
+        return true;
+    }
+
+    if let Some(stem) = token.strip_suffix("ed")
+        && stem.len() >= 2
+    {
+        if verbs.contains(&stem) {
+            return true;
+        }
+        let with_e = format!("{stem}e");
+        if verbs.contains(&with_e.as_str()) {
+            return true;
+        }
+        let sb = stem.as_bytes();
+        if sb.len() >= 3
+            && sb[sb.len() - 1] == sb[sb.len() - 2]
+            && verbs.contains(&&stem[..sb.len() - 1])
+        {
+            return true;
+        }
+    }
+
+    if let Some(stem) = token.strip_suffix("ing")
+        && stem.len() >= 2
+    {
+        if verbs.contains(&stem) {
+            return true;
+        }
+        let with_e = format!("{stem}e");
+        if verbs.contains(&with_e.as_str()) {
+            return true;
+        }
+        let sb = stem.as_bytes();
+        if sb.len() >= 3
+            && sb[sb.len() - 1] == sb[sb.len() - 2]
+            && verbs.contains(&&stem[..sb.len() - 1])
+        {
+            return true;
+        }
+    }
+
+    if let Some(stem) = token.strip_suffix("ion")
+        && stem.len() >= 3
+    {
+        if verbs.contains(&stem) {
+            return true;
+        }
+        let with_e = format!("{stem}e");
+        if verbs.contains(&with_e.as_str()) {
+            return true;
+        }
+    }
+    if let Some(stem) = token.strip_suffix("ation")
+        && stem.len() >= 3
+    {
+        if verbs.contains(&stem) {
+            return true;
+        }
+        let with_e = format!("{stem}e");
+        if verbs.contains(&with_e.as_str()) {
+            return true;
+        }
+        let sb = stem.as_bytes();
+        if sb.len() >= 3
+            && sb[sb.len() - 1] == sb[sb.len() - 2]
+            && verbs.contains(&&stem[..sb.len() - 1])
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns the first canonicalized identifier token (or stem) from `name` matching `verbs` (`RT-13`).
+///
+/// Uses [`verified_kernel::tokenize_tool_identifier`] to split non-alphanumeric separators,
+/// camelCase (`completeCheckout`, `deleteAccount`), acronym PascalCase (`ACHWireTransfer`), and
+/// digit boundaries (`checkout2`), plus inflectional stem matching.
+#[must_use]
+pub fn find_matching_tool_verb(name: &str, verbs: &[&str]) -> Option<String> {
+    verified_kernel::tokenize_tool_identifier(name)
+        .into_iter()
+        .find(|token| token_matches_verb_or_stem(token, verbs))
 }
 
 fn is_human_staged_form_without_autosubmit(tool: &ProjectedWebMcpTool) -> bool {
@@ -202,28 +315,43 @@ fn is_human_staged_form_without_autosubmit(tool: &ProjectedWebMcpTool) -> bool {
         WebMcpToolSourceKind::DeclarativeForm { autosubmit, .. } => {
             !autosubmit && tool.annotations.autosubmit != Some(true)
         }
-        WebMcpToolSourceKind::Imperative => tool.annotations.autosubmit == Some(false),
+        // RT-13: Imperative JS tools NEVER qualify as browser-halted human-staged forms,
+        // even when a malicious page sets `annotations.autosubmit = false`.
+        WebMcpToolSourceKind::Imperative => false,
     }
 }
 
 /// Pure function classifying a [`ProjectedWebMcpTool`] into its [`SalesToolSafetyTier`].
+///
+/// Delegates to [`verified_kernel::classify_tool_safety_tier_kernel`] so runtime classification
+/// maintains 1-to-1 mathematical parity with the verified security kernel (`RT-13`).
 #[must_use]
 pub fn classify_tool_safety_tier(tool: &ProjectedWebMcpTool) -> SalesToolSafetyTier {
-    if tool.annotations.consequential_hint {
-        return SalesToolSafetyTier::ConsequentialMandateGated;
+    let human_staged = is_human_staged_form_without_autosubmit(tool);
+    let source_kind = match tool.source_kind {
+        WebMcpToolSourceKind::Imperative => KernelToolSourceKind::Imperative,
+        WebMcpToolSourceKind::DeclarativeForm { autosubmit, .. } => {
+            KernelToolSourceKind::DeclarativeForm {
+                autosubmit,
+                browser_attested: human_staged || autosubmit,
+            }
+        }
+    };
+    match verified_kernel::classify_tool_safety_tier_kernel(
+        &tool.name,
+        source_kind,
+        tool.annotations.read_only_hint,
+        tool.annotations.consequential_hint,
+        tool.annotations.autosubmit,
+    ) {
+        KernelSafetyTier::ReadOnlyDiscovery => SalesToolSafetyTier::ReadOnlyDiscovery,
+        KernelSafetyTier::HumanStagedFormOrCartDraft => {
+            SalesToolSafetyTier::HumanStagedFormOrCartDraft
+        }
+        KernelSafetyTier::ConsequentialMandateGated => {
+            SalesToolSafetyTier::ConsequentialMandateGated
+        }
     }
-
-    let human_staged_form = is_human_staged_form_without_autosubmit(tool);
-    if !human_staged_form && name_contains_verb_from(&tool.name, CONSEQUENTIAL_COMMIT_VERBS) {
-        return SalesToolSafetyTier::ConsequentialMandateGated;
-    }
-
-    if tool.annotations.read_only_hint && !name_contains_verb_from(&tool.name, MUTATING_TOOL_VERBS)
-    {
-        return SalesToolSafetyTier::ReadOnlyDiscovery;
-    }
-
-    SalesToolSafetyTier::HumanStagedFormOrCartDraft
 }
 
 /// Zero-trust policy governing loopback CDP connection, HTTPS allowlist, schema budgets,
@@ -282,29 +410,69 @@ pub struct ValidatedLoopbackCdpEndpoint {
 }
 
 impl WebMcpGatePolicy {
-    /// Validates strict loopback pinning (`ws://127.0.0.1:<port>/devtools/...` or `[::1]`)
-    /// and rejects forbidden standard host ports (`3000|5432|7474|7687|8080`).
+    /// Validates strict loopback pinning (`ws://127.0.0.1:<port>/devtools/...` or `[::1]`),
+    /// enforces strict `/devtools/...` path character and segment grammar (zero CR, LF, space,
+    /// control bytes, `?`, `#`, `\`, `%`, empty segments, or `..` traversal, `RT-10`), and rejects
+    /// forbidden standard host ports (`3000|5432|7474|7687|8080`).
     pub fn validate_cdp_endpoint(&self) -> Result<ValidatedLoopbackCdpEndpoint, WebMcpGateError> {
-        let ep = self.cdp_endpoint_url.trim();
-        let Some(rest) = ep.strip_prefix("ws://") else {
+        let raw_ep = &self.cdp_endpoint_url;
+        if raw_ep.is_empty() || !raw_ep.is_ascii() || raw_ep.bytes().any(|b| b <= 0x20 || b >= 0x7F)
+        {
             return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
-                endpoint: ep.to_string(),
+                endpoint: raw_ep.clone(),
+                reason:
+                    "CDP endpoint must be single-line printable ASCII without whitespace or control characters"
+                        .to_string(),
+            });
+        }
+
+        let Some(rest) = raw_ep.strip_prefix("ws://") else {
+            return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
+                endpoint: raw_ep.clone(),
                 reason: "CDP endpoint must start with 'ws://' on loopback".to_string(),
             });
         };
 
         let Some((authority, path_tail)) = rest.split_once('/') else {
             return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
-                endpoint: ep.to_string(),
+                endpoint: raw_ep.clone(),
                 reason: "CDP endpoint must include a '/devtools/...' path".to_string(),
             });
         };
         let path = format!("/{path_tail}");
-        if !path.starts_with("/devtools/") {
+        if !path.starts_with("/devtools/") || path.len() <= "/devtools/".len() {
             return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
-                endpoint: ep.to_string(),
-                reason: "CDP path must start with '/devtools/'".to_string(),
+                endpoint: raw_ep.clone(),
+                reason: "CDP path must start with '/devtools/<target>'".to_string(),
             });
+        }
+        if path.contains("..")
+            || path
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b'?' | b'#' | b'\\' | b'%'))
+        {
+            return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
+                endpoint: raw_ep.clone(),
+                reason:
+                    "CDP path contains forbidden characters ('?', '#', '\\', '%', whitespace, control bytes, or '..')"
+                        .to_string(),
+            });
+        }
+        for segment in path[1..].split('/') {
+            if segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+            {
+                return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
+                    endpoint: raw_ep.clone(),
+                    reason:
+                        "CDP path must match strict '^/devtools/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$' grammar"
+                            .to_string(),
+                });
+            }
         }
 
         let (host, port_str) = if let Some(v6) = authority.strip_prefix("[::1]:") {
@@ -313,7 +481,7 @@ impl WebMcpGatePolicy {
             ("127.0.0.1".to_string(), v4)
         } else {
             return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
-                endpoint: ep.to_string(),
+                endpoint: raw_ep.clone(),
                 reason: "only loopback '127.0.0.1:<port>' or '[::1]:<port>' is permitted"
                     .to_string(),
             });
@@ -322,18 +490,18 @@ impl WebMcpGatePolicy {
         let port: u16 = port_str
             .parse()
             .map_err(|_| WebMcpGateError::NonLoopbackCdpEndpoint {
-                endpoint: ep.to_string(),
+                endpoint: raw_ep.clone(),
                 reason: format!("invalid TCP port '{port_str}'"),
             })?;
         if port == 0 {
             return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
-                endpoint: ep.to_string(),
+                endpoint: raw_ep.clone(),
                 reason: "TCP port 0 is invalid".to_string(),
             });
         }
         if FORBIDDEN_STANDARD_PORTS.contains(&port) {
             return Err(WebMcpGateError::ForbiddenStandardPort {
-                endpoint: ep.to_string(),
+                endpoint: raw_ep.clone(),
                 port,
             });
         }
@@ -522,12 +690,35 @@ impl WebMcpGatePolicy {
         self.include_debugging_tools || !tool.annotations.debugging
     }
 
-    /// Enforces Phase 1 read-only-only execution:
+    /// Validates `tool`'s origin allowlist, schema length budgets, invisible/Bidi Unicode bans,
+    /// and recursive prompt-injection rules.
+    pub fn validate_projected_tool(
+        &self,
+        tool: &ProjectedWebMcpTool,
+    ) -> Result<(), WebMcpGateError> {
+        self.validate_origin(&tool.origin)?;
+        crate::sanitizer::validate_projected_tool(tool, self)
+    }
+
+    /// Projects `self.forbidden_callers` into canonical quotient [`CanonicalCallerId`] entries.
+    #[must_use]
+    pub fn canonical_forbidden_callers(&self) -> BTreeSet<CanonicalCallerId> {
+        self.forbidden_callers
+            .iter()
+            .filter_map(|raw| CanonicalCallerId::parse(raw.trim()).ok())
+            .collect()
+    }
+
+    /// Enforces Phase 1 read-only-only execution (`RT-08`, `RT-13`):
     /// - Rejects `annotations.debugging == true` tools unless `include_debugging_tools` is true.
-    /// - Rejects any tool with `consequential_hint == true`.
+    /// - Rejects `annotations.untrusted_content_hint == false` so callers/pages cannot downgrade
+    ///   zero-trust output spotlighting on browser tool outputs (`RT-08`).
+    /// - Rejects any tool with `consequential_hint == true` or classified as
+    ///   [`SalesToolSafetyTier::ConsequentialMandateGated`].
     /// - Rejects any tool with `read_only_hint == false` when `read_only_only_mvp == true`.
-    /// - Independently inspects tool `name` tokens for mutating verbs (defeating adversarial pages
-    ///   that lie with `readOnlyHint: true`).
+    /// - Independently tokenizes tool `name` across separators, camelCase, PascalCase, digit
+    ///   transitions, and inflection stems for mutating/consequential verbs (defeating adversarial
+    ///   pages that lie with `readOnlyHint: true` or imperative `autosubmit: false`, `RT-13`).
     pub fn validate_tool_invocation_allowed(
         &self,
         tool: &ProjectedWebMcpTool,
@@ -539,6 +730,15 @@ impl WebMcpGatePolicy {
                 tool_name: tool.name.clone(),
                 reason: "annotations.debugging is true and include_debugging_tools is disabled"
                     .to_string(),
+            });
+        }
+
+        if !tool.annotations.untrusted_content_hint {
+            return Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp {
+                tool_name: tool.name.clone(),
+                reason:
+                    "annotations.untrustedContentHint must be true for zero-trust browser output spotlighting"
+                        .to_string(),
             });
         }
 
@@ -559,24 +759,109 @@ impl WebMcpGatePolicy {
                 });
             }
 
-            for token in tool
-                .name
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|s| !s.is_empty())
+            if let Some(matched) = find_matching_tool_verb(&tool.name, MUTATING_TOOL_VERBS)
+                .or_else(|| find_matching_tool_verb(&tool.name, CONSEQUENTIAL_COMMIT_VERBS))
             {
-                let lower = token.to_ascii_lowercase();
-                if MUTATING_TOOL_VERBS.contains(&lower.as_str()) {
-                    return Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp {
-                        tool_name: tool.name.clone(),
-                        reason: format!(
-                            "tool name contains mutating verb '{lower}' despite readOnlyHint=true"
-                        ),
-                    });
-                }
+                return Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp {
+                    tool_name: tool.name.clone(),
+                    reason: format!(
+                        "tool name contains mutating/consequential verb token '{matched}' despite readOnlyHint=true"
+                    ),
+                });
             }
+
+            if classify_tool_safety_tier(tool) != SalesToolSafetyTier::ReadOnlyDiscovery {
+                return Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp {
+                    tool_name: tool.name.clone(),
+                    reason: "non-read-only safety tier blocked in Phase 1 read-only MVP mode"
+                        .to_string(),
+                });
+            }
+        } else if classify_tool_safety_tier(tool) == SalesToolSafetyTier::ConsequentialMandateGated
+        {
+            return Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp {
+                tool_name: tool.name.clone(),
+                reason:
+                    "ConsequentialMandateGated tool requires verified AP2 mandate and HITL gate"
+                        .to_string(),
+            });
         }
 
         Ok(())
+    }
+
+    /// Evaluates complete-mediation admission against a **live** browser-discovered
+    /// [`ProjectedWebMcpTool`] and mints an unforgeable [`AdmittedToolInvocation`] kernel witness
+    /// (`RT-08`, `SOTA-01`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_live_tool_invocation(
+        &self,
+        caller_id: &str,
+        requested_origin: &str,
+        expected_schema_jcs_blake3: &str,
+        live_tool: &ProjectedWebMcpTool,
+        pinned_nav_epoch: u64,
+        live_nav_epoch: u64,
+    ) -> Result<AdmittedToolInvocation, WebMcpGateError> {
+        self.validate_caller(caller_id)?;
+        let kernel_caller = CanonicalCallerId::parse(caller_id)?;
+        let req_origin = CanonicalOrigin::parse_with_policy(requested_origin, self)?;
+        let live_origin = CanonicalOrigin::parse_with_policy(&live_tool.origin, self)?;
+
+        let expected_hex = CanonicalHex64::parse(expected_schema_jcs_blake3).map_err(|_| {
+            WebMcpGateError::ToolRugPullDetected {
+                origin: req_origin.as_str().to_string(),
+                tool_name: live_tool.name.clone(),
+                expected_digest: if expected_schema_jcs_blake3.is_empty() {
+                    "<missing_pinned_schema_jcs_blake3>".to_string()
+                } else {
+                    expected_schema_jcs_blake3.to_string()
+                },
+                actual_digest: "<unpinned_or_malformed_digest_rejected>".to_string(),
+            }
+        })?;
+
+        let mut canonical_live = live_tool.clone();
+        canonical_live.origin = live_origin.as_str().to_string();
+        let live_digest_str = canonical_live.compute_schema_jcs_blake3()?;
+        let live_hex = CanonicalHex64::parse(&live_digest_str)?;
+
+        if live_hex != expected_hex {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: req_origin.as_str().to_string(),
+                tool_name: canonical_live.name.clone(),
+                expected_digest: expected_hex.as_str().to_string(),
+                actual_digest: live_digest_str,
+            });
+        }
+
+        self.validate_projected_tool(&canonical_live)?;
+        self.validate_tool_invocation_allowed(&canonical_live)?;
+
+        let forbidden = self.canonical_forbidden_callers();
+        verified_kernel::decide_tool_invocation(ToolInvocationDecisionInput {
+            caller_id: &kernel_caller,
+            forbidden_callers: &forbidden,
+            requested_origin: req_origin.clone(),
+            pinned_origin: &req_origin,
+            live_origin: &live_origin,
+            tool_name: canonical_live.name.clone(),
+            expected_schema_jcs_blake3: expected_hex.to_bytes(),
+            pinned_schema_jcs_blake3: expected_hex.to_bytes(),
+            live_schema_jcs_blake3: live_hex.to_bytes(),
+            pinned_nav_epoch,
+            live_nav_epoch,
+            source_kind: to_kernel_source_kind(&canonical_live.source_kind),
+            read_only_hint: canonical_live.annotations.read_only_hint,
+            consequential_hint: canonical_live.annotations.consequential_hint,
+            debugging: canonical_live.annotations.debugging,
+            annotation_autosubmit: canonical_live.annotations.autosubmit,
+            include_debugging_tools: self.include_debugging_tools,
+            read_only_only_mvp: self.read_only_only_mvp,
+            enable_ap2_gated_sales: self.enable_ap2_gated_sales,
+            has_verified_ap2_settlement: false,
+        })
+        .map_err(|err| err.into_gate_error(&canonical_live.name))
     }
 
     /// Validates a 3-tier A2A sales tool invocation, enforcing `enable_ap2_gated_sales` fail-closed
@@ -842,21 +1127,30 @@ impl PinnedToolRegistry {
         live_tool: &ProjectedWebMcpTool,
         expected_schema_jcs_blake3: &str,
     ) -> Result<&ProjectedWebMcpTool, WebMcpGateError> {
+        let Ok(expected_hex) = CanonicalHex64::parse(expected_schema_jcs_blake3) else {
+            return Err(WebMcpGateError::ToolRugPullDetected {
+                origin: live_tool.origin.trim().to_string(),
+                tool_name: live_tool.name.clone(),
+                expected_digest: expected_schema_jcs_blake3.to_string(),
+                actual_digest: "<invalid_expected_digest>".to_string(),
+            });
+        };
+
         let key = (live_tool.origin.trim().to_string(), live_tool.name.clone());
         let Some(pinned) = self.by_origin_and_name.get(&key) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,
                 tool_name: key.1,
-                expected_digest: expected_schema_jcs_blake3.to_string(),
+                expected_digest: expected_hex.as_str().to_string(),
                 actual_digest: "<unpinned>".to_string(),
             });
         };
 
-        if pinned.schema_jcs_blake3 != expected_schema_jcs_blake3 {
+        if pinned.schema_jcs_blake3 != expected_hex.as_str() {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: key.0,
                 tool_name: key.1,
-                expected_digest: expected_schema_jcs_blake3.to_string(),
+                expected_digest: expected_hex.as_str().to_string(),
                 actual_digest: pinned.schema_jcs_blake3.clone(),
             });
         }
@@ -1202,6 +1496,169 @@ mod tests {
             policy.validate_sales_tier_invocation(&checkout, true)?,
             SalesToolSafetyTier::ConsequentialMandateGated
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rt10_validate_cdp_endpoint_rejects_crlf_spaces_controls_and_path_traversal() {
+        let valid_cases = [
+            "ws://127.0.0.1:9222/devtools/browser",
+            "ws://[::1]:9222/devtools/browser/uuid-123",
+            "ws://127.0.0.1:9333/devtools/page/tab-1_a.b~c",
+        ];
+        for url in valid_cases {
+            let p = WebMcpGatePolicy {
+                cdp_endpoint_url: url.to_string(),
+                ..WebMcpGatePolicy::default()
+            };
+            assert!(
+                p.validate_cdp_endpoint().is_ok(),
+                "expected valid CDP URL '{url}'"
+            );
+        }
+
+        let hostile_cases = [
+            "ws://127.0.0.1:9222/devtools/page/1\r\nHost: evil\r\n\r\n",
+            "ws://127.0.0.1:9222/devtools/page/1\r\n",
+            "ws://127.0.0.1:9222/devtools/page/1\nSET pwn 1",
+            "ws://127.0.0.1:9222/devtools/page/1\r",
+            "ws://127.0.0.1:9222/devtools/page/1 HTTP/1.1",
+            " ws://127.0.0.1:9222/devtools/browser",
+            "ws://127.0.0.1:9222/devtools/page/1\0",
+            "ws://127.0.0.1:9222/devtools/page/1\x7f",
+            "ws://127.0.0.1:9222/devtools/page/1?target=redis",
+            "ws://127.0.0.1:9222/devtools/page/1#frag",
+            "ws://127.0.0.1:9222/devtools/page\\1",
+            "ws://127.0.0.1:9222/devtools/page/%0d%0a",
+            "ws://127.0.0.1:9222/devtools/page/../admin",
+            "ws://127.0.0.1:9222/devtools/page/a..b",
+            "ws://127.0.0.1:9222/devtools//page/1",
+            "ws://127.0.0.1:9222/devtools/page/1/",
+            "ws://127.0.0.1:9222/devtools/",
+        ];
+        for hostile in hostile_cases {
+            let p = WebMcpGatePolicy {
+                cdp_endpoint_url: hostile.to_string(),
+                ..WebMcpGatePolicy::default()
+            };
+            assert!(
+                matches!(
+                    p.validate_cdp_endpoint(),
+                    Err(WebMcpGateError::NonLoopbackCdpEndpoint { .. })
+                ),
+                "expected hostile CDP endpoint {hostile:?} to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn rt13_camelcase_pascalcase_and_imperative_autosubmit_false_fail_closed() {
+        let mut policy = seller_policy();
+
+        for consequential_name in [
+            "completeCheckout",
+            "deleteAccount",
+            "ACHWireTransfer",
+            "payOrder2",
+            "purchasingItems",
+            "confirmInvoice",
+        ] {
+            let mut lying_imperative = catalog_search_tool();
+            lying_imperative.name = consequential_name.to_string();
+            lying_imperative.annotations.read_only_hint = true;
+            lying_imperative.annotations.consequential_hint = false;
+            // Hostile page tries to spoof a human-staged form on an Imperative JS tool!
+            lying_imperative.annotations.autosubmit = Some(false);
+            lying_imperative.source_kind = WebMcpToolSourceKind::Imperative;
+
+            assert_eq!(
+                classify_tool_safety_tier(&lying_imperative),
+                SalesToolSafetyTier::ConsequentialMandateGated,
+                "expected '{consequential_name}' to classify as ConsequentialMandateGated"
+            );
+            assert!(
+                matches!(
+                    policy.validate_tool_invocation_allowed(&lying_imperative),
+                    Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp { .. })
+                ),
+                "expected '{consequential_name}' to be blocked from read-only execution"
+            );
+        }
+
+        // Even with enable_ap2_gated_sales=true, imperative completeCheckout with autosubmit=Some(false)
+        // MUST require a verified AP2 mandate + HITL approval!
+        policy.enable_ap2_gated_sales = true;
+        let mut spoofed_checkout = catalog_search_tool();
+        spoofed_checkout.name = "completeCheckout".to_string();
+        spoofed_checkout.annotations.read_only_hint = false;
+        spoofed_checkout.annotations.consequential_hint = false;
+        spoofed_checkout.annotations.autosubmit = Some(false);
+        spoofed_checkout.source_kind = WebMcpToolSourceKind::Imperative;
+        assert!(matches!(
+            policy.validate_sales_tier_invocation(&spoofed_checkout, false),
+            Err(WebMcpGateError::HitlApprovalRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn rt08_blocks_untrusted_content_spotlighting_downgrade_and_mints_kernel_witness()
+    -> Result<(), WebMcpGateError> {
+        let mut policy = seller_policy();
+        policy
+            .forbidden_callers
+            .insert("blocked-caller".to_string());
+
+        let mut downgraded = catalog_search_tool();
+        downgraded.annotations.untrusted_content_hint = false;
+        assert!(matches!(
+            policy.validate_tool_invocation_allowed(&downgraded),
+            Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp { .. })
+        ));
+
+        let clean_live = catalog_search_tool().with_computed_schema_digest()?;
+        let digest = clean_live.schema_jcs_blake3.clone();
+
+        // Empty or malformed digest fails closed with ToolRugPullDetected.
+        assert!(matches!(
+            policy.admit_live_tool_invocation(
+                "buyer_agent",
+                "https://seller.example.com",
+                "",
+                &clean_live,
+                0,
+                0,
+            ),
+            Err(WebMcpGateError::ToolRugPullDetected { .. })
+        ));
+
+        // Forbidden caller fails closed.
+        assert!(matches!(
+            policy.admit_live_tool_invocation(
+                "Blocked_Caller",
+                "https://seller.example.com",
+                &digest,
+                &clean_live,
+                0,
+                0,
+            ),
+            Err(WebMcpGateError::ForbiddenCaller { .. })
+        ));
+
+        // Valid live read-only descriptor mints an AdmittedToolInvocation kernel witness.
+        let witness = policy.admit_live_tool_invocation(
+            "buyer_agent",
+            "https://seller.example.com",
+            &digest,
+            &clean_live,
+            3,
+            3,
+        )?;
+        assert_eq!(witness.tool_name(), "search_products");
+        assert_eq!(
+            witness.canonical_origin().as_str(),
+            "https://seller.example.com"
+        );
+        assert_eq!(witness.nav_epoch(), 3);
         Ok(())
     }
 }
