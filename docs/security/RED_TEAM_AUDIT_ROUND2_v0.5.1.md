@@ -1,5 +1,10 @@
 # Round-2 App-Wide Autonomous AI Zero-Day & Financial Fraud Red Team Audit & Master Hardening Plan — `webmcp-gate v0.5.1`
 
+> [!NOTE]
+> **REMEDIATION STATUS: ALL 53/53 FINDINGS (`RT2-01`–`RT2-53`) REMEDIATED.**
+> Every `P0 Critical` (15), `P1 High` (26), `P2 Medium` (11), and `P3 Hardening` (1) finding cataloged in this pre-remediation report has been closed across Waves `R2-0`–`R2-4`, backed by **269 exported (`282` mechanized) zero-`sorry` Lean 4.20 theorems**, **5,277 `.olean`-audited constants**, **15 Kani CBMC harnesses**, **15,000+ Rust <-> Lean differential test vectors across 13 JSONL domains**, and **53/53 dedicated regression tests**.
+> See the full post-remediation sign-off, 53-row closure matrix, and financial fraud defense-in-depth ledger in **[`POST_REMEDIATION_AUDIT_ROUND2.md`](./POST_REMEDIATION_AUDIT_ROUND2.md)**.
+
 ---
 
 ## 1. Document Control, Executive Summary & Baseline Delta
