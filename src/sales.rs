@@ -28,15 +28,32 @@
 //!   closed if legacy unbound keys exist, enforcing `intent.signer_kid == cart.buyer_kid == payment.signer_kid`
 //!   plus `caller_id == intent.buyer_agent_id`, explicit RFC 8725 `typ` headers, negotiated net-terms
 //!   rail parity (`payment_net_days == 0 => !InvoiceNetTerms`), and single-spend deal hashes.
+//! - **Wave 2 Commerce Hardening (`v0.4.0` — `RT-18`–`RT-21`, `SOTA-04`, `SOTA-10`):**
+//!   - `RT-18` & `RT-21`: Hard `IntentMandate` ceiling check runs *before* `PauseForHitl`;
+//!     [`HitlTicketScopeBinding`] pins `(buyer_company_id, buyer_agent_id, payment_rail,
+//!     payment_instrument_ref, total_amount_minor, currency, acknowledged_failure_hashes)` inside
+//!     [`HitlApprovalTicket`]; mid-chain workflow failures ("Pizza Coupon Guard") forbid autonomous
+//!     HNP until every failure digest is explicitly countersigned.
+//!   - `RT-19`: Per-currency [`HnpCurrencyBudget`] and rolling cumulative HNP spend tracking per
+//!     `(CompanyId, PrincipalId, CurrencyCode)` in [`IdempotencyLedger`] block split-order smurfing,
+//!     `$0` autonomous HNP checkouts, and unconfigured HNP currencies.
+//!   - `RT-20`: Positive token grammar + `< 13` stripped-digit cap on `payment_instrument_ref`
+//!     paired with linear-time [`scan_pci_pan_and_sad_linear`] across all mandate text fields and
+//!     recursive `extra_arguments` keys/values.
+//!   - `SOTA-04` & `SOTA-10`: CaMeL [`ProvenanceRecord`] quote pinning, FIDO AP2 v0.2 salted `_sd`
+//!     selective-disclosure [`SdJwtDisclosure`] (`max_amount_minor` privacy), and FIDO2/WebAuthn
+//!     `UP=1, UV=1` hardware [`WebAuthnHitlAssertion`] verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ed25519_dalek::VerifyingKey;
-use serde::{Deserialize, Serialize};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::a2a::{A2aArtifact, TaskState, build_hitl_challenge_artifact};
+pub use crate::a2a::MidChainFailureTaint;
+use crate::a2a::{A2aArtifact, A2aPart, TaskState, build_hitl_challenge_artifact};
 use crate::attestation::{
     Ed25519Identity, JwsArtifactTyp, SignedAuditReceipt, base64url_decode, base64url_encode,
     verify_detached_jws_with_typ,
@@ -45,15 +62,22 @@ use crate::error::WebMcpGateError;
 use crate::jcs::{canonicalize_jcs, jcs_sha256_hex};
 use crate::policy::WebMcpGatePolicy;
 use crate::types::{
-    BoundedLruMap, CanonicalHex64, CanonicalOrigin, CompanyId, CurrencySpec, PrincipalId,
+    BoundedLruMap, CanonicalHex64, CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec,
+    PrincipalId, ProvenanceRecord,
 };
-use crate::verified_kernel::{capabilities::AdmittedAp2Settlement, decide_ap2_settlement};
+use crate::verified_kernel::{
+    KernelErrorClass, capabilities::AdmittedAp2Settlement, check_hnp_cumulative_budget,
+    checked_add_u64, decide_ap2_settlement, tokenize_tool_identifier,
+};
 
 /// Canonical AP2 Verifiable Credential Type (`vct`) for Layer 1 [`IntentMandate`].
 pub const VCT_INTENT_MANDATE_V1: &str = "mandate.intent.1";
 
 /// Backward-compatible open autonomous checkout `vct` alias for Layer 1 [`IntentMandate`].
 pub const VCT_INTENT_OPEN_ALIAS_V1: &str = "mandate.checkout.open.1";
+
+/// FIDO AP2 v0.2 `SD-JWT-VC` selective-disclosure Layer 1 [`IntentMandate`] `vct` (`SOTA-10`).
+pub const VCT_INTENT_SD_JWT_V02: &str = "mandate.intent.sd.v0.2";
 
 /// Canonical AP2 Verifiable Credential Type (`vct`) for Layer 2 [`CartMandate`].
 pub const VCT_CART_MANDATE_V1: &str = "mandate.checkout.1";
@@ -76,28 +100,41 @@ pub const X402_V1_HEADER_PAYMENT: &str = "X-PAYMENT";
 /// Legacy `x402/v1` HTTP response header carrying an [`X402SettlementReceipt`].
 pub const X402_V1_HEADER_PAYMENT_RESPONSE: &str = "X-PAYMENT-RESPONSE";
 
-const FORBIDDEN_INSTRUMENT_SECRET_PREFIXES: &[&str] = &[
+const CASE_INSENSITIVE_SECRET_PREFIXES: &[&str] = &[
     "sk_live_",
     "sk_test_",
     "rk_live_",
     "rk_test_",
     "sk-ant-",
-    "sk-",
     "ghp_",
     "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
     "github_pat_",
-    "AIza",
     "ya29.",
-    "fw_",
-    "Bearer ",
-    "Basic ",
-    "-----BEGIN ",
+    "xoxb-",
+    "xoxp-",
+    "-----begin ",
     "postgres://",
     "postgresql://",
+    "mysql://",
+    "mongodb://",
+    "mongodb+srv://",
     "redis://",
+    "rediss://",
     "bolt://",
     "neo4j://",
+    "amqp://",
+    "amqps://",
 ];
+
+const ALLOWED_INSTRUMENT_TOKEN_PREFIXES: &[&str] =
+    &["tok", "pm", "x402", "ach", "inv", "net", "tap", "po"];
+
+const MAX_METADATA_SCAN_DEPTH: usize = 16;
+const MAX_IJSON_SAFE_UINT: u64 = 9_007_199_254_740_991;
+const DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS: u64 = 86_400;
 
 const CONFUSED_DEPUTY_FORBIDDEN_COLLAPSED_KEYS: &[&str] = &[
     "webhookurl",
@@ -148,94 +185,304 @@ fn validate_currency_code(currency: &str) -> Result<CurrencySpec, WebMcpGateErro
     })
 }
 
-/// Enforces PCI-DSS Zero-Raw-PAN and Zero-Raw-Secret invariants on [`PaymentMandate::payment_instrument_ref`].
-///
-/// Rejects:
-/// - Empty or whitespace-only instrument references,
-/// - Known raw API key / credential / private-key prefixes (`sk_live_`, `ghp_`, `Bearer `, `0x` + 64 hex, etc.),
-/// - Raw CVV / CVC / PIN query or key-value fragments, and
-/// - Any 13–19 digit payment card PAN sequence (contiguous or space/hyphen separated).
-pub fn validate_tokenized_instrument_ref(instrument_ref: &str) -> Result<(), WebMcpGateError> {
-    let trimmed = instrument_ref.trim();
-    if trimmed.is_empty() {
-        return Err(WebMcpGateError::SalesMandateError(
-            "payment_instrument_ref must not be empty".to_string(),
-        ));
+/// Evaluates the ISO/IEC 7812-1 Luhn check-digit algorithm over an ASCII digit slice (`'0'..='9'`).
+#[must_use]
+pub fn passes_luhn_ascii_digits(digits: &[u8]) -> bool {
+    if !(13..=19).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err(WebMcpGateError::SalesMandateError(
-            "payment_instrument_ref contains forbidden control characters".to_string(),
-        ));
+    if digits.iter().all(|&d| d == b'0') {
+        return false;
     }
+    let mut sum = 0_u32;
+    let mut double_digit = false;
+    for &b in digits.iter().rev() {
+        let mut d = u32::from(b - b'0');
+        if double_digit {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double_digit = !double_digit;
+    }
+    sum.is_multiple_of(10)
+}
 
-    for prefix in FORBIDDEN_INSTRUMENT_SECRET_PREFIXES {
-        if trimmed.starts_with(prefix) || trimmed.contains(prefix) {
-            return Err(WebMcpGateError::SalesMandateError(format!(
-                "Zero-Raw-Secret violation: raw credential prefix '{prefix}' rejected in payment_instrument_ref"
-            )));
+const fn is_card_iin_lead_digit(d: u8) -> bool {
+    matches!(d, b'3' | b'4' | b'5' | b'6')
+}
+
+const fn is_pan_separator_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'-' | b'.' | b'_' | b'/' | b':' | b'\t')
+}
+
+fn contains_sad_kv_fragment_lowercase(lower: &str) -> Option<&'static str> {
+    const SAD_KEYWORDS: &[&str] = &[
+        "security_code",
+        "securitycode",
+        "cvv2",
+        "cvc2",
+        "cvv",
+        "cvc",
+        "cid",
+        "csc",
+        "pin",
+    ];
+    let bytes = lower.as_bytes();
+    for &kw in SAD_KEYWORDS {
+        let kw_bytes = kw.as_bytes();
+        let mut search_from = 0_usize;
+        while let Some(rel) = lower[search_from..].find(kw) {
+            let pos = search_from + rel;
+            let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let after_idx = pos + kw_bytes.len();
+            if prev_ok && after_idx < bytes.len() {
+                let next_b = bytes[after_idx];
+                if !next_b.is_ascii_alphanumeric() {
+                    let mut cursor = after_idx;
+                    while cursor < bytes.len()
+                        && matches!(bytes[cursor], b' ' | b'\t' | b'"' | b'\'')
+                    {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && matches!(bytes[cursor], b'=' | b':') {
+                        return Some(kw);
+                    }
+                    // Also catch JSON quoted `"cvv"` / `"cvc"` / `"security_code"` fragments.
+                    if pos > 0
+                        && matches!(bytes[pos - 1], b'"' | b'\'')
+                        && matches!(next_b, b'"' | b'\'')
+                        && kw != "pin"
+                        && kw != "cid"
+                    {
+                        return Some(kw);
+                    }
+                }
+            }
+            search_from = pos + 1;
         }
     }
+    None
+}
 
-    // Reject 32-byte raw hex private keys (`0x` + 64 hex chars).
-    if let Some(hex_tail) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        && hex_tail.len() == 64
-        && hex_tail.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Err(WebMcpGateError::SalesMandateError(
-            "Zero-Raw-Secret violation: raw 32-byte hex private key rejected in payment_instrument_ref"
-                .to_string(),
-        ));
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    for forbidden_fragment in ["cvv=", "cvc=", "pin=", "\"cvv\"", "\"cvc\""] {
-        if lower.contains(forbidden_fragment) {
-            return Err(WebMcpGateError::SalesMandateError(format!(
-                "PCI-DSS Zero-Raw-PAN violation: raw card security code fragment '{forbidden_fragment}' rejected"
-            )));
-        }
-    }
-
-    // Scan maximal runs of digits allowing internal single spaces or hyphens (e.g. `4111-1111-1111-1111`),
-    // bounded by non-alphanumeric characters or string boundaries so hex tokens like `tok_a1b2c3...` pass.
-    let bytes = trimmed.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx].is_ascii_digit() {
-            let prev_is_alpha = idx > 0 && bytes[idx - 1].is_ascii_alphabetic();
-            let mut end = idx;
-            let mut digit_count = 0_usize;
-            while end < bytes.len() {
-                let b = bytes[end];
-                if b.is_ascii_digit() {
-                    digit_count += 1;
-                    end += 1;
-                } else if (b == b'-' || b == b' ')
-                    && end + 1 < bytes.len()
-                    && bytes[end + 1].is_ascii_digit()
-                {
-                    end += 1;
+fn contains_iso7813_track_data_lowercase(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        // ISO/IEC 7813 Track-1: `%b` followed by 12..=19 PAN digits (allowing spaces/hyphens) and `^`
+        if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'b' {
+            let mut j = i + 2;
+            let mut pan_digits = 0_usize;
+            while j < bytes.len() && pan_digits <= 19 {
+                if bytes[j].is_ascii_digit() {
+                    pan_digits += 1;
+                    j += 1;
+                } else if matches!(bytes[j], b' ' | b'-') {
+                    j += 1;
                 } else {
                     break;
                 }
             }
-            let next_is_alpha = end < bytes.len() && bytes[end].is_ascii_alphabetic();
+            if (12..=19).contains(&pan_digits) && j < bytes.len() && bytes[j] == b'^' {
+                return true;
+            }
+        }
+        // ISO/IEC 7813 Track-2: `;` followed by 12..=19 PAN digits, `=`, and >= 4 expiry/service digits
+        if bytes[i] == b';' {
+            let mut j = i + 1;
+            let mut pan_digits = 0_usize;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && pan_digits <= 19 {
+                pan_digits += 1;
+                j += 1;
+            }
+            if (12..=19).contains(&pan_digits) && j + 4 < bytes.len() && bytes[j] == b'=' {
+                let trailing_digits = bytes[j + 1..].iter().take(4).all(u8::is_ascii_digit);
+                if trailing_digits {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
-            if (!prev_is_alpha && !next_is_alpha && (13..=19).contains(&digit_count))
-                || (13..=19).contains(&{
-                    // Also check pure contiguous digits even if adjacent to letters (e.g. `pan4111111111111111`)
-                    bytes[idx..end]
-                        .split(|&c| !c.is_ascii_digit())
-                        .map(<[u8]>::len)
-                        .max()
-                        .unwrap_or(0)
+fn contains_case_insensitive_secret_lowercase(lower: &str) -> Option<&'static str> {
+    for &prefix in CASE_INSENSITIVE_SECRET_PREFIXES {
+        if lower.contains(prefix) {
+            return Some(prefix);
+        }
+    }
+    let bytes = lower.as_bytes();
+
+    // Case-insensitive `bearer <token>` (`>= 6` non-whitespace token chars or JWT `eyj`)
+    let mut pos = 0_usize;
+    while let Some(rel) = lower[pos..].find("bearer ") {
+        let idx = pos + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            let after = lower[idx + 7..].trim_start_matches(' ');
+            let tok_len = after
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
                 })
-            {
-                return Err(WebMcpGateError::SalesMandateError(
-                    "PCI-DSS Zero-Raw-PAN violation: raw 13-19 digit PAN rejected in payment_instrument_ref (tokenized reference required)".to_string(),
-                ));
+                .count();
+            if tok_len >= 6 || after.starts_with("eyj") {
+                return Some("bearer ");
+            }
+        }
+        pos = idx + 1;
+    }
+
+    // Case-insensitive OpenAI / API `sk-` (`sk-` followed by >= 12 token chars, avoiding short SKU-1 labels)
+    let mut sk_pos = 0_usize;
+    while let Some(rel) = lower[sk_pos..].find("sk-") {
+        let idx = sk_pos + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            let tail_len = bytes[idx + 3..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .count();
+            if tail_len >= 12 {
+                return Some("sk-");
+            }
+        }
+        sk_pos = idx + 1;
+    }
+
+    // Case-insensitive AWS IAM Access Key ID (`AKIA[A-Z0-9]{16}`)
+    let mut akia_pos = 0_usize;
+    while let Some(rel) = lower[akia_pos..].find("akia") {
+        let idx = akia_pos + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + 4;
+        if prev_ok && after + 16 <= bytes.len() {
+            let body_ok = bytes[after..after + 16]
+                .iter()
+                .all(u8::is_ascii_alphanumeric);
+            let next_ok = after + 16 == bytes.len() || !bytes[after + 16].is_ascii_alphanumeric();
+            if body_ok && next_ok {
+                return Some("akia");
+            }
+        }
+        akia_pos = idx + 1;
+    }
+
+    // Case-insensitive Google API key (`AIza[0-9A-Za-z_-]{20,}`)
+    let mut aiza_pos = 0_usize;
+    while let Some(rel) = lower[aiza_pos..].find("aiza") {
+        let idx = aiza_pos + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            let tail_len = bytes[idx + 4..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .count();
+            if tail_len >= 20 {
+                return Some("aiza");
+            }
+        }
+        aiza_pos = idx + 1;
+    }
+
+    // Raw 32-byte hex private key (`0x` + 64 hex digits)
+    let mut hex_pos = 0_usize;
+    while let Some(rel) = lower[hex_pos..].find("0x") {
+        let idx = hex_pos + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + 2;
+        if prev_ok && after + 64 <= bytes.len() {
+            let is_64_hex = bytes[after..after + 64].iter().all(u8::is_ascii_hexdigit);
+            let next_ok = after + 64 == bytes.len() || !bytes[after + 64].is_ascii_hexdigit();
+            if is_64_hex && next_ok {
+                return Some("0x<64hex>");
+            }
+        }
+        hex_pos = idx + 1;
+    }
+
+    None
+}
+
+/// Linear-time $O(N)$ PCI-DSS v4.0.1 PAN, SAD (CVV/CVC/CID/PIN/Track-1/Track-2), and raw-secret
+/// scanner (`RT-20`).
+///
+/// Scans without letter-boundary exemptions across digit+separator runs (`' '`, `'-'`, `'.'`,
+/// `'_'`, `'/'`, `':'`, `'\t'`), sliding every `13..=19` digit window (catching `>= 20`-digit
+/// concatenated `PAN+MMYY+CVV` strings) against card IIN prefixes (`3, 4, 5, 6`) + Luhn.
+pub fn scan_pci_pan_and_sad_linear(field_label: &str, text: &str) -> Result<(), WebMcpGateError> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "PCI-DSS / Zero-Raw-Secret violation: control character rejected in '{field_label}'"
+        )));
+    }
+
+    let lower = text.to_ascii_lowercase();
+    if let Some(secret_prefix) = contains_case_insensitive_secret_lowercase(&lower) {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "Zero-Raw-Secret violation: raw credential pattern '{secret_prefix}' rejected in '{field_label}'"
+        )));
+    }
+    if contains_iso7813_track_data_lowercase(&lower) {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "PCI-DSS v4.0.1 SAD violation: ISO 7813 Track-1/Track-2 magnetic-stripe data rejected in '{field_label}'"
+        )));
+    }
+    if let Some(sad_kw) = contains_sad_kv_fragment_lowercase(&lower) {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "PCI-DSS v4.0.1 SAD violation: card security code fragment '{sad_kw}' rejected in '{field_label}'"
+        )));
+    }
+
+    // Linear single-pass extraction of digit+separator runs (zero letter-adjacency exemptions!).
+    let bytes = text.as_bytes();
+    let mut idx = 0_usize;
+    let mut run_digits = Vec::new();
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_digit() {
+            run_digits.clear();
+            let mut end = idx;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_digit() {
+                    run_digits.push(b);
+                    end += 1;
+                } else if is_pan_separator_byte(b) {
+                    let mut look = end + 1;
+                    while look < bytes.len() && is_pan_separator_byte(bytes[look]) {
+                        look += 1;
+                    }
+                    if look < bytes.len() && bytes[look].is_ascii_digit() {
+                        end = look;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if run_digits.len() >= 13 {
+                for start in 0..=run_digits.len().saturating_sub(13) {
+                    let max_w = (run_digits.len() - start).min(19);
+                    if is_card_iin_lead_digit(run_digits[start]) {
+                        for w in 13..=max_w {
+                            if passes_luhn_ascii_digits(&run_digits[start..start + w]) {
+                                return Err(WebMcpGateError::SalesMandateError(format!(
+                                    "PCI-DSS v4.0.1 Zero-Raw-PAN violation: Luhn-valid payment card PAN detected in '{field_label}'"
+                                )));
+                            }
+                        }
+                    }
+                }
             }
             idx = end;
         } else {
@@ -246,9 +493,162 @@ pub fn validate_tokenized_instrument_ref(instrument_ref: &str) -> Result<(), Web
     Ok(())
 }
 
-/// Recursively inspects arbitrary metadata or extra tool arguments and blocks Confused-Deputy
-/// transitive internal-MCP endpoints, loopback WebSockets, and outbound webhook callback URLs.
+fn is_forbidden_sad_json_key(key: &str) -> bool {
+    let tokens = tokenize_tool_identifier(key);
+    for (i, tok) in tokens.iter().enumerate() {
+        if matches!(
+            tok.as_str(),
+            "cvv" | "cvv2" | "cvc" | "cvc2" | "csc" | "cid" | "pin" | "track1" | "track2"
+        ) {
+            return true;
+        }
+        if tok == "security" && tokens.get(i + 1).is_some_and(|n| n == "code") {
+            return true;
+        }
+        if tok == "card"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.as_str(), "verification" | "number" | "pan"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recursively scans an arbitrary JSON value (keys and string leaves) up to depth `16` for
+/// PCI-DSS PANs, SAD (`cvv`/`cvc`/`cid`/`security_code`/Track-1/2), and raw credentials (`RT-20`).
+pub fn scan_pci_pan_and_sad_json_value(
+    field_label: &str,
+    value: &Value,
+) -> Result<(), WebMcpGateError> {
+    scan_pci_pan_and_sad_json_value_inner(field_label, value, 0)
+}
+
+fn scan_pci_pan_and_sad_json_value_inner(
+    field_label: &str,
+    value: &Value,
+    depth: usize,
+) -> Result<(), WebMcpGateError> {
+    if depth > MAX_METADATA_SCAN_DEPTH {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "checkout metadata '{field_label}' exceeded maximum JSON recursion depth {MAX_METADATA_SCAN_DEPTH}"
+        )));
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+        Value::String(s) => scan_pci_pan_and_sad_linear(field_label, s),
+        Value::Array(items) => {
+            for item in items {
+                scan_pci_pan_and_sad_json_value_inner(field_label, item, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_forbidden_sad_json_key(k) {
+                    return Err(WebMcpGateError::SalesMandateError(format!(
+                        "PCI-DSS v4.0.1 SAD violation: forbidden card security/PAN key '{k}' in '{field_label}'"
+                    )));
+                }
+                scan_pci_pan_and_sad_linear(field_label, k)?;
+                // Skip strict 64-hex cryptographic digests inside reserved security fields (`unacknowledgedFailureHashes`, `fieldsJcsBlake3`).
+                let skip_verified_digest =
+                    matches!(
+                        k.as_str(),
+                        "fieldsJcsBlake3"
+                            | "fields_jcs_blake3"
+                            | "sdMaxAmountCommitmentSha256"
+                            | "sd_max_amount_commitment_sha256"
+                    ) && v.as_str().is_some_and(|s| CanonicalHex64::parse(s).is_ok());
+                if !skip_verified_digest {
+                    scan_pci_pan_and_sad_json_value_inner(k, v, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Enforces PCI-DSS v4.0.1 Zero-Raw-PAN, positive token grammar, and Zero-Raw-Secret invariants
+/// on [`PaymentMandate::payment_instrument_ref`] (`RT-20`).
+///
+/// Enforces:
+/// 1. Strict positive token grammar `^(tok|pm|x402|ach|inv|net|tap|po)[_:][A-Za-z0-9:_-]{6,96}$`,
+/// 2. `< 13` total ASCII digits after stripping all non-digits (defeating separator/letter-stuffed
+///    and `>= 20`-digit concatenated PAN+expiry strings), and
+/// 3. Full [`scan_pci_pan_and_sad_linear`] SAD, Track-1/2, Luhn, and case-insensitive secret checks.
+pub fn validate_tokenized_instrument_ref(instrument_ref: &str) -> Result<(), WebMcpGateError> {
+    if instrument_ref.is_empty() {
+        return Err(WebMcpGateError::SalesMandateError(
+            "payment_instrument_ref must not be empty".to_string(),
+        ));
+    }
+    if instrument_ref != instrument_ref.trim() || instrument_ref.chars().any(char::is_control) {
+        return Err(WebMcpGateError::SalesMandateError(
+            "payment_instrument_ref contains surrounding whitespace or control characters"
+                .to_string(),
+        ));
+    }
+
+    // Run deep linear SAD/secret/Track/Luhn scanner first for clear diagnostic classification.
+    scan_pci_pan_and_sad_linear("payment_instrument_ref", instrument_ref)?;
+
+    // Reject if stripping all non-digits yields >= 13 digits (catches PANs split by letters/underscores or >=20 digits).
+    let stripped_digit_count = instrument_ref.bytes().filter(u8::is_ascii_digit).count();
+    if stripped_digit_count >= 13 {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "PCI-DSS v4.0.1 Zero-Raw-PAN violation: payment_instrument_ref contains {stripped_digit_count} digits (>= 13 stripped-digit limit)"
+        )));
+    }
+
+    // Enforce positive token grammar: `^(tok|pm|x402|ach|inv|net|tap|po)[_:][A-Za-z0-9:_-]{6,96}$`
+    let Some(sep_idx) = instrument_ref.find(['_', ':']) else {
+        return Err(WebMcpGateError::SalesMandateError(
+            "payment_instrument_ref rejected: must match positive token grammar ^(tok|pm|x402|ach|inv|net|tap|po)[_:][A-Za-z0-9:_-]{6,96}$"
+                .to_string(),
+        ));
+    };
+    let prefix = &instrument_ref[..sep_idx];
+    let body = &instrument_ref[sep_idx + 1..];
+    if !ALLOWED_INSTRUMENT_TOKEN_PREFIXES.contains(&prefix)
+        || !(6..=96).contains(&body.len())
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "payment_instrument_ref '{instrument_ref}' rejected: must match positive token grammar ^(tok|pm|x402|ach|inv|net|tap|po)[_:][A-Za-z0-9:_-]{{6,96}}$"
+        )));
+    }
+
+    // Also block embedded SAD tokens inside underscore/hyphen-delimited token bodies (e.g. `tok_card_cvv_1234`).
+    if is_forbidden_sad_json_key(body) {
+        return Err(WebMcpGateError::SalesMandateError(
+            "PCI-DSS v4.0.1 SAD violation: card security code token forbidden inside payment_instrument_ref"
+                .to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Recursively inspects arbitrary metadata or extra tool arguments (capped at depth `<= 16`, `RT-38`)
+/// and blocks Confused-Deputy transitive internal-MCP endpoints, loopback WebSockets, and outbound
+/// webhook callback URLs.
 pub fn reject_confused_deputy_metadata(value: &Value) -> Result<(), WebMcpGateError> {
+    reject_confused_deputy_metadata_inner(value, 0)
+}
+
+fn reject_confused_deputy_metadata_inner(
+    value: &Value,
+    depth: usize,
+) -> Result<(), WebMcpGateError> {
+    if depth > MAX_METADATA_SCAN_DEPTH {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "Confused-Deputy guard rejected metadata exceeding maximum recursion depth {MAX_METADATA_SCAN_DEPTH}"
+        )));
+    }
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
         Value::String(s) => {
@@ -264,7 +664,7 @@ pub fn reject_confused_deputy_metadata(value: &Value) -> Result<(), WebMcpGateEr
         }
         Value::Array(items) => {
             for item in items {
-                reject_confused_deputy_metadata(item)?;
+                reject_confused_deputy_metadata_inner(item, depth + 1)?;
             }
             Ok(())
         }
@@ -282,11 +682,142 @@ pub fn reject_confused_deputy_metadata(value: &Value) -> Result<(), WebMcpGateEr
                         )));
                     }
                 }
-                reject_confused_deputy_metadata(val)?;
+                reject_confused_deputy_metadata_inner(val, depth + 1)?;
             }
             Ok(())
         }
     }
+}
+
+/// FIDO AP2 v0.2 / `draft-ietf-oauth-sd-jwt-vc` salted selective disclosure preimage hiding Buyer
+/// `max_amount_minor` reservation ceilings from Sellers during Layer-2 cart negotiation (`SOTA-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SdJwtDisclosure {
+    pub salt: String,
+    #[serde(alias = "claim_name")]
+    pub claim_name: String,
+    #[serde(alias = "max_amount_minor")]
+    pub max_amount_minor: u64,
+}
+
+impl SdJwtDisclosure {
+    /// Canonical claim name supported for selective disclosure on [`IntentMandate`].
+    pub const CLAIM_MAX_AMOUNT_MINOR: &'static str = "max_amount_minor";
+
+    /// Constructs a validated selective disclosure for `max_amount_minor` (`SOTA-10`).
+    pub fn new_max_amount(
+        salt: impl Into<String>,
+        max_amount_minor: u64,
+    ) -> Result<Self, WebMcpGateError> {
+        let disclosure = Self {
+            salt: salt.into(),
+            claim_name: Self::CLAIM_MAX_AMOUNT_MINOR.to_string(),
+            max_amount_minor,
+        };
+        disclosure.validate()?;
+        Ok(disclosure)
+    }
+
+    /// Validates salt entropy/hygiene, claim name, and positive RFC 7493 safe-integer bounds.
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if self.salt.len() < 8
+            || self.salt.len() > 128
+            || self.salt != self.salt.trim()
+            || !self.salt.is_ascii()
+            || self
+                .salt
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "SdJwtDisclosure salt must be 8..=128 trimmed printable ASCII characters"
+                    .to_string(),
+            ));
+        }
+        if self.claim_name != Self::CLAIM_MAX_AMOUNT_MINOR {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "unsupported SdJwtDisclosure claim_name '{}' (expected '{}')",
+                self.claim_name,
+                Self::CLAIM_MAX_AMOUNT_MINOR
+            )));
+        }
+        if self.max_amount_minor == 0 || self.max_amount_minor > MAX_IJSON_SAFE_UINT {
+            return Err(WebMcpGateError::SalesMandateError(
+                "SdJwtDisclosure max_amount_minor must be in 1..=9007199254740991".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes `SHA-256(JCS([salt, "max_amount_minor", max_amount_minor]))` as 64-char lowercase hex.
+    pub fn compute_commitment_sha256(&self) -> Result<String, WebMcpGateError> {
+        self.validate()?;
+        jcs_sha256_hex(&(&self.salt, &self.claim_name, self.max_amount_minor))
+    }
+
+    /// Verifies that this disclosure hashes to `expected_commitment_sha256`, returning `max_amount_minor`.
+    pub fn verify_against_commitment(
+        &self,
+        expected_commitment_sha256: &str,
+    ) -> Result<u64, WebMcpGateError> {
+        let expected = CanonicalHex64::parse(expected_commitment_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!("invalid SD-JWT-VC commitment digest: {e}"))
+        })?;
+        let actual_hex = self.compute_commitment_sha256()?;
+        let actual = CanonicalHex64::parse(&actual_hex)?;
+        // Constant-time 32-byte digest comparison
+        let a_bytes = actual.to_bytes();
+        let e_bytes = expected.to_bytes();
+        let mut diff = 0_u8;
+        for i in 0..32 {
+            diff |= a_bytes[i] ^ e_bytes[i];
+        }
+        if diff != 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "SD-JWT-VC disclosure preimage SHA-256 does not match signed IntentMandate _sd commitment"
+                    .to_string(),
+            ));
+        }
+        Ok(self.max_amount_minor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IntentSdJwsAttachment {
+    sd_max_amount_commitment_sha256: String,
+}
+
+fn split_jws_three_parts(jws: &str) -> Result<(&str, &str, &str), WebMcpGateError> {
+    let mut parts = jws.split('.');
+    let (Some(hdr), Some(mid), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(WebMcpGateError::SalesMandateError(
+            "JWS must contain exactly 3 dot-separated segments".to_string(),
+        ));
+    };
+    if hdr.is_empty() || sig.is_empty() {
+        return Err(WebMcpGateError::SalesMandateError(
+            "JWS header and signature segments must be non-empty".to_string(),
+        ));
+    }
+    Ok((hdr, mid, sig))
+}
+
+fn attach_middle_jws_segment<T: Serialize>(
+    detached_jws: &str,
+    attachment: &T,
+) -> Result<String, WebMcpGateError> {
+    let (hdr, mid, sig) = split_jws_three_parts(detached_jws)?;
+    if !mid.is_empty() {
+        return Err(WebMcpGateError::SalesMandateError(
+            "expected detached JWS with empty payload segment prior to attachment".to_string(),
+        ));
+    }
+    let encoded_mid = base64url_encode(&canonicalize_jcs(attachment)?);
+    Ok(format!("{hdr}.{encoded_mid}.{sig}"))
 }
 
 #[derive(Serialize)]
@@ -298,6 +829,8 @@ struct UnsignedIntentClaims<'a> {
     buyer_company_id: &'a str,
     allowed_merchants: &'a BTreeSet<String>,
     max_amount_minor: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sd_max_amount_commitment_sha256: Option<&'a str>,
     currency: &'a str,
     allowed_categories: &'a BTreeSet<String>,
     human_present: bool,
@@ -307,40 +840,152 @@ struct UnsignedIntentClaims<'a> {
     signer_kid: &'a str,
 }
 
-/// Layer 1 AP2 `IntentMandate` (`vct: "mandate.intent.1"`, open alias `"mandate.checkout.open.1"`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Layer 1 AP2 `IntentMandate` (`vct: "mandate.intent.1"`, open alias `"mandate.checkout.open.1"`,
+/// selective-disclosure `"mandate.intent.sd.v0.2"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntentMandate {
-    #[serde(default = "default_vct_intent")]
     pub vct: String,
-    #[serde(alias = "mandate_id")]
     pub mandate_id: String,
-    #[serde(alias = "buyer_agent_id")]
     pub buyer_agent_id: String,
-    #[serde(alias = "buyer_company_id")]
     pub buyer_company_id: String,
-    #[serde(alias = "allowed_merchants")]
     pub allowed_merchants: BTreeSet<String>,
-    #[serde(alias = "max_amount_minor")]
     pub max_amount_minor: u64,
     pub currency: String,
-    #[serde(default, alias = "allowed_categories")]
     pub allowed_categories: BTreeSet<String>,
-    #[serde(alias = "human_present")]
     pub human_present: bool,
-    #[serde(alias = "issued_at_unix")]
     pub issued_at_unix: u64,
-    #[serde(alias = "expires_at_unix")]
     pub expires_at_unix: u64,
     pub nonce: String,
-    #[serde(default, alias = "signer_kid")]
     pub signer_kid: String,
-    #[serde(default, alias = "detached_jws")]
     pub detached_jws: String,
 }
 
+impl Serialize for IntentMandate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireIntentMandate<'a> {
+            vct: &'a str,
+            mandate_id: &'a str,
+            buyer_agent_id: &'a str,
+            buyer_company_id: &'a str,
+            allowed_merchants: &'a BTreeSet<String>,
+            max_amount_minor: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sd_max_amount_commitment_sha256: Option<String>,
+            currency: &'a str,
+            allowed_categories: &'a BTreeSet<String>,
+            human_present: bool,
+            issued_at_unix: u64,
+            expires_at_unix: u64,
+            nonce: &'a str,
+            signer_kid: &'a str,
+            detached_jws: &'a str,
+        }
+
+        let sd_commit = self.sd_max_amount_commitment_sha256().ok().flatten();
+        WireIntentMandate {
+            vct: &self.vct,
+            mandate_id: &self.mandate_id,
+            buyer_agent_id: &self.buyer_agent_id,
+            buyer_company_id: &self.buyer_company_id,
+            allowed_merchants: &self.allowed_merchants,
+            max_amount_minor: self.max_amount_minor,
+            sd_max_amount_commitment_sha256: sd_commit,
+            currency: &self.currency,
+            allowed_categories: &self.allowed_categories,
+            human_present: self.human_present,
+            issued_at_unix: self.issued_at_unix,
+            expires_at_unix: self.expires_at_unix,
+            nonce: &self.nonce,
+            signer_kid: &self.signer_kid,
+            detached_jws: &self.detached_jws,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for IntentMandate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawIntentMandate {
+            #[serde(default = "default_vct_intent")]
+            vct: String,
+            #[serde(alias = "mandate_id")]
+            mandate_id: String,
+            #[serde(alias = "buyer_agent_id")]
+            buyer_agent_id: String,
+            #[serde(alias = "buyer_company_id")]
+            buyer_company_id: String,
+            #[serde(alias = "allowed_merchants")]
+            allowed_merchants: BTreeSet<String>,
+            #[serde(default, alias = "max_amount_minor")]
+            max_amount_minor: u64,
+            #[serde(default, alias = "sd_max_amount_commitment_sha256")]
+            sd_max_amount_commitment_sha256: Option<String>,
+            currency: String,
+            #[serde(default, alias = "allowed_categories")]
+            allowed_categories: BTreeSet<String>,
+            #[serde(alias = "human_present")]
+            human_present: bool,
+            #[serde(alias = "issued_at_unix")]
+            issued_at_unix: u64,
+            #[serde(alias = "expires_at_unix")]
+            expires_at_unix: u64,
+            nonce: String,
+            #[serde(default, alias = "signer_kid")]
+            signer_kid: String,
+            #[serde(default, alias = "detached_jws")]
+            detached_jws: String,
+        }
+
+        let raw = RawIntentMandate::deserialize(deserializer)?;
+        let mut detached_jws = raw.detached_jws;
+        if let Some(ref commit_hex) = raw.sd_max_amount_commitment_sha256 {
+            let _ = CanonicalHex64::parse(commit_hex).map_err(D::Error::custom)?;
+            if !detached_jws.is_empty() {
+                let (_, mid, _) = split_jws_three_parts(&detached_jws).map_err(D::Error::custom)?;
+                if mid.is_empty() {
+                    let attach = IntentSdJwsAttachment {
+                        sd_max_amount_commitment_sha256: commit_hex.clone(),
+                    };
+                    detached_jws = attach_middle_jws_segment(&detached_jws, &attach)
+                        .map_err(D::Error::custom)?;
+                } else {
+                    let mid_bytes = base64url_decode(mid).map_err(D::Error::custom)?;
+                    let parsed: IntentSdJwsAttachment =
+                        serde_json::from_slice(&mid_bytes).map_err(D::Error::custom)?;
+                    if &parsed.sd_max_amount_commitment_sha256 != commit_hex {
+                        return Err(D::Error::custom(
+                            "IntentMandate sdMaxAmountCommitmentSha256 conflicts with signed JWS attachment",
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            vct: raw.vct,
+            mandate_id: raw.mandate_id,
+            buyer_agent_id: raw.buyer_agent_id,
+            buyer_company_id: raw.buyer_company_id,
+            allowed_merchants: raw.allowed_merchants,
+            max_amount_minor: raw.max_amount_minor,
+            currency: raw.currency,
+            allowed_categories: raw.allowed_categories,
+            human_present: raw.human_present,
+            issued_at_unix: raw.issued_at_unix,
+            expires_at_unix: raw.expires_at_unix,
+            nonce: raw.nonce,
+            signer_kid: raw.signer_kid,
+            detached_jws,
+        })
+    }
+}
+
 impl IntentMandate {
-    fn unsigned_claims(&self) -> UnsignedIntentClaims<'_> {
+    fn unsigned_claims<'a>(&'a self, sd_commitment: Option<&'a str>) -> UnsignedIntentClaims<'a> {
         UnsignedIntentClaims {
             vct: &self.vct,
             mandate_id: &self.mandate_id,
@@ -348,6 +993,7 @@ impl IntentMandate {
             buyer_company_id: &self.buyer_company_id,
             allowed_merchants: &self.allowed_merchants,
             max_amount_minor: self.max_amount_minor,
+            sd_max_amount_commitment_sha256: sd_commitment,
             currency: &self.currency,
             allowed_categories: &self.allowed_categories,
             human_present: self.human_present,
@@ -358,9 +1004,31 @@ impl IntentMandate {
         }
     }
 
+    /// Extracts the signed 64-hex `SD-JWT-VC` `max_amount_minor` commitment when this
+    /// [`IntentMandate`] was blinded via [`Self::sign_with_sd_disclosure`] (`SOTA-10`).
+    pub fn sd_max_amount_commitment_sha256(&self) -> Result<Option<String>, WebMcpGateError> {
+        if self.detached_jws.trim().is_empty() {
+            return Ok(None);
+        }
+        let (_, mid, _) = split_jws_three_parts(&self.detached_jws)?;
+        if mid.is_empty() {
+            return Ok(None);
+        }
+        let mid_bytes = base64url_decode(mid)?;
+        let attachment: IntentSdJwsAttachment =
+            serde_json::from_slice(&mid_bytes).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "invalid IntentMandate SD-JWT-VC attachment JSON: {e}"
+                ))
+            })?;
+        let _ = CanonicalHex64::parse(&attachment.sd_max_amount_commitment_sha256)?;
+        Ok(Some(attachment.sd_max_amount_commitment_sha256))
+    }
+
     /// Computes the 64-character lowercase hex SHA-256 digest over the RFC 8785 JCS unsigned claims.
     pub fn compute_intent_hash_sha256(&self) -> Result<String, WebMcpGateError> {
-        jcs_sha256_hex(&self.unsigned_claims())
+        let sd_commit = self.sd_max_amount_commitment_sha256()?;
+        jcs_sha256_hex(&self.unsigned_claims(sd_commit.as_deref()))
     }
 
     /// Sets `signer_kid`, signs the RFC 8785 JCS unsigned claims with `signer` using
@@ -370,9 +1038,41 @@ impl IntentMandate {
         let _ = CompanyId::parse(&self.buyer_company_id)?;
         validate_currency_code(&self.currency)?;
         self.signer_kid = signer.kid().to_string();
-        let jws = signer
-            .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::Ap2IntentMandate)?;
+        let jws = signer.sign_detached_jws_typed(
+            &self.unsigned_claims(None),
+            JwsArtifactTyp::Ap2IntentMandate,
+        )?;
         self.detached_jws = jws;
+        self.compute_intent_hash_sha256()
+    }
+
+    /// Blinds `self.max_amount_minor` to `0`, binds `SHA-256(JCS([salt, "max_amount_minor", val]))`
+    /// as a signed FIDO AP2 v0.2 `SD-JWT-VC` commitment (`SOTA-10`), signs with `signer` using
+    /// [`JwsArtifactTyp::Ap2IntentMandate`], and returns `intent_hash_sha256`.
+    pub fn sign_with_sd_disclosure(
+        &mut self,
+        signer: &Ed25519Identity,
+        disclosure: &SdJwtDisclosure,
+    ) -> Result<String, WebMcpGateError> {
+        let _ = PrincipalId::parse(&self.buyer_agent_id)?;
+        let _ = CompanyId::parse(&self.buyer_company_id)?;
+        validate_currency_code(&self.currency)?;
+        let commitment = disclosure.compute_commitment_sha256()?;
+        if self.vct == VCT_INTENT_MANDATE_V1 {
+            self.vct = VCT_INTENT_SD_JWT_V02.to_string();
+        }
+        self.max_amount_minor = 0;
+        self.signer_kid = signer.kid().to_string();
+        let raw_detached = signer.sign_detached_jws_typed(
+            &self.unsigned_claims(Some(&commitment)),
+            JwsArtifactTyp::Ap2IntentMandate,
+        )?;
+        self.detached_jws = attach_middle_jws_segment(
+            &raw_detached,
+            &IntentSdJwsAttachment {
+                sd_max_amount_commitment_sha256: commitment,
+            },
+        )?;
         self.compute_intent_hash_sha256()
     }
 
@@ -384,10 +1084,13 @@ impl IntentMandate {
         expected_vk_bytes: &[u8; 32],
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
-        if self.vct != VCT_INTENT_MANDATE_V1 && self.vct != VCT_INTENT_OPEN_ALIAS_V1 {
+        if self.vct != VCT_INTENT_MANDATE_V1
+            && self.vct != VCT_INTENT_OPEN_ALIAS_V1
+            && self.vct != VCT_INTENT_SD_JWT_V02
+        {
             return Err(WebMcpGateError::SalesMandateError(format!(
-                "invalid IntentMandate vct '{}' (expected '{}' or '{}')",
-                self.vct, VCT_INTENT_MANDATE_V1, VCT_INTENT_OPEN_ALIAS_V1
+                "invalid IntentMandate vct '{}' (expected '{}', '{}', or '{}')",
+                self.vct, VCT_INTENT_MANDATE_V1, VCT_INTENT_OPEN_ALIAS_V1, VCT_INTENT_SD_JWT_V02
             )));
         }
         if self.mandate_id.trim().is_empty()
@@ -408,11 +1111,32 @@ impl IntentMandate {
                 "IntentMandate allowed_merchants must not be empty".to_string(),
             ));
         }
-        if self.max_amount_minor == 0 {
-            return Err(WebMcpGateError::SalesMandateError(
-                "IntentMandate max_amount_minor must be > 0".to_string(),
-            ));
+
+        let sd_commit = self.sd_max_amount_commitment_sha256()?;
+        match sd_commit.as_deref() {
+            Some(_) => {
+                if self.max_amount_minor != 0 {
+                    return Err(WebMcpGateError::SalesMandateError(
+                        "SD-JWT-VC blinded IntentMandate must carry max_amount_minor == 0 on wire"
+                            .to_string(),
+                    ));
+                }
+            }
+            None => {
+                if self.vct == VCT_INTENT_SD_JWT_V02 {
+                    return Err(WebMcpGateError::SalesMandateError(
+                        "IntentMandate vct 'mandate.intent.sd.v0.2' missing signed _sd commitment"
+                            .to_string(),
+                    ));
+                }
+                if self.max_amount_minor == 0 {
+                    return Err(WebMcpGateError::SalesMandateError(
+                        "IntentMandate max_amount_minor must be > 0".to_string(),
+                    ));
+                }
+            }
         }
+
         let _ = validate_currency_code(&self.currency)?;
         if self.expires_at_unix <= self.issued_at_unix {
             return Err(WebMcpGateError::SalesMandateError(
@@ -427,9 +1151,11 @@ impl IntentMandate {
             )));
         }
 
+        let (hdr_seg, _, sig_seg) = split_jws_three_parts(&self.detached_jws)?;
+        let bare_detached = format!("{hdr_seg}..{sig_seg}");
         let header = verify_detached_jws_with_typ(
-            &self.detached_jws,
-            &self.unsigned_claims(),
+            &bare_detached,
+            &self.unsigned_claims(sd_commit.as_deref()),
             expected_vk_bytes,
             JwsArtifactTyp::Ap2IntentMandate,
         )
@@ -445,7 +1171,7 @@ impl IntentMandate {
             )));
         }
 
-        self.compute_intent_hash_sha256()
+        jcs_sha256_hex(&self.unsigned_claims(sd_commit.as_deref()))
     }
 }
 
@@ -1050,6 +1776,325 @@ impl PaymentMandate {
     }
 }
 
+/// W3C WebAuthn / FIDO2 hardware passkey assertion proving live human presence (`UP = 1`, bit `0x01`)
+/// and user verification (`UV = 1`, bit `0x04`) over a HITL approval ticket hash (`SOTA-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebAuthnHitlAssertion {
+    #[serde(alias = "credential_id")]
+    pub credential_id: String,
+    #[serde(alias = "authenticator_data", alias = "authenticator_data_b64")]
+    pub authenticator_data: String,
+    #[serde(alias = "client_data_json")]
+    pub client_data_json: String,
+    #[serde(
+        default,
+        alias = "signature_b64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signature: Option<String>,
+}
+
+impl WebAuthnHitlAssertion {
+    /// WebAuthn `authenticatorData` User Present (`UP`) flag bit (`0x01`).
+    pub const FLAG_USER_PRESENT: u8 = 0x01;
+    /// WebAuthn `authenticatorData` User Verified (`UV`) flag bit (`0x04`).
+    pub const FLAG_USER_VERIFIED: u8 = 0x04;
+
+    /// Constructs and signs an Ed25519 FIDO2/WebAuthn assertion binding `ticket_hash_sha256` with
+    /// explicit `flags` (use `FLAG_USER_PRESENT | FLAG_USER_VERIFIED` = `0x05` for valid assertions).
+    pub fn sign_ed25519_passkey_with_flags(
+        credential_id_raw: &[u8],
+        rp_origin: &str,
+        flags: u8,
+        sign_count: u32,
+        ticket_hash_sha256: &str,
+        passkey_signer: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        if credential_id_raw.is_empty() || credential_id_raw.len() > 256 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn credential_id must be 1..=256 bytes".to_string(),
+            ));
+        }
+        let parsed_origin = CanonicalOrigin::parse(rp_origin)?;
+        let ticket_hex = CanonicalHex64::parse(ticket_hash_sha256)?;
+
+        let rp_id_hash = Sha256::digest(parsed_origin.host().as_bytes());
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&rp_id_hash);
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+        let challenge_b64 = base64url_encode(&ticket_hex.to_bytes());
+        let client_data_obj = json!({
+            "type": "webauthn.get",
+            "challenge": challenge_b64,
+            "origin": parsed_origin.as_str(),
+            "crossOrigin": false,
+        });
+        let client_data_str = serde_json::to_string(&client_data_obj)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+
+        let client_data_hash = Sha256::digest(client_data_str.as_bytes());
+        let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
+        signed_msg.extend_from_slice(&auth_data);
+        signed_msg.extend_from_slice(&client_data_hash);
+
+        let sig_jws = passkey_signer.sign_detached_jws_typed(
+            &json!({
+                "webauthnSignedInputB64": base64url_encode(&signed_msg),
+            }),
+            JwsArtifactTyp::Ap2HitlTicket,
+        )?;
+
+        Ok(Self {
+            credential_id: base64url_encode(credential_id_raw),
+            authenticator_data: base64url_encode(&auth_data),
+            client_data_json: client_data_str,
+            signature: Some(sig_jws),
+        })
+    }
+
+    /// Constructs and signs a hardware-verified (`UP=1, UV=1`) Ed25519 WebAuthn HITL assertion (`SOTA-10`).
+    pub fn sign_verified_passkey(
+        credential_id_raw: &[u8],
+        rp_origin: &str,
+        sign_count: u32,
+        ticket_hash_sha256: &str,
+        passkey_signer: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        Self::sign_ed25519_passkey_with_flags(
+            credential_id_raw,
+            rp_origin,
+            Self::FLAG_USER_PRESENT | Self::FLAG_USER_VERIFIED,
+            sign_count,
+            ticket_hash_sha256,
+            passkey_signer,
+        )
+    }
+
+    /// Verifies W3C WebAuthn `authenticatorData` (`>= 37` bytes, `UP == 1`, `UV == 1`, `rpIdHash`),
+    /// `clientDataJSON` (`type == "webauthn.get"`, `crossOrigin != true`, `challenge` binding
+    /// `expected_ticket_hash_sha256`), and optional passkey signature (`SOTA-10`).
+    pub fn verify(
+        &self,
+        expected_ticket_hash_sha256: &str,
+        expected_passkey_vk: Option<&[u8; 32]>,
+        require_signature: bool,
+    ) -> Result<(), WebMcpGateError> {
+        let cred_bytes = base64url_decode(self.credential_id.trim()).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid WebAuthn credential_id base64url: {e}"
+            ))
+        })?;
+        if cred_bytes.is_empty() || cred_bytes.len() > 256 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn credential_id decoded length must be 1..=256 bytes".to_string(),
+            ));
+        }
+
+        let auth_data = base64url_decode(self.authenticator_data.trim()).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid WebAuthn authenticator_data base64url: {e}"
+            ))
+        })?;
+        if auth_data.len() < 37 {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "WebAuthn authenticator_data length {} < minimum 37 bytes",
+                auth_data.len()
+            )));
+        }
+
+        let flags = auth_data[32];
+        if (flags & Self::FLAG_USER_PRESENT) == 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn HITL assertion rejected: User Present (UP=1, bit 0x01) flag is 0"
+                    .to_string(),
+            ));
+        }
+        if (flags & Self::FLAG_USER_VERIFIED) == 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn HITL assertion rejected: User Verified (UV=1, bit 0x04) flag is 0"
+                    .to_string(),
+            ));
+        }
+
+        let raw_cd_trimmed = self.client_data_json.trim();
+        let client_data_bytes = if raw_cd_trimmed.starts_with('{') {
+            raw_cd_trimmed.as_bytes().to_vec()
+        } else {
+            base64url_decode(raw_cd_trimmed).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "invalid WebAuthn client_data_json encoding: {e}"
+                ))
+            })?
+        };
+        let client_data: Value = serde_json::from_slice(&client_data_bytes).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!("invalid WebAuthn clientDataJSON: {e}"))
+        })?;
+
+        if client_data.get("type").and_then(Value::as_str) != Some("webauthn.get") {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn clientDataJSON 'type' must equal 'webauthn.get'".to_string(),
+            ));
+        }
+        if client_data.get("crossOrigin").and_then(Value::as_bool) == Some(true) {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn crossOrigin=true assertion rejected".to_string(),
+            ));
+        }
+
+        let origin_str = client_data
+            .get("origin")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                WebMcpGateError::SalesMandateError(
+                    "WebAuthn clientDataJSON missing string 'origin'".to_string(),
+                )
+            })?;
+        let parsed_cd_origin = CanonicalOrigin::parse(origin_str)?;
+        let expected_rp_hash = Sha256::digest(parsed_cd_origin.host().as_bytes());
+        if auth_data[..32] != expected_rp_hash[..] {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn authenticatorData rpIdHash does not match SHA-256(clientDataJSON.origin.host)"
+                    .to_string(),
+            ));
+        }
+
+        let challenge_str = client_data
+            .get("challenge")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                WebMcpGateError::SalesMandateError(
+                    "WebAuthn clientDataJSON missing string 'challenge'".to_string(),
+                )
+            })?;
+        let ticket_hex = CanonicalHex64::parse(expected_ticket_hash_sha256)?;
+        let expected_b64_bytes = base64url_encode(&ticket_hex.to_bytes());
+        let expected_b64_ascii = base64url_encode(ticket_hex.as_str().as_bytes());
+        if challenge_str != ticket_hex.as_str()
+            && challenge_str != expected_b64_bytes
+            && challenge_str != expected_b64_ascii
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "WebAuthn clientDataJSON challenge does not bind expected HitlApprovalTicket SHA-256"
+                    .to_string(),
+            ));
+        }
+
+        match (&self.signature, expected_passkey_vk) {
+            (Some(sig_str), Some(vk_bytes)) => {
+                let client_data_hash = Sha256::digest(&client_data_bytes);
+                let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
+                signed_msg.extend_from_slice(&auth_data);
+                signed_msg.extend_from_slice(&client_data_hash);
+
+                if sig_str.contains("..") {
+                    let _ = verify_detached_jws_with_typ(
+                        sig_str,
+                        &json!({
+                            "webauthnSignedInputB64": base64url_encode(&signed_msg),
+                        }),
+                        vk_bytes,
+                        JwsArtifactTyp::Ap2HitlTicket,
+                    )
+                    .map_err(|e| {
+                        WebMcpGateError::SalesMandateError(format!(
+                            "WebAuthn passkey JWS signature verification failed: {e}"
+                        ))
+                    })?;
+                } else {
+                    let raw_sig = base64url_decode(sig_str).map_err(|e| {
+                        WebMcpGateError::SalesMandateError(format!(
+                            "invalid WebAuthn signature base64url: {e}"
+                        ))
+                    })?;
+                    let sig_arr: [u8; 64] = raw_sig.as_slice().try_into().map_err(|_| {
+                        WebMcpGateError::SalesMandateError(
+                            "WebAuthn Ed25519 signature must be 64 bytes".to_string(),
+                        )
+                    })?;
+                    let vk = VerifyingKey::from_bytes(vk_bytes).map_err(|e| {
+                        WebMcpGateError::SalesMandateError(format!(
+                            "invalid WebAuthn verifying key: {e}"
+                        ))
+                    })?;
+                    if vk.is_weak() {
+                        return Err(WebMcpGateError::SalesMandateError(
+                            "rejected weak WebAuthn Ed25519 public key".to_string(),
+                        ));
+                    }
+                    let signature = Signature::from_bytes(&sig_arr);
+                    vk.verify_strict(&signed_msg, &signature).map_err(|e| {
+                        WebMcpGateError::SalesMandateError(format!(
+                            "WebAuthn Ed25519 passkey signature invalid: {e}"
+                        ))
+                    })?;
+                }
+            }
+            (None, _) if require_signature => {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "SalesGatePolicy requires signed WebAuthn passkey assertion signature"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+/// Cryptographically bound payment-rail, instrument, tenant/agent principal, mid-chain failure
+/// acknowledgement, and optional WebAuthn hardware assertion claims signed inside
+/// [`HitlApprovalTicket`] (`RT-18`, `RT-21`, `SOTA-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HitlTicketScopeBinding {
+    #[serde(alias = "buyer_company_id")]
+    pub buyer_company_id: String,
+    #[serde(alias = "buyer_agent_id")]
+    pub buyer_agent_id: String,
+    #[serde(alias = "payment_rail")]
+    pub payment_rail: SalesPaymentRail,
+    #[serde(alias = "payment_instrument_ref")]
+    pub payment_instrument_ref: String,
+    #[serde(alias = "total_amount_minor")]
+    pub total_amount_minor: u64,
+    pub currency: String,
+    #[serde(
+        default,
+        alias = "acknowledged_failure_hashes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub acknowledged_failure_hashes: Vec<String>,
+    #[serde(
+        default,
+        alias = "webauthn_assertion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub webauthn_assertion: Option<WebAuthnHitlAssertion>,
+}
+
+impl HitlTicketScopeBinding {
+    /// Validates canonical company/agent identifiers, tokenized instrument reference, currency,
+    /// and 64-hex failure digests.
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        let _ = CompanyId::parse(&self.buyer_company_id)?;
+        let _ = PrincipalId::parse(&self.buyer_agent_id)?;
+        validate_tokenized_instrument_ref(&self.payment_instrument_ref)?;
+        let _ = validate_currency_code(&self.currency)?;
+        for h in &self.acknowledged_failure_hashes {
+            let _ = CanonicalHex64::parse(h).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "invalid acknowledged_failure_hashes digest '{h}': {e}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UnsignedHitlTicketClaims<'a> {
@@ -1062,37 +2107,236 @@ struct UnsignedHitlTicketClaims<'a> {
     issued_at_unix: u64,
     expires_at_unix: u64,
     signer_kid: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buyer_company_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buyer_agent_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_rail: Option<SalesPaymentRail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_instrument_ref: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_amount_minor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    currency: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acknowledged_failure_hashes: Option<&'a [String]>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsignedHitlTicketJwsClaims<'a> {
+    #[serde(flatten)]
+    core: UnsignedHitlTicketClaims<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webauthn_assertion: Option<&'a WebAuthnHitlAssertion>,
 }
 
 /// Cryptographic HITL approval grant signed by a Trusted Surface Ed25519 key and strictly pinned
-/// to `(checkout_hash_sha256, state_version, merchant_origin, tool_name)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// to `(checkout_hash_sha256, state_version, merchant_origin, tool_name)` plus optional/policy-gated
+/// [`HitlTicketScopeBinding`] (`buyer_company_id`, `buyer_agent_id`, `payment_rail`,
+/// `payment_instrument_ref`, `total_amount_minor`, `currency`, `acknowledged_failure_hashes`,
+/// `webauthn_assertion`, `RT-18`, `RT-21`, `SOTA-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HitlApprovalTicket {
-    #[serde(alias = "ticket_id")]
     pub ticket_id: String,
-    #[serde(alias = "checkout_hash_sha256")]
     pub checkout_hash_sha256: String,
-    #[serde(alias = "state_version")]
     pub state_version: u64,
-    #[serde(alias = "merchant_origin")]
     pub merchant_origin: String,
-    #[serde(alias = "tool_name")]
     pub tool_name: String,
-    #[serde(alias = "approver_id")]
     pub approver_id: String,
-    #[serde(alias = "issued_at_unix")]
     pub issued_at_unix: u64,
-    #[serde(alias = "expires_at_unix")]
     pub expires_at_unix: u64,
-    #[serde(default, alias = "signer_kid")]
     pub signer_kid: String,
-    #[serde(default, alias = "detached_jws")]
     pub detached_jws: String,
 }
 
+impl Serialize for HitlApprovalTicket {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireHitlApprovalTicket<'a> {
+            ticket_id: &'a str,
+            checkout_hash_sha256: &'a str,
+            state_version: u64,
+            merchant_origin: &'a str,
+            tool_name: &'a str,
+            approver_id: &'a str,
+            issued_at_unix: u64,
+            expires_at_unix: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            buyer_company_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            buyer_agent_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            payment_rail: Option<SalesPaymentRail>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            payment_instrument_ref: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            total_amount_minor: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            currency: Option<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            acknowledged_failure_hashes: Vec<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            webauthn_assertion: Option<WebAuthnHitlAssertion>,
+            signer_kid: &'a str,
+            detached_jws: &'a str,
+        }
+
+        let binding = self.scope_binding().ok().flatten();
+        WireHitlApprovalTicket {
+            ticket_id: &self.ticket_id,
+            checkout_hash_sha256: &self.checkout_hash_sha256,
+            state_version: self.state_version,
+            merchant_origin: &self.merchant_origin,
+            tool_name: &self.tool_name,
+            approver_id: &self.approver_id,
+            issued_at_unix: self.issued_at_unix,
+            expires_at_unix: self.expires_at_unix,
+            buyer_company_id: binding.as_ref().map(|b| b.buyer_company_id.clone()),
+            buyer_agent_id: binding.as_ref().map(|b| b.buyer_agent_id.clone()),
+            payment_rail: binding.as_ref().map(|b| b.payment_rail),
+            payment_instrument_ref: binding.as_ref().map(|b| b.payment_instrument_ref.clone()),
+            total_amount_minor: binding.as_ref().map(|b| b.total_amount_minor),
+            currency: binding.as_ref().map(|b| b.currency.clone()),
+            acknowledged_failure_hashes: binding
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.acknowledged_failure_hashes.clone()),
+            webauthn_assertion: binding.and_then(|b| b.webauthn_assertion),
+            signer_kid: &self.signer_kid,
+            detached_jws: &self.detached_jws,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HitlApprovalTicket {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawHitlApprovalTicket {
+            #[serde(alias = "ticket_id")]
+            ticket_id: String,
+            #[serde(alias = "checkout_hash_sha256")]
+            checkout_hash_sha256: String,
+            #[serde(alias = "state_version")]
+            state_version: u64,
+            #[serde(alias = "merchant_origin")]
+            merchant_origin: String,
+            #[serde(alias = "tool_name")]
+            tool_name: String,
+            #[serde(alias = "approver_id")]
+            approver_id: String,
+            #[serde(alias = "issued_at_unix")]
+            issued_at_unix: u64,
+            #[serde(alias = "expires_at_unix")]
+            expires_at_unix: u64,
+            #[serde(default, alias = "buyer_company_id")]
+            buyer_company_id: Option<String>,
+            #[serde(default, alias = "buyer_agent_id")]
+            buyer_agent_id: Option<String>,
+            #[serde(default, alias = "payment_rail")]
+            payment_rail: Option<SalesPaymentRail>,
+            #[serde(default, alias = "payment_instrument_ref")]
+            payment_instrument_ref: Option<String>,
+            #[serde(default, alias = "total_amount_minor")]
+            total_amount_minor: Option<u64>,
+            #[serde(default)]
+            currency: Option<String>,
+            #[serde(default, alias = "acknowledged_failure_hashes")]
+            acknowledged_failure_hashes: Vec<String>,
+            #[serde(default, alias = "webauthn_assertion")]
+            webauthn_assertion: Option<WebAuthnHitlAssertion>,
+            #[serde(default, alias = "signer_kid")]
+            signer_kid: String,
+            #[serde(default, alias = "detached_jws")]
+            detached_jws: String,
+        }
+
+        let raw = RawHitlApprovalTicket::deserialize(deserializer)?;
+        let has_any_scope_field = raw.buyer_company_id.is_some()
+            || raw.buyer_agent_id.is_some()
+            || raw.payment_rail.is_some()
+            || raw.payment_instrument_ref.is_some()
+            || raw.total_amount_minor.is_some()
+            || raw.currency.is_some()
+            || !raw.acknowledged_failure_hashes.is_empty()
+            || raw.webauthn_assertion.is_some();
+
+        let mut detached_jws = raw.detached_jws;
+        if has_any_scope_field {
+            let (
+                Some(buyer_company_id),
+                Some(buyer_agent_id),
+                Some(payment_rail),
+                Some(payment_instrument_ref),
+                Some(total_amount_minor),
+                Some(currency),
+            ) = (
+                raw.buyer_company_id,
+                raw.buyer_agent_id,
+                raw.payment_rail,
+                raw.payment_instrument_ref,
+                raw.total_amount_minor,
+                raw.currency,
+            )
+            else {
+                return Err(D::Error::custom(
+                    "bound HitlApprovalTicket requires buyerCompanyId, buyerAgentId, paymentRail, paymentInstrumentRef, totalAmountMinor, and currency",
+                ));
+            };
+            let wire_binding = HitlTicketScopeBinding {
+                buyer_company_id,
+                buyer_agent_id,
+                payment_rail,
+                payment_instrument_ref,
+                total_amount_minor,
+                currency,
+                acknowledged_failure_hashes: raw.acknowledged_failure_hashes,
+                webauthn_assertion: raw.webauthn_assertion,
+            };
+            wire_binding.validate().map_err(D::Error::custom)?;
+
+            if !detached_jws.is_empty() {
+                let (_, mid, _) = split_jws_three_parts(&detached_jws).map_err(D::Error::custom)?;
+                if mid.is_empty() {
+                    detached_jws = attach_middle_jws_segment(&detached_jws, &wire_binding)
+                        .map_err(D::Error::custom)?;
+                } else {
+                    let mid_bytes = base64url_decode(mid).map_err(D::Error::custom)?;
+                    let jws_binding: HitlTicketScopeBinding =
+                        serde_json::from_slice(&mid_bytes).map_err(D::Error::custom)?;
+                    if jws_binding != wire_binding {
+                        return Err(D::Error::custom(
+                            "HitlApprovalTicket JSON scope fields conflict with signed JWS binding",
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            ticket_id: raw.ticket_id,
+            checkout_hash_sha256: raw.checkout_hash_sha256,
+            state_version: raw.state_version,
+            merchant_origin: raw.merchant_origin,
+            tool_name: raw.tool_name,
+            approver_id: raw.approver_id,
+            issued_at_unix: raw.issued_at_unix,
+            expires_at_unix: raw.expires_at_unix,
+            signer_kid: raw.signer_kid,
+            detached_jws,
+        })
+    }
+}
+
 impl HitlApprovalTicket {
-    fn unsigned_claims(&self) -> UnsignedHitlTicketClaims<'_> {
+    fn core_claims<'a>(
+        &'a self,
+        signer_kid: &'a str,
+        binding: Option<&'a HitlTicketScopeBinding>,
+    ) -> UnsignedHitlTicketClaims<'a> {
         UnsignedHitlTicketClaims {
             ticket_id: &self.ticket_id,
             checkout_hash_sha256: &self.checkout_hash_sha256,
@@ -1102,29 +2346,136 @@ impl HitlApprovalTicket {
             approver_id: &self.approver_id,
             issued_at_unix: self.issued_at_unix,
             expires_at_unix: self.expires_at_unix,
-            signer_kid: &self.signer_kid,
+            signer_kid,
+            buyer_company_id: binding.map(|b| b.buyer_company_id.as_str()),
+            buyer_agent_id: binding.map(|b| b.buyer_agent_id.as_str()),
+            payment_rail: binding.map(|b| b.payment_rail),
+            payment_instrument_ref: binding.map(|b| b.payment_instrument_ref.as_str()),
+            total_amount_minor: binding.map(|b| b.total_amount_minor),
+            currency: binding.map(|b| b.currency.as_str()),
+            acknowledged_failure_hashes: binding.map(|b| b.acknowledged_failure_hashes.as_slice()),
         }
+    }
+
+    fn full_jws_claims<'a>(
+        &'a self,
+        signer_kid: &'a str,
+        binding: Option<&'a HitlTicketScopeBinding>,
+    ) -> UnsignedHitlTicketJwsClaims<'a> {
+        UnsignedHitlTicketJwsClaims {
+            core: self.core_claims(signer_kid, binding),
+            webauthn_assertion: binding.and_then(|b| b.webauthn_assertion.as_ref()),
+        }
+    }
+
+    /// Extracts the signed [`HitlTicketScopeBinding`] attached to this ticket, when present.
+    pub fn scope_binding(&self) -> Result<Option<HitlTicketScopeBinding>, WebMcpGateError> {
+        if self.detached_jws.trim().is_empty() {
+            return Ok(None);
+        }
+        let (_, mid, _) = split_jws_three_parts(&self.detached_jws)?;
+        if mid.is_empty() {
+            return Ok(None);
+        }
+        let mid_bytes = base64url_decode(mid)?;
+        let binding: HitlTicketScopeBinding = serde_json::from_slice(&mid_bytes).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid HitlApprovalTicket scope binding JSON: {e}"
+            ))
+        })?;
+        binding.validate()?;
+        Ok(Some(binding))
+    }
+
+    /// Precomputes the canonical 64-hex `ticket_hash_sha256` for a bound ticket before sealing
+    /// (allowing hardware FIDO2 passkeys to sign `ticket_hash_sha256` in `clientDataJSON.challenge`
+    /// prior to [`Self::sign_bound`], `SOTA-10`).
+    pub fn compute_bound_ticket_hash_sha256(
+        &self,
+        binding: &HitlTicketScopeBinding,
+        signer_kid: &str,
+    ) -> Result<String, WebMcpGateError> {
+        binding.validate()?;
+        jcs_sha256_hex(&self.core_claims(signer_kid, Some(binding)))
     }
 
     /// Computes the 64-character lowercase hex SHA-256 digest over the RFC 8785 JCS unsigned claims.
     pub fn compute_ticket_hash_sha256(&self) -> Result<String, WebMcpGateError> {
-        jcs_sha256_hex(&self.unsigned_claims())
+        let binding = self.scope_binding()?;
+        jcs_sha256_hex(&self.core_claims(&self.signer_kid, binding.as_ref()))
     }
 
-    /// Signs the ticket with `hitl_surface_signer` using [`JwsArtifactTyp::Ap2HitlTicket`]
+    /// Signs a legacy/base ticket with `hitl_surface_signer` using [`JwsArtifactTyp::Ap2HitlTicket`]
     /// and returns `ticket_hash_sha256`.
+    ///
+    /// Prefer [`Self::sign_bound`] or [`Self::sign_for_checkout`] in `v0.4.0` callers to bind
+    /// payment rail, tokenized instrument, principal identity, mid-chain failure hashes, and
+    /// optional WebAuthn `UV=1` passkey assertions (`RT-18`, `RT-21`, `SOTA-10`).
     pub fn sign_with(
         &mut self,
         hitl_surface_signer: &Ed25519Identity,
     ) -> Result<String, WebMcpGateError> {
         self.signer_kid = hitl_surface_signer.kid().to_string();
-        self.detached_jws = hitl_surface_signer
-            .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::Ap2HitlTicket)?;
+        self.detached_jws = hitl_surface_signer.sign_detached_jws_typed(
+            &self.core_claims(&self.signer_kid, None),
+            JwsArtifactTyp::Ap2HitlTicket,
+        )?;
         self.compute_ticket_hash_sha256()
     }
 
+    /// Signs this ticket together with a strict [`HitlTicketScopeBinding`] (`RT-18`, `RT-21`,
+    /// `SOTA-10`) using [`JwsArtifactTyp::Ap2HitlTicket`], returning `ticket_hash_sha256`.
+    pub fn sign_bound(
+        &mut self,
+        binding: &HitlTicketScopeBinding,
+        hitl_surface_signer: &Ed25519Identity,
+    ) -> Result<String, WebMcpGateError> {
+        binding.validate()?;
+        self.signer_kid = hitl_surface_signer.kid().to_string();
+        let ticket_hash = self.compute_bound_ticket_hash_sha256(binding, &self.signer_kid)?;
+        if let Some(ref assertion) = binding.webauthn_assertion {
+            assertion.verify(
+                &ticket_hash,
+                Some(&hitl_surface_signer.verifying_key_bytes()),
+                assertion.signature.is_some(),
+            )?;
+        }
+        let raw_detached = hitl_surface_signer.sign_detached_jws_typed(
+            &self.full_jws_claims(&self.signer_kid, Some(binding)),
+            JwsArtifactTyp::Ap2HitlTicket,
+        )?;
+        self.detached_jws = attach_middle_jws_segment(&raw_detached, binding)?;
+        Ok(ticket_hash)
+    }
+
+    /// Convenience helper binding `(intent, cart, payment, acknowledged_failure_hashes,
+    /// webauthn_assertion)` directly into this [`HitlApprovalTicket`] and signing with
+    /// `hitl_surface_signer` (`RT-18`, `RT-21`, `SOTA-10`).
+    pub fn sign_for_checkout(
+        &mut self,
+        intent: &IntentMandate,
+        cart: &CartMandate,
+        payment: &PaymentMandate,
+        acknowledged_failure_hashes: Vec<String>,
+        webauthn_assertion: Option<WebAuthnHitlAssertion>,
+        hitl_surface_signer: &Ed25519Identity,
+    ) -> Result<String, WebMcpGateError> {
+        let binding = HitlTicketScopeBinding {
+            buyer_company_id: intent.buyer_company_id.clone(),
+            buyer_agent_id: intent.buyer_agent_id.clone(),
+            payment_rail: payment.payment_rail,
+            payment_instrument_ref: payment.payment_instrument_ref.clone(),
+            total_amount_minor: cart.total_amount_minor,
+            currency: cart.currency.clone(),
+            acknowledged_failure_hashes,
+            webauthn_assertion,
+        };
+        self.sign_bound(&binding, hitl_surface_signer)
+    }
+
     /// Verifies expiry, exact binding to `(checkout_hash_sha256, state_version, merchant_origin, tool_name)`,
-    /// and Trusted Surface Ed25519 JWS signature (`typ = "ap2-hitl-ticket+jws"`), returning `ticket_hash_sha256`.
+    /// optional attached WebAuthn assertion, and Trusted Surface Ed25519 JWS signature
+    /// (`typ = "ap2-hitl-ticket+jws"`), returning `ticket_hash_sha256`.
     pub fn verify_binding(
         &self,
         expected_surface_vk: &[u8; 32],
@@ -1134,6 +2485,29 @@ impl HitlApprovalTicket {
         expected_tool_name: &str,
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
+        let (ticket_hash, _) = self.verify_binding_and_extract_scope(
+            expected_surface_vk,
+            expected_checkout_hash,
+            expected_state_version,
+            expected_merchant_origin,
+            expected_tool_name,
+            now_unix,
+            false,
+        )?;
+        Ok(ticket_hash)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_binding_and_extract_scope(
+        &self,
+        expected_surface_vk: &[u8; 32],
+        expected_checkout_hash: &str,
+        expected_state_version: u64,
+        expected_merchant_origin: &str,
+        expected_tool_name: &str,
+        now_unix: u64,
+        require_webauthn_sig: bool,
+    ) -> Result<(String, Option<HitlTicketScopeBinding>), WebMcpGateError> {
         if self.ticket_id.trim().is_empty()
             || self.approver_id.trim().is_empty()
             || self.signer_kid.trim().is_empty()
@@ -1177,12 +2551,24 @@ impl HitlApprovalTicket {
             )));
         }
 
-        let hdr = verify_detached_jws_with_typ(
-            &self.detached_jws,
-            &self.unsigned_claims(),
-            expected_surface_vk,
-            JwsArtifactTyp::Ap2HitlTicket,
-        )
+        let binding = self.scope_binding()?;
+        let (hdr_seg, _, sig_seg) = split_jws_three_parts(&self.detached_jws)?;
+        let bare_detached = format!("{hdr_seg}..{sig_seg}");
+
+        let hdr = match binding.as_ref() {
+            Some(b) => verify_detached_jws_with_typ(
+                &bare_detached,
+                &self.full_jws_claims(&self.signer_kid, Some(b)),
+                expected_surface_vk,
+                JwsArtifactTyp::Ap2HitlTicket,
+            ),
+            None => verify_detached_jws_with_typ(
+                &bare_detached,
+                &self.core_claims(&self.signer_kid, None),
+                expected_surface_vk,
+                JwsArtifactTyp::Ap2HitlTicket,
+            ),
+        }
         .map_err(|e| {
             WebMcpGateError::SalesMandateError(format!(
                 "HitlApprovalTicket Ed25519 JWS verification failed: {e}"
@@ -1195,7 +2581,128 @@ impl HitlApprovalTicket {
             )));
         }
 
-        self.compute_ticket_hash_sha256()
+        let ticket_hash = jcs_sha256_hex(&self.core_claims(&self.signer_kid, binding.as_ref()))?;
+        if let Some(ref b) = binding
+            && let Some(ref assertion) = b.webauthn_assertion
+        {
+            assertion.verify(
+                &ticket_hash,
+                Some(expected_surface_vk),
+                require_webauthn_sig,
+            )?;
+        }
+
+        Ok((ticket_hash, binding))
+    }
+
+    /// Verifies full HITL ticket cryptographic binding, rail/instrument/principal/amount/currency
+    /// parity (`RT-18`), mid-chain failure hash coverage (`RT-21`), and WebAuthn `UV=1` policy
+    /// requirements (`SOTA-10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_checkout_scope(
+        &self,
+        expected_surface_vk: &[u8; 32],
+        intent: &IntentMandate,
+        cart: &CartMandate,
+        payment: &PaymentMandate,
+        expected_checkout_hash: &str,
+        expected_state_version: u64,
+        expected_merchant_origin: &str,
+        expected_tool_name: &str,
+        unacknowledged_failure_hashes: &[String],
+        require_payment_binding: bool,
+        require_webauthn_uv: bool,
+        now_unix: u64,
+    ) -> Result<String, WebMcpGateError> {
+        let (ticket_hash, binding_opt) = self.verify_binding_and_extract_scope(
+            expected_surface_vk,
+            expected_checkout_hash,
+            expected_state_version,
+            expected_merchant_origin,
+            expected_tool_name,
+            now_unix,
+            require_webauthn_uv,
+        )?;
+
+        if let Some(ref b) = binding_opt {
+            if b.buyer_company_id != intent.buyer_company_id {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "HitlApprovalTicket buyer_company_id '{}' != intent.buyer_company_id '{}'",
+                    b.buyer_company_id, intent.buyer_company_id
+                )));
+            }
+            if b.buyer_agent_id != intent.buyer_agent_id {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "HitlApprovalTicket buyer_agent_id '{}' != intent.buyer_agent_id '{}'",
+                    b.buyer_agent_id, intent.buyer_agent_id
+                )));
+            }
+            if b.payment_rail != payment.payment_rail {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "HitlApprovalTicket post-approval rail swap blocked: approved {:?}, presented {:?}",
+                    b.payment_rail, payment.payment_rail
+                )));
+            }
+            if b.payment_instrument_ref != payment.payment_instrument_ref {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "HitlApprovalTicket post-approval payment_instrument_ref swap blocked"
+                        .to_string(),
+                ));
+            }
+            if b.total_amount_minor != cart.total_amount_minor
+                || b.total_amount_minor != payment.payment_amount_minor
+            {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "HitlApprovalTicket total_amount_minor ({}) != cart/payment total ({})",
+                    b.total_amount_minor, cart.total_amount_minor
+                )));
+            }
+            if b.currency != cart.currency || b.currency != payment.currency {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "HitlApprovalTicket currency '{}' != cart/payment currency '{}'",
+                    b.currency, cart.currency
+                )));
+            }
+            let ack_set: BTreeSet<&str> = b
+                .acknowledged_failure_hashes
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for req_hash in unacknowledged_failure_hashes {
+                if !ack_set.contains(req_hash.as_str()) {
+                    return Err(WebMcpGateError::SalesMandateError(format!(
+                        "Pizza Coupon Guard (RT-21): HitlApprovalTicket missing acknowledgement for mid-chain failure hash '{req_hash}'"
+                    )));
+                }
+            }
+            if require_webauthn_uv && b.webauthn_assertion.is_none() {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "SalesGatePolicy requires WebAuthn UV=1 hardware passkey assertion on HitlApprovalTicket"
+                        .to_string(),
+                ));
+            }
+        } else {
+            if !unacknowledged_failure_hashes.is_empty() {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "Pizza Coupon Guard (RT-21): unacknowledged mid-chain failures require bound HitlApprovalTicket acknowledging every failure hash"
+                        .to_string(),
+                ));
+            }
+            if require_payment_binding {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "SalesGatePolicy requires payment-rail & instrument binding on HitlApprovalTicket (RT-18)"
+                        .to_string(),
+                ));
+            }
+            if require_webauthn_uv {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "SalesGatePolicy requires WebAuthn UV=1 hardware passkey assertion on HitlApprovalTicket (SOTA-10)"
+                        .to_string(),
+                ));
+            }
+        }
+
+        Ok(ticket_hash)
     }
 }
 
@@ -1239,7 +2746,65 @@ pub struct HitlSurfaceKeyRecord {
     pub allowed_company_ids: BTreeSet<CompanyId>,
 }
 
-/// Fail-closed policy governing UCP/AP2 sales mandate verification, HNP autonomous ceilings, and
+/// Per-currency per-transaction and rolling-window cumulative autonomous HNP spend ceiling (`RT-19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HnpCurrencyBudget {
+    pub spec: CurrencySpec,
+    #[serde(alias = "max_per_tx_minor")]
+    pub max_per_tx_minor: u64,
+    #[serde(alias = "max_rolling_window_minor")]
+    pub max_rolling_window_minor: u64,
+    #[serde(alias = "rolling_window_secs")]
+    pub rolling_window_secs: u64,
+}
+
+impl HnpCurrencyBudget {
+    /// Constructs a validated per-currency HNP budget policy (`RT-19`).
+    pub fn new(
+        code: CurrencyCode,
+        max_per_tx_minor: u64,
+        max_rolling_window_minor: u64,
+        rolling_window_secs: u64,
+    ) -> Result<Self, WebMcpGateError> {
+        let budget = Self {
+            spec: CurrencySpec::from_code(code),
+            max_per_tx_minor,
+            max_rolling_window_minor,
+            rolling_window_secs,
+        };
+        budget.validate(code)?;
+        Ok(budget)
+    }
+
+    /// Verifies currency decimal precision, positive rolling window duration, and `max_per_tx <= max_rolling`.
+    pub fn validate(&self, expected_code: CurrencyCode) -> Result<(), WebMcpGateError> {
+        if self.spec.code != expected_code
+            || self.spec.minor_decimals != expected_code.minor_decimals()
+        {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HnpCurrencyBudget currency/decimal mismatch for '{}': got {:?} ({} decimals)",
+                expected_code, self.spec.code, self.spec.minor_decimals
+            )));
+        }
+        if self.rolling_window_secs == 0 {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HnpCurrencyBudget for '{}' requires rolling_window_secs > 0",
+                expected_code
+            )));
+        }
+        if self.max_per_tx_minor > self.max_rolling_window_minor {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "HnpCurrencyBudget for '{}' has max_per_tx_minor ({}) > max_rolling_window_minor ({})",
+                expected_code, self.max_per_tx_minor, self.max_rolling_window_minor
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Fail-closed policy governing UCP/AP2 sales mandate verification, per-currency rolling HNP
+/// autonomous ceilings (`RT-19`), HITL scope/WebAuthn requirements (`RT-18`, `SOTA-10`), and
 /// principal-bound Ed25519 key rings (`RT-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1248,6 +2813,12 @@ pub struct SalesGatePolicy {
     pub require_security_locked_ucp: bool,
     pub allow_autonomous_hnp: bool,
     pub hnp_spend_ceiling_minor: u64,
+    #[serde(default, alias = "hnp_budgets_by_currency")]
+    pub hnp_budgets_by_currency: BTreeMap<CurrencyCode, HnpCurrencyBudget>,
+    #[serde(default, alias = "require_hitl_payment_binding")]
+    pub require_hitl_payment_binding: bool,
+    #[serde(default, alias = "require_webauthn_uv_hitl")]
+    pub require_webauthn_uv_hitl: bool,
     #[serde(default, alias = "buyer_key_records")]
     pub buyer_key_records: BTreeMap<String, BuyerKeyRecord>,
     #[serde(default, alias = "merchant_key_records")]
@@ -1271,6 +2842,9 @@ impl Default for SalesGatePolicy {
             require_security_locked_ucp: true,
             allow_autonomous_hnp: false,
             hnp_spend_ceiling_minor: 0,
+            hnp_budgets_by_currency: BTreeMap::new(),
+            require_hitl_payment_binding: false,
+            require_webauthn_uv_hitl: false,
             buyer_key_records: BTreeMap::new(),
             merchant_key_records: BTreeMap::new(),
             hitl_surface_key_records: BTreeMap::new(),
@@ -1538,17 +3112,74 @@ impl SalesGatePolicy {
         })?;
         self.resolve_bound_buyer_key(kid, &rec.buyer_company_id, expected_agent)
     }
+
+    /// Registers a validated [`HnpCurrencyBudget`] for `budget.spec.code` (`RT-19`).
+    pub fn set_hnp_currency_budget(
+        &mut self,
+        budget: HnpCurrencyBudget,
+    ) -> Result<(), WebMcpGateError> {
+        budget.validate(budget.spec.code)?;
+        self.hnp_budgets_by_currency
+            .insert(budget.spec.code, budget);
+        Ok(())
+    }
+
+    /// Resolves the active [`HnpCurrencyBudget`] for `currency` (`RT-19`).
+    ///
+    /// - When `hnp_budgets_by_currency` is configured, validates all configured entries and returns
+    ///   `Ok(Some(budget))` **only** if `currency.code` is explicitly registered (`None` fails closed
+    ///   for unconfigured HNP currencies).
+    /// - When `hnp_budgets_by_currency` is empty and legacy `hnp_spend_ceiling_minor > 0` is set,
+    ///   scopes the legacy ceiling to `CurrencyCode::USD` (and 6-decimal `CurrencyCode::USDC` strictly
+    ///   on `SalesPaymentRail::UsdcX402`, where `1` minor unit = `$0.000001` <= `$0.01`) with rolling
+    ///   24-hour cumulative anti-smurfing tracking, rejecting `JPY`/`EUR`/`GBP`/`KWD` fail-closed.
+    pub fn resolve_hnp_currency_budget(
+        &self,
+        currency: CurrencySpec,
+        payment_rail: SalesPaymentRail,
+    ) -> Result<Option<HnpCurrencyBudget>, WebMcpGateError> {
+        if !self.hnp_budgets_by_currency.is_empty() {
+            for (&code, budget) in &self.hnp_budgets_by_currency {
+                budget.validate(code)?;
+            }
+            return Ok(self.hnp_budgets_by_currency.get(&currency.code).copied());
+        }
+        if self.hnp_spend_ceiling_minor == 0 {
+            return Ok(None);
+        }
+        match currency.code {
+            CurrencyCode::USD => Ok(Some(HnpCurrencyBudget {
+                spec: CurrencySpec::from_code(CurrencyCode::USD),
+                max_per_tx_minor: self.hnp_spend_ceiling_minor,
+                max_rolling_window_minor: self.hnp_spend_ceiling_minor,
+                rolling_window_secs: DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS,
+            })),
+            CurrencyCode::USDC if payment_rail == SalesPaymentRail::UsdcX402 => {
+                Ok(Some(HnpCurrencyBudget {
+                    spec: CurrencySpec::from_code(CurrencyCode::USDC),
+                    max_per_tx_minor: self.hnp_spend_ceiling_minor,
+                    max_rolling_window_minor: self.hnp_spend_ceiling_minor,
+                    rolling_window_secs: DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
+const MAX_HNP_WINDOW_EVENTS_PER_BUCKET: usize = 4_096;
+
 /// Replay and mutated-retry prevention ledger tracking `(idempotency_key -> checkout_hash_sha256)`,
-/// spent [`IntentMandate`] nonces, spent [`HitlApprovalTicket`] IDs, and single-spend accepted
-/// negotiation proposal hashes (`RT-04`, `RT-18`).
+/// spent [`IntentMandate`] nonces, spent [`HitlApprovalTicket`] IDs, single-spend accepted
+/// negotiation proposal hashes, and per-`(CompanyId, PrincipalId, CurrencyCode)` rolling cumulative
+/// HNP spend (`RT-04`, `RT-18`, `RT-19`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdempotencyLedger {
     by_idempotency_key: BTreeMap<String, String>,
     spent_intent_nonces: BTreeSet<String>,
     spent_accepted_proposals: BTreeSet<String>,
     spent_hitl_tickets: BTreeSet<String>,
+    rolling_hnp_spend: BTreeMap<(CompanyId, PrincipalId, CurrencyCode), Vec<(u64, u64)>>,
 }
 
 impl IdempotencyLedger {
@@ -1707,6 +3338,56 @@ impl IdempotencyLedger {
         }
         Ok(())
     }
+
+    /// Computes cumulative autonomous HNP spend for `(company, agent, currency)` within
+    /// `(now_unix - rolling_window_secs, +inf)` using checked `u64` arithmetic (`RT-19`).
+    ///
+    /// Future-dated entries (`ts > now_unix`) remain active so backdating `now_unix` can never
+    /// evade the rolling cumulative budget window.
+    pub fn rolling_hnp_spent_minor(
+        &self,
+        company: &CompanyId,
+        agent: &PrincipalId,
+        currency: CurrencyCode,
+        rolling_window_secs: u64,
+        now_unix: u64,
+    ) -> Result<u64, WebMcpGateError> {
+        let key = (company.clone(), agent.clone(), currency);
+        let Some(events) = self.rolling_hnp_spend.get(&key) else {
+            return Ok(0);
+        };
+        let mut sum = 0_u64;
+        for &(ts, amount) in events {
+            if ts.saturating_add(rolling_window_secs) > now_unix {
+                sum = checked_add_u64(sum, amount)
+                    .map_err(|e| e.into_gate_error("rolling_hnp_spent_minor overflow"))?;
+            }
+        }
+        Ok(sum)
+    }
+
+    /// Records a settled autonomous HNP transaction of `amount_minor` at `now_unix` (`RT-19`).
+    pub fn record_hnp_spend(
+        &mut self,
+        company: CompanyId,
+        agent: PrincipalId,
+        currency: CurrencyCode,
+        rolling_window_secs: u64,
+        now_unix: u64,
+        amount_minor: u64,
+    ) -> Result<(), WebMcpGateError> {
+        let key = (company, agent, currency);
+        let bucket = self.rolling_hnp_spend.entry(key).or_default();
+        bucket.retain(|&(ts, _)| ts.saturating_add(rolling_window_secs) > now_unix);
+        if bucket.len() >= MAX_HNP_WINDOW_EVENTS_PER_BUCKET {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "IdempotencyLedger.rolling_hnp_spend".to_string(),
+                limit: MAX_HNP_WINDOW_EVENTS_PER_BUCKET,
+            });
+        }
+        bucket.push((now_unix, amount_minor));
+        Ok(())
+    }
 }
 
 /// Ed25519-attested settlement receipt emitted when [`verify_ap2_checkout_gate`] authorizes a
@@ -1831,6 +3512,279 @@ pub struct Ap2CheckoutGateInput<'a> {
     pub previous_receipt_hash: Option<String>,
 }
 
+/// Extended `v0.4.0` security evidence attached to an AP2 checkout verification (`RT-21`,
+/// `SOTA-04`, `SOTA-10`):
+/// - `unacknowledged_failure_hashes`: mid-chain coupon/step failure SHA-256 digests ("Pizza Coupon Guard")
+///   that forbid autonomous HNP and require explicit human countersignature inside [`HitlApprovalTicket`].
+/// - `required_quote_provenance`: CaMeL session-pinned [`ProvenanceRecord`] cross-checked against
+///   `(origin, quote_id, sku, unit_price_minor, currency, state_version)`.
+/// - `sd_disclosures`: FIDO AP2 v0.2 salted `_sd` selective-disclosure preimages revealing
+///   `max_amount_minor` for blinded [`IntentMandate`]s.
+#[derive(Debug, Clone, Default)]
+pub struct Ap2CheckoutSecurityContext<'a> {
+    pub unacknowledged_failure_hashes: &'a [String],
+    pub required_quote_provenance: Option<&'a ProvenanceRecord>,
+    pub sd_disclosures: &'a [SdJwtDisclosure],
+}
+
+impl<'a> Ap2CheckoutSecurityContext<'a> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            unacknowledged_failure_hashes: &[],
+            required_quote_provenance: None,
+            sd_disclosures: &[],
+        }
+    }
+
+    #[must_use]
+    pub const fn with_unacknowledged_failure_hashes(mut self, hashes: &'a [String]) -> Self {
+        self.unacknowledged_failure_hashes = hashes;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_required_quote_provenance(
+        mut self,
+        provenance: Option<&'a ProvenanceRecord>,
+    ) -> Self {
+        self.required_quote_provenance = provenance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sd_disclosures(mut self, disclosures: &'a [SdJwtDisclosure]) -> Self {
+        self.sd_disclosures = disclosures;
+        self
+    }
+}
+
+fn scan_mandate_triplet_pci_and_sad(
+    intent: &IntentMandate,
+    cart: &CartMandate,
+    payment: &PaymentMandate,
+    hitl_ticket: Option<&HitlApprovalTicket>,
+) -> Result<(), WebMcpGateError> {
+    scan_pci_pan_and_sad_linear("intent.mandate_id", &intent.mandate_id)?;
+    scan_pci_pan_and_sad_linear("intent.buyer_agent_id", &intent.buyer_agent_id)?;
+    scan_pci_pan_and_sad_linear("intent.buyer_company_id", &intent.buyer_company_id)?;
+    scan_pci_pan_and_sad_linear("intent.currency", &intent.currency)?;
+    scan_pci_pan_and_sad_linear("intent.nonce", &intent.nonce)?;
+    for merchant in &intent.allowed_merchants {
+        scan_pci_pan_and_sad_linear("intent.allowed_merchants", merchant)?;
+    }
+    for cat in &intent.allowed_categories {
+        scan_pci_pan_and_sad_linear("intent.allowed_categories", cat)?;
+    }
+
+    scan_pci_pan_and_sad_linear("cart.cart_id", &cart.cart_id)?;
+    scan_pci_pan_and_sad_linear("cart.quote_id", &cart.quote_id)?;
+    scan_pci_pan_and_sad_linear("cart.merchant_id", &cart.merchant_id)?;
+    scan_pci_pan_and_sad_linear("cart.merchant_origin", &cart.merchant_origin)?;
+    scan_pci_pan_and_sad_linear("cart.currency", &cart.currency)?;
+    for item in &cart.line_items {
+        scan_pci_pan_and_sad_linear("cart.line_items.sku", &item.sku)?;
+        scan_pci_pan_and_sad_linear("cart.line_items.name", &item.name)?;
+        scan_pci_pan_and_sad_linear("cart.line_items.category", &item.category)?;
+    }
+    if let Some(ref terms) = cart.negotiated_terms
+        && let Some(ref neg_id) = terms.negotiation_id
+    {
+        scan_pci_pan_and_sad_linear("cart.negotiated_terms.negotiation_id", neg_id)?;
+    }
+
+    scan_pci_pan_and_sad_linear("payment.mandate_id", &payment.mandate_id)?;
+    scan_pci_pan_and_sad_linear("payment.payee_merchant_id", &payment.payee_merchant_id)?;
+    scan_pci_pan_and_sad_linear("payment.currency", &payment.currency)?;
+    scan_pci_pan_and_sad_linear(
+        "payment.payment_instrument_ref",
+        &payment.payment_instrument_ref,
+    )?;
+    scan_pci_pan_and_sad_linear("payment.idempotency_key", &payment.idempotency_key)?;
+
+    if let Some(ticket) = hitl_ticket {
+        scan_pci_pan_and_sad_linear("hitl_ticket.ticket_id", &ticket.ticket_id)?;
+        scan_pci_pan_and_sad_linear("hitl_ticket.merchant_origin", &ticket.merchant_origin)?;
+        scan_pci_pan_and_sad_linear("hitl_ticket.tool_name", &ticket.tool_name)?;
+        scan_pci_pan_and_sad_linear("hitl_ticket.approver_id", &ticket.approver_id)?;
+    }
+
+    Ok(())
+}
+
+struct MergedSecurityEvidence {
+    failure_hashes: Vec<String>,
+    quote_provenance: Option<ProvenanceRecord>,
+    sd_disclosures: Vec<SdJwtDisclosure>,
+}
+
+fn extract_merged_security_evidence(
+    security_ctx: &Ap2CheckoutSecurityContext<'_>,
+    extra_arguments: Option<&Value>,
+) -> Result<MergedSecurityEvidence, WebMcpGateError> {
+    let mut failure_set = BTreeSet::new();
+    let mut failure_hashes = Vec::new();
+    for h in security_ctx.unacknowledged_failure_hashes {
+        let _ = CanonicalHex64::parse(h).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "invalid unacknowledged_failure_hashes digest '{h}': {e}"
+            ))
+        })?;
+        if failure_set.insert(h.clone()) {
+            failure_hashes.push(h.clone());
+        }
+    }
+
+    let mut quote_provenance = security_ctx.required_quote_provenance.cloned();
+    let mut sd_disclosures = security_ctx.sd_disclosures.to_vec();
+
+    if let Some(Value::Object(obj)) = extra_arguments {
+        if let Some(raw_failures) = obj
+            .get("unacknowledgedFailureHashes")
+            .or_else(|| obj.get("unacknowledged_failure_hashes"))
+            && !raw_failures.is_null()
+        {
+            let parsed: Vec<String> =
+                serde_json::from_value(raw_failures.clone()).map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid unacknowledgedFailureHashes in extra_arguments: {e}"
+                    ))
+                })?;
+            for h in parsed {
+                let _ = CanonicalHex64::parse(&h).map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid unacknowledgedFailureHashes digest '{h}': {e}"
+                    ))
+                })?;
+                if failure_set.insert(h.clone()) {
+                    failure_hashes.push(h);
+                }
+            }
+        }
+
+        if let Some(raw_taints) = obj
+            .get("midChainFailureTaints")
+            .or_else(|| obj.get("mid_chain_failure_taints"))
+            && !raw_taints.is_null()
+        {
+            let taints: Vec<MidChainFailureTaint> = serde_json::from_value(raw_taints.clone())
+                .map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid midChainFailureTaints in extra_arguments: {e}"
+                    ))
+                })?;
+            for t in taints {
+                t.validate()?;
+                if failure_set.insert(t.failure_hash_sha256.clone()) {
+                    failure_hashes.push(t.failure_hash_sha256);
+                }
+            }
+        }
+
+        if let Some(raw_prov) = obj
+            .get("requiredQuoteProvenance")
+            .or_else(|| obj.get("required_quote_provenance"))
+            .or_else(|| obj.get("provenanceQuote"))
+            .or_else(|| obj.get("provenance_quote"))
+            && !raw_prov.is_null()
+        {
+            let parsed_prov: ProvenanceRecord =
+                serde_json::from_value(raw_prov.clone()).map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid requiredQuoteProvenance in extra_arguments: {e}"
+                    ))
+                })?;
+            if let Some(ref existing) = quote_provenance
+                && existing != &parsed_prov
+            {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "conflicting requiredQuoteProvenance between security context and extra_arguments"
+                        .to_string(),
+                ));
+            }
+            quote_provenance = Some(parsed_prov);
+        }
+
+        if let Some(raw_sds) = obj
+            .get("sdDisclosures")
+            .or_else(|| obj.get("sd_disclosures"))
+            && !raw_sds.is_null()
+        {
+            let parsed_sds: Vec<SdJwtDisclosure> = serde_json::from_value(raw_sds.clone())
+                .map_err(|e| {
+                    WebMcpGateError::SalesMandateError(format!(
+                        "invalid sdDisclosures in extra_arguments: {e}"
+                    ))
+                })?;
+            for sd in parsed_sds {
+                if !sd_disclosures.contains(&sd) {
+                    sd_disclosures.push(sd);
+                }
+            }
+        }
+    }
+
+    Ok(MergedSecurityEvidence {
+        failure_hashes,
+        quote_provenance,
+        sd_disclosures,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scoped_hitl_challenge_artifact(
+    artifact_id: &str,
+    checkout_hash_sha256: &str,
+    state_version: u64,
+    merchant_origin: &str,
+    tool_name: &str,
+    reason: &str,
+    intent: &IntentMandate,
+    cart: &CartMandate,
+    payment: &PaymentMandate,
+    unacknowledged_failure_hashes: &[String],
+) -> A2aArtifact {
+    let mut art = build_hitl_challenge_artifact(
+        artifact_id,
+        checkout_hash_sha256,
+        state_version,
+        merchant_origin,
+        tool_name,
+        reason,
+    );
+    if let Some(A2aPart::Data { data, .. }) = art.parts.first_mut()
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert(
+            "buyerCompanyId".to_string(),
+            Value::String(intent.buyer_company_id.clone()),
+        );
+        obj.insert(
+            "buyerAgentId".to_string(),
+            Value::String(intent.buyer_agent_id.clone()),
+        );
+        if let Ok(rail_val) = serde_json::to_value(payment.payment_rail) {
+            obj.insert("paymentRail".to_string(), rail_val);
+        }
+        obj.insert(
+            "paymentInstrumentRef".to_string(),
+            Value::String(payment.payment_instrument_ref.clone()),
+        );
+        obj.insert(
+            "totalAmountMinor".to_string(),
+            Value::from(cart.total_amount_minor),
+        );
+        obj.insert("currency".to_string(), Value::String(cart.currency.clone()));
+        if !unacknowledged_failure_hashes.is_empty() {
+            obj.insert(
+                "unacknowledgedFailureHashes".to_string(),
+                json!(unacknowledged_failure_hashes),
+            );
+        }
+    }
+    art
+}
+
 /// Verifies a consequential UCP/AP2 sales checkout request end-to-end before permitting WebMCP
 /// browser mutation or A2A settlement.
 pub fn verify_ap2_checkout_gate(
@@ -1862,6 +3816,28 @@ pub fn verify_ap2_checkout_gate_with_witness(
     worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
     gate_signer: &Ed25519Identity,
 ) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
+    verify_ap2_checkout_gate_extended(
+        input,
+        &Ap2CheckoutSecurityContext::new(),
+        webmcp_policy,
+        sales_policy,
+        ledger,
+        worm_log,
+        gate_signer,
+    )
+}
+
+/// Verifies a consequential UCP/AP2 sales checkout request with explicit [`Ap2CheckoutSecurityContext`]
+/// (`RT-18`–`RT-21`, `SOTA-01`, `SOTA-04`, `SOTA-10`).
+pub fn verify_ap2_checkout_gate_extended(
+    input: &Ap2CheckoutGateInput<'_>,
+    security_ctx: &Ap2CheckoutSecurityContext<'_>,
+    webmcp_policy: &WebMcpGatePolicy,
+    sales_policy: &SalesGatePolicy,
+    ledger: &mut IdempotencyLedger,
+    worm_log: Option<&mut crate::attestation::CheckpointedMerkleWormLog>,
+    gate_signer: &Ed25519Identity,
+) -> Result<(SalesGateOutcome, Option<AdmittedAp2Settlement>), WebMcpGateError> {
     // 1. Configurable caller exclusion (`forbidden_callers`), fail-closed flags, and unbound-key check.
     webmcp_policy.validate_caller(input.caller_id)?;
     if !webmcp_policy.enable_ap2_gated_sales || !sales_policy.enable_ap2_gated_sales {
@@ -1878,7 +3854,8 @@ pub fn verify_ap2_checkout_gate_with_witness(
     }
     sales_policy.verify_no_unbound_legacy_keys()?;
 
-    // 2. Canonical PrincipalId / CompanyId / CanonicalOrigin validation & East-West anti-spoofing (`RT-02`).
+    // 2. Canonical PrincipalId / CompanyId / CanonicalOrigin validation, East-West anti-spoofing (`RT-02`),
+    //    and linear-time PCI-DSS v4.0.1 PAN/SAD/Secret scanning across all mandates & extra_arguments (`RT-20`).
     let caller_principal = PrincipalId::parse(input.caller_id)?;
     let caller_company = CompanyId::parse(input.caller_company_id)?;
     let intent_buyer_agent = PrincipalId::parse(&input.intent.buyer_agent_id)?;
@@ -1900,9 +3877,14 @@ pub fn verify_ap2_checkout_gate_with_witness(
             caller_principal, intent_buyer_agent
         )));
     }
+
+    scan_mandate_triplet_pci_and_sad(input.intent, input.cart, input.payment, input.hitl_ticket)?;
     if let Some(extra) = input.extra_arguments {
         reject_confused_deputy_metadata(extra)?;
+        scan_pci_pan_and_sad_json_value("extra_arguments", extra)?;
     }
+
+    let evidence = extract_merged_security_evidence(security_ctx, input.extra_arguments)?;
 
     // 3. Optimistic workflow state_version check (anti-time-travel / anti-stale-cart).
     if input.expected_state_version != input.cart.state_version {
@@ -1940,6 +3922,33 @@ pub fn verify_ap2_checkout_gate_with_witness(
     let intent_hash = input
         .intent
         .verify_and_hash(&buyer_key_rec.verifying_key, input.now_unix)?;
+
+    // 5b. Resolve FIDO AP2 v0.2 `SD-JWT-VC` selective disclosure for `max_amount_minor` (`SOTA-10`).
+    let effective_intent_max_amount_minor = match input.intent.sd_max_amount_commitment_sha256()? {
+        Some(sd_commitment) => {
+            if evidence.sd_disclosures.is_empty() {
+                return Err(WebMcpGateError::SalesMandateError(
+                        "SD-JWT-VC blinded IntentMandate requires SdJwtDisclosure for 'max_amount_minor'"
+                            .to_string(),
+                    ));
+            }
+            if evidence.sd_disclosures.len() > 1 {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "duplicate SdJwtDisclosure entries for 'max_amount_minor' rejected".to_string(),
+                ));
+            }
+            evidence.sd_disclosures[0].verify_against_commitment(&sd_commitment)?
+        }
+        None => {
+            if !evidence.sd_disclosures.is_empty() {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "unexpected SdJwtDisclosure supplied for plaintext non-SD IntentMandate"
+                        .to_string(),
+                ));
+            }
+            input.intent.max_amount_minor
+        }
+    };
 
     let intent_currency = validate_currency_code(&input.intent.currency)?;
     let cart_currency = validate_currency_code(&input.cart.currency)?;
@@ -1989,6 +3998,25 @@ pub fn verify_ap2_checkout_gate_with_witness(
     )?;
     let checkout_hash_hex = CanonicalHex64::parse(&checkout_hash)?;
 
+    // 5c. CaMeL session-pinned quote provenance verification (`SOTA-04`) BEFORE PauseForHitl.
+    if let Some(ref prov) = evidence.quote_provenance {
+        if input.cart.line_items.len() != 1 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "CaMeL ProvenanceRecord requires exact single-SKU line_items parity (unpinned extra line items rejected)"
+                    .to_string(),
+            ));
+        }
+        let item = &input.cart.line_items[0];
+        prov.verify_match(
+            &cart_merchant_origin,
+            &input.cart.quote_id,
+            &item.sku,
+            item.unit_price_minor,
+            cart_currency,
+            input.cart.state_version,
+        )?;
+    }
+
     if input.intent.human_present && !input.payment.human_present {
         return Err(WebMcpGateError::SalesMandateError(
             "human_present downgrade blocked: IntentMandate requires human_present=true but PaymentMandate set false".to_string(),
@@ -2009,15 +4037,15 @@ pub fn verify_ap2_checkout_gate_with_witness(
         input.now_unix,
     )?;
 
-    // 6. Enforce hard IntentMandate ceiling BEFORE PauseForHitl (`RT-18`).
-    if input.cart.total_amount_minor > input.intent.max_amount_minor {
+    // 6. Enforce hard IntentMandate ceiling BEFORE PauseForHitl (`RT-18`, `SOTA-10`).
+    if input.cart.total_amount_minor > effective_intent_max_amount_minor {
         return Err(WebMcpGateError::SalesMandateError(format!(
-            "cart total_amount_minor ({}) exceeds signed IntentMandate max_amount_minor ({})",
-            input.cart.total_amount_minor, input.intent.max_amount_minor
+            "MandateCeilingExceeded: cart total_amount_minor ({}) exceeds signed IntentMandate max_amount_minor ({effective_intent_max_amount_minor})",
+            input.cart.total_amount_minor
         )));
     }
 
-    // 7. Pre-check idempotency key, intent nonce, and accepted negotiation proposal freshness (`RT-04`).
+    // 7. Pre-check idempotency key, intent nonce, accepted proposal hash, and single-use HITL ticket ID (`RT-04`, `RT-18`).
     ledger.verify_fresh_extended(
         &input.payment.idempotency_key,
         &checkout_hash,
@@ -2026,35 +4054,107 @@ pub fn verify_ap2_checkout_gate_with_witness(
         input.hitl_ticket.map(|t| t.ticket_id.as_str()),
     )?;
 
-    // 8. Enforce HP vs HNP HITL rules, $0 autonomous settlement guard (`RT-19`), & budget ceilings.
+    // 8. Enforce HP vs HNP HITL rules, per-currency rolling HNP budgets (`RT-19`), $0 autonomous guard,
+    //    and mid-chain failure taint ("Pizza Coupon Guard", `RT-21`).
     let effective_human_present = input.intent.human_present || input.payment.human_present;
-    let exceeds_hnp_policy_ceiling =
-        input.cart.total_amount_minor > sales_policy.hnp_spend_ceiling_minor;
-    let zero_amount_without_human = input.cart.total_amount_minor == 0;
+    let has_mid_chain_failure_taint = !evidence.failure_hashes.is_empty();
+    let zero_amount = input.cart.total_amount_minor == 0;
+
+    // Reject $0 autonomous HNP checkouts fail-closed without HITL (`RT-19`).
+    if zero_amount && !effective_human_present && input.hitl_ticket.is_none() {
+        return Err(WebMcpGateError::SalesMandateError(
+            "zero-amount ($0) autonomous HNP checkout rejected: explicit signed HitlApprovalTicket required (RT-19)"
+                .to_string(),
+        ));
+    }
+
+    let resolved_hnp_budget =
+        sales_policy.resolve_hnp_currency_budget(cart_currency, input.payment.payment_rail)?;
+
+    if !effective_human_present
+        && sales_policy.allow_autonomous_hnp
+        && !has_mid_chain_failure_taint
+        && input.hitl_ticket.is_none()
+        && resolved_hnp_budget.is_none()
+    {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "unconfigured autonomous HNP currency '{}' on rail {:?} rejected fail-closed (RT-19)",
+            cart_currency.code, input.payment.payment_rail
+        )));
+    }
+
+    let (rolling_spent_before, max_per_tx_minor, max_rolling_minor, rolling_window_secs) =
+        match resolved_hnp_budget {
+            Some(b) => {
+                let spent = ledger.rolling_hnp_spent_minor(
+                    &intent_buyer_company,
+                    &intent_buyer_agent,
+                    cart_currency.code,
+                    b.rolling_window_secs,
+                    input.now_unix,
+                )?;
+                (
+                    spent,
+                    b.max_per_tx_minor,
+                    b.max_rolling_window_minor,
+                    b.rolling_window_secs,
+                )
+            }
+            None => (0, 0, 0, DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS),
+        };
+
+    let over_hnp_budget = match check_hnp_cumulative_budget(
+        rolling_spent_before,
+        input.cart.total_amount_minor,
+        max_per_tx_minor,
+        max_rolling_minor,
+    ) {
+        Ok(_) => false,
+        Err(KernelErrorClass::HnpBudgetExceeded | KernelErrorClass::HitlRequiredOrInvalid) => true,
+        Err(other_err) => return Err(other_err.into_gate_error("check_hnp_cumulative_budget")),
+    };
 
     let requires_hitl_ticket = effective_human_present
         || !sales_policy.allow_autonomous_hnp
-        || exceeds_hnp_policy_ceiling
-        || zero_amount_without_human;
+        || over_hnp_budget
+        || zero_amount
+        || has_mid_chain_failure_taint;
 
-    let (verified_hitl_hash, verified_ticket_id) = if requires_hitl_ticket {
+    let has_supplied_ticket_or_hash =
+        input.hitl_ticket.is_some() || input.payment.hitl_ticket_hash.is_some();
+
+    let (verified_hitl_hash, verified_ticket_id) = if requires_hitl_ticket
+        || has_supplied_ticket_or_hash
+    {
         let Some(ticket) = input.hitl_ticket else {
-            let reason = if effective_human_present {
+            if !requires_hitl_ticket {
+                return Err(WebMcpGateError::SalesMandateError(
+                        "PaymentMandate carries hitl_ticket_hash without an attached HitlApprovalTicket"
+                            .to_string(),
+                    ));
+            }
+            let reason = if has_mid_chain_failure_taint {
+                "Pizza Coupon Guard (RT-21): unacknowledged mid-chain step failure forbids autonomous HNP; signed HitlApprovalTicket required"
+            } else if effective_human_present {
                 "human_present=true requires signed HitlApprovalTicket before checkout execution"
             } else if !sales_policy.allow_autonomous_hnp {
                 "autonomous HNP disabled by SalesGatePolicy; signed HitlApprovalTicket required"
-            } else if zero_amount_without_human {
+            } else if zero_amount {
                 "zero-amount settlement requires explicit signed HitlApprovalTicket"
             } else {
-                "autonomous HNP budget ceiling exceeded; escalating fail-safe to HITL InputRequired"
+                "autonomous HNP per-transaction or rolling cumulative budget exceeded; escalating fail-safe to HITL InputRequired"
             };
-            let challenge_artifact = build_hitl_challenge_artifact(
+            let challenge_artifact = build_scoped_hitl_challenge_artifact(
                 &format!("hitl-challenge-{}", input.cart.cart_id),
                 &checkout_hash,
                 input.cart.state_version,
                 cart_merchant_origin.as_str(),
                 input.tool_name,
                 reason,
+                input.intent,
+                input.cart,
+                input.payment,
+                &evidence.failure_hashes,
             );
             return Ok((
                 SalesGateOutcome::PauseForHitl {
@@ -2067,19 +4167,25 @@ pub fn verify_ap2_checkout_gate_with_witness(
 
         let surface_rec = sales_policy
             .resolve_bound_hitl_surface_key(&ticket.signer_kid, &intent_buyer_company)?;
-        let ticket_hash = ticket.verify_binding(
+        let ticket_hash = ticket.verify_checkout_scope(
             &surface_rec.verifying_key,
+            input.intent,
+            input.cart,
+            input.payment,
             &checkout_hash,
             input.cart.state_version,
             cart_merchant_origin.as_str(),
             input.tool_name,
+            &evidence.failure_hashes,
+            sales_policy.require_hitl_payment_binding,
+            sales_policy.require_webauthn_uv_hitl,
             input.now_unix,
         )?;
         if input.payment.hitl_ticket_hash.as_deref() != Some(ticket_hash.as_str()) {
             return Err(WebMcpGateError::SalesMandateError(
-                "PaymentMandate must cryptographically bind hitl_ticket_hash to verified HitlApprovalTicket SHA-256"
-                    .to_string(),
-            ));
+                    "PaymentMandate must cryptographically bind hitl_ticket_hash to verified HitlApprovalTicket SHA-256 (RT-18)"
+                        .to_string(),
+                ));
         }
         (Some(ticket_hash), Some(ticket.ticket_id.as_str()))
     } else {
@@ -2090,12 +4196,12 @@ pub fn verify_ap2_checkout_gate_with_witness(
     let settlement_witness = decide_ap2_settlement(
         checkout_hash_hex.to_bytes(),
         true,
-        input.intent.max_amount_minor,
+        effective_intent_max_amount_minor,
         input.cart.total_amount_minor,
-        0,
-        sales_policy.hnp_spend_ceiling_minor,
-        sales_policy.hnp_spend_ceiling_minor,
-        false,
+        rolling_spent_before,
+        max_per_tx_minor,
+        max_rolling_minor,
+        has_mid_chain_failure_taint,
         verified_hitl_hash.is_some(),
     )
     .map_err(|e| e.into_gate_error(&checkout_hash))?;
@@ -2159,6 +4265,18 @@ pub fn verify_ap2_checkout_gate_with_witness(
         input.cart.accepted_proposal_hash_sha256.as_deref(),
         verified_ticket_id,
     )?;
+
+    // Record autonomous HNP cumulative spend only after receipt seal and only when settled without HITL (`RT-19`).
+    if verified_hitl_hash.is_none() {
+        ledger.record_hnp_spend(
+            intent_buyer_company,
+            intent_buyer_agent,
+            cart_currency.code,
+            rolling_window_secs,
+            input.now_unix,
+            input.cart.total_amount_minor,
+        )?;
+    }
 
     Ok((
         SalesGateOutcome::Authorized {
@@ -4007,13 +6125,1078 @@ mod tests {
         // 6. `RT-30`: Cross-artifact JOSE `typ` substitution on `IntentMandate` MUST fail closed.
         let mut wrong_typ_intent = intent_dup;
         wrong_typ_intent.detached_jws = actors.buyer.sign_detached_jws_typed(
-            &wrong_typ_intent.unsigned_claims(),
+            &wrong_typ_intent.unsigned_claims(None),
             JwsArtifactTyp::Ap2PaymentMandate,
         )?;
         assert!(matches!(
             wrong_typ_intent.verify_and_hash(&actors.buyer.verifying_key_bytes(), 1_700_000_150),
             Err(WebMcpGateError::SalesMandateError(_))
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt18_blocks_over_ceiling_pause_post_hitl_rail_and_instrument_swap_missing_hash_and_ticket_replay()
+    -> Result<(), WebMcpGateError> {
+        let mut actors = setup_actors(false, 0)?;
+        actors.sales_policy.require_hitl_payment_binding = true;
+        let mut ledger = IdempotencyLedger::new();
+
+        // 1. Over-ceiling cart (`$600.00 > $500.00` intent max) MUST fail immediately with
+        // `SalesMandateError` BEFORE returning `PauseForHitl` (`RT-18`)!
+        let (intent_over, cart_over, payment_over, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: true,
+                max_intent_minor: 50_000,
+                unit_price_minor: 30_250,
+                quantity: 2,
+                state_version: 1,
+                nonce: "nonce-rt18-ceil",
+                idem_key: "idem-rt18-ceil",
+            },
+        )?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent_over,
+                    cart: &cart_over,
+                    payment: &payment_over,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 2. Unbound legacy `ticket.sign_with` MUST reject when `require_hitl_payment_binding = true`.
+        let (intent, cart, mut payment, unbound_ticket) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: true,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 2,
+                state_version: 1,
+                nonce: "nonce-rt18-bind",
+                idem_key: "idem-rt18-bind",
+            },
+        )?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &payment,
+                    hitl_ticket: Some(&unbound_ticket),
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // Sign a strictly bound HITL ticket pinning `(InvoiceNetTerms, po_enterprise_net30_01)`.
+        payment.payment_rail = SalesPaymentRail::InvoiceNetTerms;
+        payment.payment_instrument_ref = "po_enterprise_net30_01".to_string();
+        let mut bound_ticket = HitlApprovalTicket {
+            ticket_id: "hitl-rt18-bound-01".to_string(),
+            checkout_hash_sha256: cart.compute_checkout_hash_sha256()?,
+            state_version: 1,
+            merchant_origin: "https://seller.example.com".to_string(),
+            tool_name: "complete_checkout".to_string(),
+            approver_id: "cfo@acme.example".to_string(),
+            issued_at_unix: 1_700_000_050,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let bound_ticket_hash = bound_ticket.sign_for_checkout(
+            &intent,
+            &cart,
+            &payment,
+            Vec::new(),
+            None,
+            &actors.hitl_surface,
+        )?;
+
+        // 3. Post-HITL `hitl_ticket_hash: None` omission MUST fail closed (`RT-18`)!
+        payment.hitl_ticket_hash = None;
+        payment.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &payment,
+                    hitl_ticket: Some(&bound_ticket),
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 4. Post-HITL rail swap (`InvoiceNetTerms -> UsdcX402`) EVEN WHEN Buyer keeps `Some(bound_ticket_hash)`
+        // and re-signs `PaymentMandate` MUST fail closed (`RT-18`)!
+        let mut swapped_rail_pay = payment.clone();
+        swapped_rail_pay.payment_rail = SalesPaymentRail::UsdcX402;
+        swapped_rail_pay.hitl_ticket_hash = Some(bound_ticket_hash.clone());
+        swapped_rail_pay.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &swapped_rail_pay,
+                    hitl_ticket: Some(&bound_ticket),
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 5. Post-HITL instrument swap (`po_enterprise_net30_01 -> po_attacker_vault_99`) MUST fail closed!
+        let mut swapped_inst_pay = payment.clone();
+        swapped_inst_pay.payment_instrument_ref = "po_attacker_vault_99".to_string();
+        swapped_inst_pay.hitl_ticket_hash = Some(bound_ticket_hash.clone());
+        swapped_inst_pay.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &cart,
+                    payment: &swapped_inst_pay,
+                    hitl_ticket: Some(&bound_ticket),
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 6. Exact matching rail + instrument + `Some(bound_ticket_hash)` settles cleanly once, and
+        // replaying the same `ticket_id` on a fresh checkout fails closed with `IdempotencyConflict`!
+        payment.hitl_ticket_hash = Some(bound_ticket_hash);
+        payment.sign_with(&actors.buyer)?;
+        let settled = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &intent,
+                cart: &cart,
+                payment: &payment,
+                hitl_ticket: Some(&bound_ticket),
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(settled, SalesGateOutcome::Authorized { .. }));
+
+        let (intent2, cart2, mut payment2, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: true,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt18-replay",
+                idem_key: "idem-rt18-replay",
+            },
+        )?;
+        let mut replayed_ticket_id = HitlApprovalTicket {
+            ticket_id: "hitl-rt18-bound-01".to_string(),
+            checkout_hash_sha256: cart2.compute_checkout_hash_sha256()?,
+            state_version: 1,
+            merchant_origin: "https://seller.example.com".to_string(),
+            tool_name: "complete_checkout".to_string(),
+            approver_id: "cfo@acme.example".to_string(),
+            issued_at_unix: 1_700_000_110,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let replay_th = replayed_ticket_id.sign_for_checkout(
+            &intent2,
+            &cart2,
+            &payment2,
+            Vec::new(),
+            None,
+            &actors.hitl_surface,
+        )?;
+        payment2.hitl_ticket_hash = Some(replay_th);
+        payment2.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent2,
+                    cart: &cart2,
+                    payment: &payment2,
+                    hitl_ticket: Some(&replayed_ticket_id),
+                    extra_arguments: None,
+                    now_unix: 1_700_000_120,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::IdempotencyConflict { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt19_enforces_per_currency_rolling_hnp_budgets_anti_smurfing_zero_amount_guard_and_unconfigured_currency_block()
+    -> Result<(), WebMcpGateError> {
+        let mut actors = setup_actors(true, 0)?;
+        // Per-tx cap: $150.00 (`15_000`); rolling 1-hour cap: $250.00 (`25_000`) strictly for USD.
+        actors.sales_policy.hnp_budgets_by_currency.insert(
+            CurrencyCode::USD,
+            HnpCurrencyBudget::new(CurrencyCode::USD, 15_000, 25_000, 3_600)?,
+        );
+        let mut ledger = IdempotencyLedger::new();
+
+        // 1. Order 1 ($147.50 <= $150 per-tx, cumulative $147.50 <= $250 rolling) -> `Authorized`.
+        let (i1, c1, p1, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 15_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt19-1",
+                idem_key: "idem-rt19-1",
+            },
+        )?;
+        let out1 = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i1,
+                cart: &c1,
+                payment: &p1,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(out1, SalesGateOutcome::Authorized { .. }));
+
+        // 2. Split-order smurfing: Order 2 ($117.50 <= $150 per-tx, BUT cumulative $265.00 > $250 rolling!)
+        // MUST escalate to `PauseForHitl` (`RT-19`), including under backdated `now_unix`!
+        let (i2, c2, p2, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 12_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt19-2",
+                idem_key: "idem-rt19-2",
+            },
+        )?;
+        for probe_ts in [1_700_000_200_u64, 1_700_000_080_u64] {
+            let smurf = verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &i2,
+                    cart: &c2,
+                    payment: &p2,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: probe_ts,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            )?;
+            assert!(matches!(smurf, SalesGateOutcome::PauseForHitl { .. }));
+        }
+
+        // 3. After the 3,600s rolling window elapses (`t = 1_700_003_705`), Order 2 settles cleanly!
+        let mut i2_late = i2;
+        i2_late.expires_at_unix = 1_700_010_000;
+        let i2_hash = i2_late.sign_with(&actors.buyer)?;
+        let mut c2_late = c2;
+        c2_late.intent_hash_sha256 = i2_hash.clone();
+        c2_late.expires_at_unix = 1_700_010_000;
+        let c2_hash = c2_late.sign_dual(&actors.merchant, &actors.buyer)?;
+        let mut p2_late = p2;
+        p2_late.intent_hash_sha256 = i2_hash;
+        p2_late.checkout_hash_sha256 = c2_hash;
+        p2_late.transaction_id = c2_late.transaction_id()?;
+        p2_late.expires_at_unix = 1_700_010_000;
+        p2_late.sign_with(&actors.buyer)?;
+        let out_after_window = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &i2_late,
+                cart: &c2_late,
+                payment: &p2_late,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_003_705,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(
+            out_after_window,
+            SalesGateOutcome::Authorized { .. }
+        ));
+
+        // 4. Unconfigured HNP currency (`JPY` 0-decimal or `EUR`) MUST fail closed (`Err(SalesMandateError)`)!
+        let (mut ijpy, mut cjpy, mut pjpy, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt19-jpy",
+                idem_key: "idem-rt19-jpy",
+            },
+        )?;
+        ijpy.currency = "JPY".to_string();
+        let ijpy_hash = ijpy.sign_with(&actors.buyer)?;
+        cjpy.currency = "JPY".to_string();
+        cjpy.intent_hash_sha256 = ijpy_hash.clone();
+        let cjpy_hash = cjpy.sign_dual(&actors.merchant, &actors.buyer)?;
+        pjpy.currency = "JPY".to_string();
+        pjpy.intent_hash_sha256 = ijpy_hash;
+        pjpy.checkout_hash_sha256 = cjpy_hash;
+        pjpy.transaction_id = cjpy.transaction_id()?;
+        pjpy.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &ijpy,
+                    cart: &cjpy,
+                    payment: &pjpy,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        // 5. `$0` (`total_amount_minor == 0`) autonomous HNP checkout MUST reject fail-closed without HITL,
+        // and settle cleanly once an explicit signed `HitlApprovalTicket` is attached (`RT-19`)!
+        let mut izero = i1.clone();
+        izero.nonce = "nonce-rt19-zero".to_string();
+        let izero_hash = izero.sign_with(&actors.buyer)?;
+        let mut czero = c1.clone();
+        czero.cart_id = "cart-rt19-zero".to_string();
+        czero.quote_id = "quote-rt19-zero".to_string();
+        czero.intent_hash_sha256 = izero_hash.clone();
+        czero.line_items[0].unit_price_minor = 5_000;
+        czero.line_items[0].subtotal_minor = 5_000;
+        czero.discount_minor = 5_000;
+        czero.tax_minor = 0;
+        czero.total_amount_minor = 0;
+        let czero_hash = czero.sign_dual(&actors.merchant, &actors.buyer)?;
+        let mut pzero = p1;
+        pzero.mandate_id = "pay-rt19-zero".to_string();
+        pzero.idempotency_key = "idem-rt19-zero".to_string();
+        pzero.intent_hash_sha256 = izero_hash;
+        pzero.checkout_hash_sha256 = czero_hash.clone();
+        pzero.transaction_id = czero.transaction_id()?;
+        pzero.payment_amount_minor = 0;
+        pzero.sign_with(&actors.buyer)?;
+
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &izero,
+                    cart: &czero,
+                    payment: &pzero,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        let mut zero_ticket = HitlApprovalTicket {
+            ticket_id: "hitl-rt19-zero-01".to_string(),
+            checkout_hash_sha256: czero_hash,
+            state_version: 1,
+            merchant_origin: "https://seller.example.com".to_string(),
+            tool_name: "complete_checkout".to_string(),
+            approver_id: "cfo@acme.example".to_string(),
+            issued_at_unix: 1_700_000_090,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let zero_th = zero_ticket.sign_for_checkout(
+            &izero,
+            &czero,
+            &pzero,
+            Vec::new(),
+            None,
+            &actors.hitl_surface,
+        )?;
+        pzero.hitl_ticket_hash = Some(zero_th);
+        pzero.sign_with(&actors.buyer)?;
+        let zero_approved = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &izero,
+                cart: &czero,
+                payment: &pzero,
+                hitl_ticket: Some(&zero_ticket),
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(zero_approved, SalesGateOutcome::Authorized { .. }));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt20_enforces_strict_token_grammar_digit_cap_and_deep_luhn_track_sad_secret_scanner()
+    -> Result<(), WebMcpGateError> {
+        // 1. Positive token grammar & `< 13` digit cap on `validate_tokenized_instrument_ref`.
+        assert!(validate_tokenized_instrument_ref("tok_ap2_card_9f8a7b6c").is_ok());
+        assert!(
+            validate_tokenized_instrument_ref("x402:eip155:8453:treasury_hot_wallet_01").is_ok()
+        );
+        assert!(validate_tokenized_instrument_ref("Thermal Shipping Labels (10-Pack)").is_err());
+
+        for bad_token in [
+            "",
+            "card_4242_vault_token",
+            "visa_tok_1234567890",
+            "tok_short",
+            "tok_bad$symbol_123456",
+            "tok_1234567890123",        // 13 stripped digits (even non-Luhn!)
+            "tok_4111_1111_1111_1111",  // Luhn PAN disguised under tok_
+            "tok_41111111111111111228", // 20-digit PAN+MMYY
+            "pm_has_cvv=123_inside",    // SAD fragment
+            concat!("tok_sk_", "live_1234567890abcdef"), // Secret prefix
+        ] {
+            assert!(
+                validate_tokenized_instrument_ref(bad_token).is_err(),
+                "expected validate_tokenized_instrument_ref to reject '{bad_token}'"
+            );
+        }
+
+        // 2. Linear-time `scan_pci_pan_and_sad_linear` catches obfuscated Luhn PANs, >=20-digit
+        // concatenated runs, ISO 7813 Track-1/2, SAD keys, and case-insensitive secrets, while
+        // allowing benign commerce text without false positives.
+        assert!(
+            scan_pci_pan_and_sad_linear("item.name", "Thermal Shipping Labels (10-Pack)").is_ok()
+        );
+        assert!(scan_pci_pan_and_sad_linear("cart.id", "Order #2026-00042 SKU-CLOUD-99").is_ok());
+
+        for malicious_field in [
+            "4111.1111.1111.1111",
+            "4111  1111__1111--1111",
+            "card4111-1111-1111-1111exp",
+            "acct41111111111111110929end",
+            "%B4111111111111111^DOE/JOHN^2912101000000?",
+            ";4111111111111111=291210100000?",
+            "backup cvv: 912",
+            "card security_code=442",
+            "pin=9876",
+            "Authorization: BEARER eyJhbGciOiJFZERTQSJ9.secret",
+            concat!("key=SK_", "LIVE_9988776655443322"),
+            concat!("openai=sk-", "proj-abcdef123456"),
+            "github=GHP_abcdef1234567890",
+            "aws=AKIAIOSFODNN7EXAMPLE",
+            "db=POSTGRES://user:pass@prod.db/app",
+        ] {
+            assert!(
+                scan_pci_pan_and_sad_linear("probe", malicious_field).is_err(),
+                "expected scan_pci_pan_and_sad_linear to block '{malicious_field}'"
+            );
+        }
+
+        // 3. End-to-end gate scan across recursive `extra_arguments` keys/values and mandate text fields!
+        let actors = setup_actors(true, 50_000)?;
+        let mut ledger = IdempotencyLedger::new();
+        let (intent, cart, payment, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt20-gate",
+                idem_key: "idem-rt20-gate",
+            },
+        )?;
+
+        for poisoned_extra in [
+            json!({ "delivery": { "notes": "backup card4111.1111.1111.1111" } }),
+            json!({ "nested": [{ "key_with_cvv=123": "innocent" }] }),
+            json!({ "headers": { "upstream": "BEARER secret_jwt_value" } }),
+        ] {
+            assert!(matches!(
+                verify_ap2_checkout_gate(
+                    &Ap2CheckoutGateInput {
+                        caller_id: "buyer_sales_agent",
+                        caller_company_id: "tenant_acme_corp",
+                        tool_name: "complete_checkout",
+                        expected_state_version: 1,
+                        ucp_security_locked: true,
+                        intent: &intent,
+                        cart: &cart,
+                        payment: &payment,
+                        hitl_ticket: None,
+                        extra_arguments: Some(&poisoned_extra),
+                        now_unix: 1_700_000_100,
+                        previous_receipt_hash: None,
+                    },
+                    &actors.webmcp_policy,
+                    &actors.sales_policy,
+                    &mut ledger,
+                    &actors.gate,
+                ),
+                Err(WebMcpGateError::SalesMandateError(_))
+            ));
+        }
+
+        // Poisoned `cart.line_items[0].name` (even dual-signed!) MUST be caught by deep mandate scan!
+        let mut pan_cart = cart;
+        pan_cart.line_items[0].name = "Gift Pack 4111.1111.1111.1111".to_string();
+        let pan_ch = pan_cart.sign_dual(&actors.merchant, &actors.buyer)?;
+        let mut pan_pay = payment;
+        pan_pay.checkout_hash_sha256 = pan_ch;
+        pan_pay.transaction_id = pan_cart.transaction_id()?;
+        pan_pay.sign_with(&actors.buyer)?;
+        assert!(matches!(
+            verify_ap2_checkout_gate(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 1,
+                    ucp_security_locked: true,
+                    intent: &intent,
+                    cart: &pan_cart,
+                    payment: &pan_pay,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                &actors.gate,
+            ),
+            Err(WebMcpGateError::SalesMandateError(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt21_sota04_sota10_enforces_pizza_coupon_guard_quote_provenance_sd_jwt_and_webauthn_uv()
+    -> Result<(), WebMcpGateError> {
+        let mut actors = setup_actors(true, 50_000)?;
+        actors.sales_policy.require_hitl_payment_binding = true;
+        actors.sales_policy.require_webauthn_uv_hitl = true;
+        let mut ledger = IdempotencyLedger::new();
+
+        // 1. FIDO AP2 v0.2 `SD-JWT-VC` blinded `IntentMandate` (`max_amount_minor = 0` on wire,
+        // salted `_sd` commitment = `$300.00`).
+        let mut sd_intent = IntentMandate {
+            vct: VCT_INTENT_SD_JWT_V02.to_string(),
+            mandate_id: "intent-sota10-01".to_string(),
+            buyer_agent_id: "buyer_sales_agent".to_string(),
+            buyer_company_id: "tenant_acme_corp".to_string(),
+            allowed_merchants: BTreeSet::from(["merchant_cloud_01".to_string()]),
+            max_amount_minor: 0,
+            currency: "USD".to_string(),
+            allowed_categories: BTreeSet::from(["enterprise_saas".to_string()]),
+            human_present: false,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_003_600,
+            nonce: "nonce-sota10-01".to_string(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let disclosure_ok = SdJwtDisclosure::new_max_amount("salt-sota10-secret", 30_000)?;
+        let _ = sd_intent.sign_with_sd_disclosure(&actors.buyer, &disclosure_ok)?;
+        // Verify JSON wire roundtrip preserves `_sd` commitment and rejects tampered commitment!
+        let intent_wire = serde_json::to_value(&sd_intent)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(intent_wire["maxAmountMinor"], 0);
+        assert!(intent_wire["sdMaxAmountCommitmentSha256"].is_string());
+        let sd_intent_rt: IntentMandate = serde_json::from_value(intent_wire)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let intent_hash =
+            sd_intent_rt.verify_and_hash(&actors.buyer.verifying_key_bytes(), 1_700_000_050)?;
+
+        let mut cart = CartMandate {
+            vct: VCT_CART_MANDATE_V1.to_string(),
+            cart_id: "cart-sota10-01".to_string(),
+            quote_id: "quote-sota04-01".to_string(),
+            intent_hash_sha256: intent_hash.clone(),
+            merchant_id: "merchant_cloud_01".to_string(),
+            merchant_origin: "https://seller.example.com".to_string(),
+            state_version: 4,
+            line_items: vec![SalesLineItem {
+                sku: "SKU-ENT-PRO".to_string(),
+                name: "Enterprise Pro Seat".to_string(),
+                category: "enterprise_saas".to_string(),
+                quantity: 2,
+                unit_price_minor: 10_000,
+                subtotal_minor: 20_000,
+            }],
+            discount_minor: 0,
+            tax_minor: 0,
+            total_amount_minor: 20_000,
+            currency: "USD".to_string(),
+            expires_at_unix: 1_700_003_600,
+            accepted_proposal_hash_sha256: None,
+            negotiated_terms: None,
+            merchant_kid: String::new(),
+            merchant_authorization_jws: String::new(),
+            buyer_kid: String::new(),
+            buyer_confirmation_jws: String::new(),
+        };
+        let checkout_hash = cart.sign_dual(&actors.merchant, &actors.buyer)?;
+        let tx_id = cart.transaction_id()?;
+
+        let mut payment = PaymentMandate {
+            vct: VCT_PAYMENT_MANDATE_V1.to_string(),
+            mandate_id: "pay-sota10-01".to_string(),
+            transaction_id: tx_id,
+            checkout_hash_sha256: checkout_hash.clone(),
+            intent_hash_sha256: intent_hash,
+            payee_merchant_id: "merchant_cloud_01".to_string(),
+            payment_amount_minor: 20_000,
+            currency: "USD".to_string(),
+            payment_rail: SalesPaymentRail::CardNetworkAp2,
+            payment_instrument_ref: "tok_ap2_sota10_card_01".to_string(),
+            human_present: false,
+            hitl_ticket_hash: None,
+            idempotency_key: "idem-sota10-01".to_string(),
+            issued_at_unix: 1_700_000_020,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        payment.sign_with(&actors.buyer)?;
+
+        // 2. Missing or wrong-salt `SdJwtDisclosure` MUST fail closed (`SOTA-10`)!
+        let bad_salt_disc = SdJwtDisclosure::new_max_amount("wrong-salt-128bit", 30_000)?;
+        for bad_discs in [Vec::<SdJwtDisclosure>::new(), vec![bad_salt_disc]] {
+            assert!(
+                verify_ap2_checkout_gate_extended(
+                    &Ap2CheckoutGateInput {
+                        caller_id: "buyer_sales_agent",
+                        caller_company_id: "tenant_acme_corp",
+                        tool_name: "complete_checkout",
+                        expected_state_version: 4,
+                        ucp_security_locked: true,
+                        intent: &sd_intent_rt,
+                        cart: &cart,
+                        payment: &payment,
+                        hitl_ticket: None,
+                        extra_arguments: None,
+                        now_unix: 1_700_000_100,
+                        previous_receipt_hash: None,
+                    },
+                    &Ap2CheckoutSecurityContext {
+                        unacknowledged_failure_hashes: &[],
+                        required_quote_provenance: None,
+                        sd_disclosures: &bad_discs,
+                    },
+                    &actors.webmcp_policy,
+                    &actors.sales_policy,
+                    &mut ledger,
+                    None,
+                    &actors.gate,
+                )
+                .is_err()
+            );
+        }
+
+        // 3. CaMeL Quote Provenance (`SOTA-04`) detects 1-cent price drift!
+        let seller_origin = CanonicalOrigin::parse("https://seller.example.com")?;
+        let wrong_price_prov = ProvenanceRecord::seal(
+            "prov-sota04-wrong-price",
+            seller_origin.clone(),
+            "sales.quote.configure",
+            "quote-sota04-01",
+            "SKU-ENT-PRO",
+            9_999,
+            CurrencySpec::from_code(CurrencyCode::USD),
+            4,
+        )?;
+        assert!(
+            verify_ap2_checkout_gate_extended(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 4,
+                    ucp_security_locked: true,
+                    intent: &sd_intent_rt,
+                    cart: &cart,
+                    payment: &payment,
+                    hitl_ticket: None,
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &Ap2CheckoutSecurityContext {
+                    unacknowledged_failure_hashes: &[],
+                    required_quote_provenance: Some(&wrong_price_prov),
+                    sd_disclosures: std::slice::from_ref(&disclosure_ok),
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                None,
+                &actors.gate,
+            )
+            .is_err()
+        );
+
+        let valid_prov = ProvenanceRecord::seal(
+            "prov-sota04-valid",
+            seller_origin,
+            "sales.quote.configure",
+            "quote-sota04-01",
+            "SKU-ENT-PRO",
+            10_000,
+            CurrencySpec::from_code(CurrencyCode::USD),
+            4,
+        )?;
+
+        // 4. Pizza Coupon Guard (`RT-21`) with TWO mid-chain failure hashes + WebAuthn `UV=1` (`SOTA-10`):
+        let f1 = MidChainFailureTaint::seal("apply_coupon_1", &json!({"err": "EXPIRED"}))?;
+        let f2 = MidChainFailureTaint::seal("apply_loyalty_2", &json!({"err": "UNAVAILABLE"}))?;
+        let failure_hashes = vec![
+            f1.failure_hash_sha256.clone(),
+            f2.failure_hash_sha256.clone(),
+        ];
+
+        // Without HITL ticket -> pauses in `PauseForHitl` (never autonomous HNP!).
+        let (paused_tainted, _) = verify_ap2_checkout_gate_extended(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 4,
+                ucp_security_locked: true,
+                intent: &sd_intent_rt,
+                cart: &cart,
+                payment: &payment,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &Ap2CheckoutSecurityContext {
+                unacknowledged_failure_hashes: &failure_hashes,
+                required_quote_provenance: Some(&valid_prov),
+                sd_disclosures: std::slice::from_ref(&disclosure_ok),
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            None,
+            &actors.gate,
+        )?;
+        assert!(matches!(
+            paused_tainted,
+            SalesGateOutcome::PauseForHitl { .. }
+        ));
+
+        let base_ticket = HitlApprovalTicket {
+            ticket_id: "hitl-sota10-uv-01".to_string(),
+            checkout_hash_sha256: checkout_hash,
+            state_version: 4,
+            merchant_origin: "https://seller.example.com".to_string(),
+            tool_name: "complete_checkout".to_string(),
+            approver_id: "cfo_passkey_01".to_string(),
+            issued_at_unix: 1_700_000_060,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: actors.hitl_surface.kid().to_string(),
+            detached_jws: String::new(),
+        };
+
+        // Compute pre-signature ticket hash so the FIDO2 passkey binds `challenge = base64url(ticket_hash)`!
+        let scope_for_hash = HitlTicketScopeBinding {
+            buyer_company_id: sd_intent_rt.buyer_company_id.clone(),
+            buyer_agent_id: sd_intent_rt.buyer_agent_id.clone(),
+            payment_rail: payment.payment_rail,
+            payment_instrument_ref: payment.payment_instrument_ref.clone(),
+            total_amount_minor: cart.total_amount_minor,
+            currency: cart.currency.clone(),
+            acknowledged_failure_hashes: failure_hashes.clone(),
+            webauthn_assertion: None,
+        };
+        let pre_hash = jcs_sha256_hex(
+            &base_ticket.core_claims(actors.hitl_surface.kid(), Some(&scope_for_hash)),
+        )?;
+
+        // WebAuthn assertion with `UV=0` (`FLAG_USER_PRESENT` only, `0x01`) MUST be rejected (`SOTA-10`)!
+        let uv0_assertion = WebAuthnHitlAssertion::sign_ed25519_passkey_with_flags(
+            b"cred-cfo-yubikey-01",
+            "https://seller.example.com",
+            WebAuthnHitlAssertion::FLAG_USER_PRESENT,
+            7,
+            &pre_hash,
+            &actors.hitl_surface,
+        )?;
+        assert!(
+            uv0_assertion
+                .verify(
+                    &pre_hash,
+                    Some(&actors.hitl_surface.verifying_key_bytes()),
+                    true
+                )
+                .is_err()
+        );
+
+        // Valid `UP=1 | UV=1` (`0x05`) WebAuthn assertion verifies cleanly!
+        let uv1_assertion = WebAuthnHitlAssertion::sign_verified_passkey(
+            b"cred-cfo-yubikey-01",
+            "https://seller.example.com",
+            8,
+            &pre_hash,
+            &actors.hitl_surface,
+        )?;
+        uv1_assertion.verify(
+            &pre_hash,
+            Some(&actors.hitl_surface.verifying_key_bytes()),
+            true,
+        )?;
+
+        // Partial failure acknowledgement (acknowledging only `f1`, omitting `f2`) MUST fail closed (`RT-21`)!
+        let mut partial_ticket = base_ticket.clone();
+        let partial_scope = HitlTicketScopeBinding {
+            acknowledged_failure_hashes: vec![f1.failure_hash_sha256],
+            ..scope_for_hash.clone()
+        };
+        let partial_pre_hash = jcs_sha256_hex(
+            &partial_ticket.core_claims(actors.hitl_surface.kid(), Some(&partial_scope)),
+        )?;
+        let partial_uv = WebAuthnHitlAssertion::sign_verified_passkey(
+            b"cred-cfo-yubikey-01",
+            "https://seller.example.com",
+            9,
+            &partial_pre_hash,
+            &actors.hitl_surface,
+        )?;
+        let partial_th = partial_ticket.sign_for_checkout(
+            &sd_intent_rt,
+            &cart,
+            &payment,
+            partial_scope.acknowledged_failure_hashes,
+            Some(partial_uv),
+            &actors.hitl_surface,
+        )?;
+        let mut partial_pay = payment.clone();
+        partial_pay.hitl_ticket_hash = Some(partial_th);
+        partial_pay.sign_with(&actors.buyer)?;
+        assert!(
+            verify_ap2_checkout_gate_extended(
+                &Ap2CheckoutGateInput {
+                    caller_id: "buyer_sales_agent",
+                    caller_company_id: "tenant_acme_corp",
+                    tool_name: "complete_checkout",
+                    expected_state_version: 4,
+                    ucp_security_locked: true,
+                    intent: &sd_intent_rt,
+                    cart: &cart,
+                    payment: &partial_pay,
+                    hitl_ticket: Some(&partial_ticket),
+                    extra_arguments: None,
+                    now_unix: 1_700_000_100,
+                    previous_receipt_hash: None,
+                },
+                &Ap2CheckoutSecurityContext {
+                    unacknowledged_failure_hashes: &failure_hashes,
+                    required_quote_provenance: Some(&valid_prov),
+                    sd_disclosures: std::slice::from_ref(&disclosure_ok),
+                },
+                &actors.webmcp_policy,
+                &actors.sales_policy,
+                &mut ledger,
+                None,
+                &actors.gate,
+            )
+            .is_err()
+        );
+
+        // Full acknowledgement (`[f1, f2]`) + `UP=1, UV=1` WebAuthn + CaMeL quote provenance + SD-JWT-VC settles!
+        let mut full_ticket = base_ticket;
+        let final_th = full_ticket.sign_for_checkout(
+            &sd_intent_rt,
+            &cart,
+            &payment,
+            failure_hashes.clone(),
+            Some(uv1_assertion),
+            &actors.hitl_surface,
+        )?;
+        assert_eq!(final_th, pre_hash);
+        payment.hitl_ticket_hash = Some(final_th);
+        payment.sign_with(&actors.buyer)?;
+
+        let (final_out, witness) = verify_ap2_checkout_gate_extended(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 4,
+                ucp_security_locked: true,
+                intent: &sd_intent_rt,
+                cart: &cart,
+                payment: &payment,
+                hitl_ticket: Some(&full_ticket),
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &Ap2CheckoutSecurityContext {
+                unacknowledged_failure_hashes: &failure_hashes,
+                required_quote_provenance: Some(&valid_prov),
+                sd_disclosures: std::slice::from_ref(&disclosure_ok),
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            None,
+            &actors.gate,
+        )?;
+        assert!(matches!(final_out, SalesGateOutcome::Authorized { .. }));
+        assert!(witness.is_some());
 
         Ok(())
     }
