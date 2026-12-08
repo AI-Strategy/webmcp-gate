@@ -34,11 +34,13 @@ def ceilDiv10000 (numerator : Nat) : Nat :=
 /-- Helper: if `a ≤ b * 10000`, then floor division `a / 10000 ≤ b`. -/
 theorem div10000_le_of_le_mul (a b : Nat) (h : a ≤ b * BASIS_POINTS_DENOM) :
     a / BASIS_POINTS_DENOM ≤ b := by
+  unfold BASIS_POINTS_DENOM at *
   omega
 
 /-- Helper: floor division by `10_000` is monotonically non-decreasing. -/
 theorem div10000_mono (a b : Nat) (h : a ≤ b) :
     a / BASIS_POINTS_DENOM ≤ b / BASIS_POINTS_DENOM := by
+  unfold BASIS_POINTS_DENOM
   omega
 
 /-!
@@ -58,13 +60,13 @@ def minAllowedNetUnitPrice (costBasis minMarginBps : Nat) : Nat :=
 /-- Ceiling division by `10_000` never undercuts its numerator when scaled back by `10_000`. -/
 theorem ceilDiv10000_mul_ge (n : Nat) :
     ceilDiv10000 n * BASIS_POINTS_DENOM ≥ n := by
-  unfold ceilDiv10000
+  unfold ceilDiv10000 BASIS_POINTS_DENOM
   omega
 
 /-- Ceiling division by `10_000` is the exact minimal integer satisfying `p * 10000 ≥ n`. -/
 theorem ceilDiv10000_minimal (n p : Nat) (h : p * BASIS_POINTS_DENOM ≥ n) :
     p ≥ ceilDiv10000 n := by
-  unfold ceilDiv10000
+  unfold ceilDiv10000 BASIS_POINTS_DENOM at *
   omega
 
 /-- **Theorem 1 (Gross Margin Floor Ceiling Soundness)**:
@@ -665,8 +667,8 @@ theorem a2a_terminal_state_irreversible (s s' : TaskState)
     s' = s := by
   cases hReach with
   | refl => rfl
-  | step hStep _ =>
-    have hFalse := a2a_terminal_state_absorbing s _ hTerm
+  | @step _ s₂ _ hStep _ =>
+    have hFalse := a2a_terminal_state_absorbing s s₂ hTerm
     rw [hFalse] at hStep
     cases hStep
 
