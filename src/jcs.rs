@@ -1,9 +1,10 @@
-//! Pure-Rust RFC 8785 JSON Canonicalization Scheme (JCS).
+//! Pure-Rust RFC 8785 JSON Canonicalization Scheme (JCS) & Streaming RFC 7493 Strict I-JSON
+//! Ingress Firewall (`RT-48`, `SOTA-05`).
 //!
-//! # Architectural Rationale & Decision Record
+//! # Architectural Rationale & Decision Record (`v0.2.0` -> `v0.4.0`)
 //! Standard `serde_json` serialization cannot be used directly for cryptographic hashing or
 //! detached JWS signing (AP2 mandates, Google A2A v1.0 artifacts, and WebMCP rug-pull pinning)
-//! for two protocol-breaking reasons:
+//! for three protocol-breaking reasons:
 //! 1. **Object Key Ordering (RFC 8785 §3.2.3):** `serde_json`'s `BTreeMap` orders keys by UTF-8
 //!    bytes (`str::cmp`), whereas RFC 8785 mandates **UTF-16 code-unit lexicographical order**
 //!    (`a.encode_utf16().cmp(b.encode_utf16())`). For supplementary-plane characters above
@@ -17,8 +18,28 @@
 //!    module implements exact ECMA-262 §7.1.12.1 number formatting, lowercase `\u00xx`
 //!    control-character escaping, and strict `NaN`/`Infinity` rejection in 100% safe Rust
 //!    (`#![forbid(unsafe_code)]`).
+//! 3. **Bounded Recursion, Duplicate-Key Rejection & RFC 7493 Safe-Integer Mode (`RT-48`, `SOTA-05`):**
+//!    - `write_jcs_value` enforces [`MAX_JCS_DEPTH`] (`32`) fail-closed even on programmatically
+//!      constructed [`serde_json::Value`] trees.
+//!    - [`parse_strict_ijson`] and [`canonicalize_jcs_str`] stream JSON through a custom
+//!      `serde::de::Visitor` (`StrictIJsonVisitor`) that rejects duplicate object keys at **any**
+//!      nesting level (preventing first-key vs. last-key parser-differential attacks), NUL
+//!      (`U+0000`) bytes in object member names, trailing garbage tokens, and container nesting
+//!      depth `> max_depth`.
+//!    - Two explicit integer-precision contracts are exposed:
+//!      * **Exact 64-Bit Rust Mode** ([`canonicalize_jcs`], [`canonicalize_jcs_value`],
+//!        [`canonicalize_jcs_str`]): preserves full `i64`/`u64` integer precision for internal
+//!        Rust-to-Rust structures (such as `u64` minor-unit ceilings).
+//!      * **Strict Cross-Runtime RFC 7493 I-JSON Mode** ([`parse_strict_ijson`],
+//!        [`canonicalize_jcs_ijson_strict`], [`canonicalize_jcs_value_ijson_strict`],
+//!        [`canonicalize_jcs_str_ijson_strict`]): enforces IEEE-754 binary64 exact-integer parity
+//!        within `[-(2^53 - 1), +(2^53 - 1)]` (`±9_007_199_254_740_991`) so Chrome V8
+//!        `JSON.stringify` and Rust JCS verifiers never diverge above `2^53`.
 
-use serde::Serialize;
+use std::fmt;
+
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -26,10 +47,236 @@ use crate::error::WebMcpGateError;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-/// Serializes an arbitrary [`serde_json::Value`] into deterministic RFC 8785 JCS UTF-8 bytes.
+/// Maximum container nesting depth permitted during RFC 8785 JCS serialization and default
+/// raw-string canonicalization (`RT-48`, `SOTA-05`).
+pub const MAX_JCS_DEPTH: usize = 32;
+
+/// Maximum exact IEEE-754 binary64 / RFC 7493 §2.2 safe signed integer (`+(2^53 - 1)`).
+pub const MAX_IJSON_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+/// Minimum exact IEEE-754 binary64 / RFC 7493 §2.2 safe signed integer (`-(2^53 - 1)`).
+pub const MIN_IJSON_SAFE_INT: i64 = -9_007_199_254_740_991;
+
+/// Maximum exact IEEE-754 binary64 / RFC 7493 §2.2 safe unsigned integer (`2^53 - 1`).
+pub const MAX_IJSON_SAFE_UINT: u64 = 9_007_199_254_740_991;
+
+/// Streaming `serde::de::Visitor` enforcing bounded container depth, duplicate-key rejection at
+/// every object level, NUL-free object member names, and optional RFC 7493 `±(2^53 - 1)` safe
+/// integer bounds (`RT-48`, `SOTA-05`).
+struct StrictIJsonVisitor {
+    current_depth: usize,
+    max_depth: usize,
+    enforce_safe_int: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictIJsonVisitor {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictIJsonVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a strict RFC 7493 I-JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if self.enforce_safe_int && !(MIN_IJSON_SAFE_INT..=MAX_IJSON_SAFE_INT).contains(&v) {
+            return Err(E::custom(format!(
+                "integer {v} exceeds RFC 7493 I-JSON safe range [{MIN_IJSON_SAFE_INT}, {MAX_IJSON_SAFE_INT}]"
+            )));
+        }
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if self.enforce_safe_int && v > MAX_IJSON_SAFE_UINT {
+            return Err(E::custom(format!(
+                "unsigned integer {v} exceeds RFC 7493 I-JSON safe maximum {MAX_IJSON_SAFE_UINT}"
+            )));
+        }
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_i128<E>(self, v: i128) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Err(E::custom(format!(
+            "128-bit integer {v} exceeds RFC 7493 / JCS integer bounds"
+        )))
+    }
+
+    fn visit_u128<E>(self, v: u128) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Err(E::custom(format!(
+            "128-bit unsigned integer {v} exceeds RFC 7493 / JCS integer bounds"
+        )))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if !v.is_finite() {
+            return Err(E::custom(
+                "non-finite floating-point number rejected in I-JSON / JCS",
+            ));
+        }
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number rejected"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let next_depth = self.current_depth.saturating_add(1);
+        if next_depth > self.max_depth {
+            return Err(de::Error::custom(format!(
+                "JSON array nesting depth {next_depth} exceeds maximum allowed depth {}",
+                self.max_depth
+            )));
+        }
+        let mut items = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictIJsonVisitor {
+            current_depth: next_depth,
+            max_depth: self.max_depth,
+            enforce_safe_int: self.enforce_safe_int,
+        })? {
+            items.push(elem);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map_access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let next_depth = self.current_depth.saturating_add(1);
+        if next_depth > self.max_depth {
+            return Err(de::Error::custom(format!(
+                "JSON object nesting depth {next_depth} exceeds maximum allowed depth {}",
+                self.max_depth
+            )));
+        }
+        let mut map = serde_json::Map::new();
+        while let Some(key) = map_access.next_key::<String>()? {
+            if key.contains('\0') {
+                return Err(de::Error::custom(
+                    "RFC 7493 I-JSON forbids NUL (U+0000) bytes in object member names",
+                ));
+            }
+            if map.contains_key(&key) {
+                return Err(de::Error::custom(format!(
+                    "RFC 7493 I-JSON duplicate object key '{key}' rejected"
+                )));
+            }
+            let val = map_access.next_value_seed(StrictIJsonVisitor {
+                current_depth: next_depth,
+                max_depth: self.max_depth,
+                enforce_safe_int: self.enforce_safe_int,
+            })?;
+            map.insert(key, val);
+        }
+        Ok(Value::Object(map))
+    }
+}
+
+fn parse_json_with_visitor(
+    raw: &str,
+    max_depth: usize,
+    enforce_safe_int: bool,
+) -> Result<Value, WebMcpGateError> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let visitor = StrictIJsonVisitor {
+        current_depth: 0,
+        max_depth,
+        enforce_safe_int,
+    };
+    let value = visitor
+        .deserialize(&mut deserializer)
+        .map_err(|e| WebMcpGateError::CanonicalJsonError(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| WebMcpGateError::CanonicalJsonError(e.to_string()))?;
+    Ok(value)
+}
+
+/// Parses raw JSON strictly according to RFC 7493 I-JSON (`SOTA-05`, `RT-48`):
+/// - Rejects duplicate object keys at **any** nesting depth (including `\uXXXX`-escaped aliases),
+/// - Rejects NUL (`U+0000`) bytes inside object member names,
+/// - Rejects container nesting depth `> max_depth` during streaming deserialization,
+/// - Rejects integers outside IEEE-754 binary64 safe bounds `[-(2^53 - 1), +(2^53 - 1)]`
+///   (`±9_007_199_254_740_991`), and
+/// - Rejects trailing non-whitespace tokens or unpaired UTF-16 surrogates.
+pub fn parse_strict_ijson(raw: &str, max_depth: usize) -> Result<Value, WebMcpGateError> {
+    parse_json_with_visitor(raw, max_depth, true)
+}
+
+/// Parses raw JSON with duplicate-key rejection, NUL-key rejection, and `depth <= MAX_JCS_DEPTH`,
+/// then serializes deterministic RFC 8785 JCS UTF-8 bytes (exact 64-bit integer mode, `RT-48`).
+pub fn canonicalize_jcs_str(raw: &str) -> Result<Vec<u8>, WebMcpGateError> {
+    let value = parse_json_with_visitor(raw, MAX_JCS_DEPTH, false)?;
+    canonicalize_jcs_value(&value)
+}
+
+/// Parses raw JSON via [`parse_strict_ijson`] (`depth <= MAX_JCS_DEPTH`, duplicate-key & NUL-key
+/// rejection, RFC 7493 `±(2^53 - 1)` safe integers) and emits RFC 8785 JCS UTF-8 bytes (`SOTA-05`).
+pub fn canonicalize_jcs_str_ijson_strict(raw: &str) -> Result<Vec<u8>, WebMcpGateError> {
+    let value = parse_strict_ijson(raw, MAX_JCS_DEPTH)?;
+    canonicalize_jcs_value_ijson_strict(&value)
+}
+
+/// Serializes an arbitrary [`serde_json::Value`] into deterministic RFC 8785 JCS UTF-8 bytes,
+/// enforcing [`MAX_JCS_DEPTH`] (`32`) fail-closed (`RT-48`).
 pub fn canonicalize_jcs_value(value: &Value) -> Result<Vec<u8>, WebMcpGateError> {
     let mut out = Vec::with_capacity(128);
-    write_jcs_value(value, &mut out)?;
+    write_jcs_value(value, &mut out, 0, false)?;
+    Ok(out)
+}
+
+/// Serializes a [`serde_json::Value`] into RFC 8785 JCS UTF-8 bytes while enforcing [`MAX_JCS_DEPTH`],
+/// NUL-free object keys, and RFC 7493 `±(2^53 - 1)` safe integers for V8/cross-runtime parity (`RT-48`, `SOTA-05`).
+pub fn canonicalize_jcs_value_ijson_strict(value: &Value) -> Result<Vec<u8>, WebMcpGateError> {
+    let mut out = Vec::with_capacity(128);
+    write_jcs_value(value, &mut out, 0, true)?;
     Ok(out)
 }
 
@@ -38,6 +285,17 @@ pub fn canonicalize_jcs<T: Serialize + ?Sized>(item: &T) -> Result<Vec<u8>, WebM
     let value = serde_json::to_value(item)
         .map_err(|e| WebMcpGateError::CanonicalJsonError(e.to_string()))?;
     canonicalize_jcs_value(&value)
+}
+
+/// Converts any [`serde::Serialize`] type into deterministic RFC 8785 JCS UTF-8 bytes while
+/// enforcing [`MAX_JCS_DEPTH`], NUL-free object keys, and RFC 7493 `±(2^53 - 1)` (`±9_007_199_254_740_991`)
+/// safe integers for cross-runtime ECMAScript/V8 parity (`RT-48`, `SOTA-05`).
+pub fn canonicalize_jcs_ijson_strict<T: Serialize + ?Sized>(
+    item: &T,
+) -> Result<Vec<u8>, WebMcpGateError> {
+    let value = serde_json::to_value(item)
+        .map_err(|e| WebMcpGateError::CanonicalJsonError(e.to_string()))?;
+    canonicalize_jcs_value_ijson_strict(&value)
 }
 
 /// Computes the 64-character lowercase hex BLAKE3 digest over the RFC 8785 JCS canonical bytes of `item`.
@@ -53,36 +311,59 @@ pub fn jcs_sha256_hex<T: Serialize + ?Sized>(item: &T) -> Result<String, WebMcpG
     Ok(hex::encode(digest))
 }
 
-fn write_jcs_value(value: &Value, out: &mut Vec<u8>) -> Result<(), WebMcpGateError> {
+fn write_jcs_value(
+    value: &Value,
+    out: &mut Vec<u8>,
+    depth: usize,
+    enforce_ijson_strict: bool,
+) -> Result<(), WebMcpGateError> {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(true) => out.extend_from_slice(b"true"),
         Value::Bool(false) => out.extend_from_slice(b"false"),
-        Value::Number(num) => write_jcs_number(num, out)?,
+        Value::Number(num) => write_jcs_number(num, out, enforce_ijson_strict)?,
         Value::String(s) => write_jcs_string(s, out),
         Value::Array(items) => {
+            let next_depth = depth.saturating_add(1);
+            if next_depth > MAX_JCS_DEPTH {
+                return Err(WebMcpGateError::CanonicalJsonError(format!(
+                    "JCS array nesting depth {next_depth} exceeds MAX_JCS_DEPTH ({MAX_JCS_DEPTH})"
+                )));
+            }
             out.push(b'[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push(b',');
                 }
-                write_jcs_value(item, out)?;
+                write_jcs_value(item, out, next_depth, enforce_ijson_strict)?;
             }
             out.push(b']');
         }
         Value::Object(map) => {
+            let next_depth = depth.saturating_add(1);
+            if next_depth > MAX_JCS_DEPTH {
+                return Err(WebMcpGateError::CanonicalJsonError(format!(
+                    "JCS object nesting depth {next_depth} exceeds MAX_JCS_DEPTH ({MAX_JCS_DEPTH})"
+                )));
+            }
             out.push(b'{');
             let mut entries: Vec<(&str, &Value)> =
                 map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             // RFC 8785 §3.2.3: Sort object member names by UTF-16 code units.
             entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
             for (idx, (key, val)) in entries.iter().enumerate() {
+                if enforce_ijson_strict && key.contains('\0') {
+                    return Err(WebMcpGateError::CanonicalJsonError(
+                        "RFC 7493 I-JSON forbids NUL (U+0000) bytes in object member names"
+                            .to_string(),
+                    ));
+                }
                 if idx > 0 {
                     out.push(b',');
                 }
                 write_jcs_string(key, out);
                 out.push(b':');
-                write_jcs_value(val, out)?;
+                write_jcs_value(val, out, next_depth, enforce_ijson_strict)?;
             }
             out.push(b'}');
         }
@@ -116,12 +397,26 @@ fn write_jcs_string(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-fn write_jcs_number(num: &serde_json::Number, out: &mut Vec<u8>) -> Result<(), WebMcpGateError> {
+fn write_jcs_number(
+    num: &serde_json::Number,
+    out: &mut Vec<u8>,
+    enforce_ijson_strict: bool,
+) -> Result<(), WebMcpGateError> {
     if let Some(i) = num.as_i64() {
+        if enforce_ijson_strict && !(MIN_IJSON_SAFE_INT..=MAX_IJSON_SAFE_INT).contains(&i) {
+            return Err(WebMcpGateError::CanonicalJsonError(format!(
+                "integer {i} exceeds RFC 7493 I-JSON safe range [{MIN_IJSON_SAFE_INT}, {MAX_IJSON_SAFE_INT}]"
+            )));
+        }
         out.extend_from_slice(i.to_string().as_bytes());
         return Ok(());
     }
     if let Some(u) = num.as_u64() {
+        if enforce_ijson_strict && u > MAX_IJSON_SAFE_UINT {
+            return Err(WebMcpGateError::CanonicalJsonError(format!(
+                "unsigned integer {u} exceeds RFC 7493 I-JSON safe maximum {MAX_IJSON_SAFE_UINT}"
+            )));
+        }
         out.extend_from_slice(u.to_string().as_bytes());
         return Ok(());
     }
@@ -341,6 +636,166 @@ mod tests {
             text,
             r#"{"boolFalse":false,"boolTrue":true,"emptyArr":[],"emptyObj":{},"i64Min":-9223372036854775808,"nullVal":null,"u64Max":18446744073709551615}"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rt48_sota05_rejects_duplicate_keys_nul_keys_trailing_tokens_and_depth_above_32()
+    -> Result<(), WebMcpGateError> {
+        // 1. Duplicate keys rejected at root, nested object, array-of-objects, and via \uXXXX escapes.
+        for dup_payload in [
+            r#"{"amount":100,"amount":999999}"#,
+            r#"{"outer":{"role":"user","role":"admin"}}"#,
+            r#"{"items":[{"id":1},{"k":"v","k":"shadow"}]}"#,
+            r#"{"role":"user","\u0072ole":"admin"}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_strict_ijson(dup_payload, MAX_JCS_DEPTH),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected duplicate-key payload to fail closed: {dup_payload}"
+            );
+            assert!(
+                matches!(
+                    canonicalize_jcs_str(dup_payload),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected canonicalize_jcs_str to reject duplicate keys: {dup_payload}"
+            );
+        }
+
+        // 2. NUL bytes in object member names rejected in both raw strings and programmatic Value maps.
+        let nul_key_raw = r#"{"bad\u0000key": 1}"#;
+        assert!(matches!(
+            parse_strict_ijson(nul_key_raw, MAX_JCS_DEPTH),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+        assert!(matches!(
+            canonicalize_jcs_str(nul_key_raw),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+        let mut prog_nul_map = serde_json::Map::new();
+        prog_nul_map.insert("a\0b".to_string(), Value::from(1));
+        assert!(matches!(
+            canonicalize_jcs_ijson_strict(&Value::Object(prog_nul_map)),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
+        // 3. Trailing garbage rejected.
+        assert!(matches!(
+            parse_strict_ijson(r#"{"ok":true} {"smuggled":1}"#, MAX_JCS_DEPTH),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
+        // 4. Container depth 32 passes; depth 33 fails closed on BOTH raw JSON and programmatic Value trees!
+        let raw_depth_32 = format!(
+            "{}0{}",
+            "[".repeat(MAX_JCS_DEPTH),
+            "]".repeat(MAX_JCS_DEPTH)
+        );
+        assert!(parse_strict_ijson(&raw_depth_32, MAX_JCS_DEPTH).is_ok());
+        assert!(canonicalize_jcs_str(&raw_depth_32).is_ok());
+
+        let raw_depth_33 = format!(
+            "{}0{}",
+            "[".repeat(MAX_JCS_DEPTH + 1),
+            "]".repeat(MAX_JCS_DEPTH + 1)
+        );
+        assert!(matches!(
+            parse_strict_ijson(&raw_depth_33, MAX_JCS_DEPTH),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+        assert!(matches!(
+            canonicalize_jcs_str(&raw_depth_33),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
+        // Build programmatic depth-32 and depth-33 `Value` trees directly in memory (bypassing parser).
+        let mut tree_32 = Value::Null;
+        for _ in 0..MAX_JCS_DEPTH {
+            tree_32 = Value::Array(vec![tree_32]);
+        }
+        assert!(canonicalize_jcs_value(&tree_32).is_ok());
+
+        let tree_33 = Value::Array(vec![tree_32]);
+        assert!(matches!(
+            canonicalize_jcs_value(&tree_33),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
+        let mut obj_tree_32 = Value::Bool(true);
+        for _ in 0..MAX_JCS_DEPTH {
+            let mut m = serde_json::Map::new();
+            m.insert("n".to_string(), obj_tree_32);
+            obj_tree_32 = Value::Object(m);
+        }
+        assert!(canonicalize_jcs_value(&obj_tree_32).is_ok());
+        let mut outer_33 = serde_json::Map::new();
+        outer_33.insert("n".to_string(), obj_tree_32);
+        assert!(matches!(
+            canonicalize_jcs_value(&Value::Object(outer_33)),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt48_sota05_enforces_rfc7493_ieee754_safe_integer_bounds_for_v8_parity()
+    -> Result<(), WebMcpGateError> {
+        // Exact ±(2^53 - 1) boundaries succeed in strict I-JSON mode.
+        let safe_raw = r#"{"maxSafe":9007199254740991,"minSafe":-9007199254740991,"zero":0}"#;
+        let parsed = parse_strict_ijson(safe_raw, MAX_JCS_DEPTH)?;
+        assert_eq!(parsed["maxSafe"], json!(MAX_IJSON_SAFE_INT));
+        assert_eq!(parsed["minSafe"], json!(MIN_IJSON_SAFE_INT));
+
+        let canonical_safe = canonicalize_jcs_str_ijson_strict(safe_raw)?;
+        assert_eq!(
+            std::str::from_utf8(&canonical_safe)
+                .map_err(|e| WebMcpGateError::CanonicalJsonError(e.to_string()))?,
+            r#"{"maxSafe":9007199254740991,"minSafe":-9007199254740991,"zero":0}"#
+        );
+        assert_eq!(canonicalize_jcs_ijson_strict(&parsed)?, canonical_safe);
+
+        // ±2^53 (±9_007_199_254_740_992), 2^53 + 1 (9_007_199_254_740_993), i64::MIN, and u64::MAX
+        // MUST fail closed in RFC 7493 strict I-JSON mode (preventing V8 vs Rust JCS digest splits)!
+        for unsafe_raw in [
+            r#"{"n":9007199254740992}"#,
+            r#"{"n":9007199254740993}"#,
+            r#"{"n":-9007199254740992}"#,
+            r#"{"n":18446744073709551615}"#,
+            r#"{"n":-9223372036854775808}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_strict_ijson(unsafe_raw, MAX_JCS_DEPTH),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected parse_strict_ijson to reject >2^53-1 integer: {unsafe_raw}"
+            );
+            assert!(
+                matches!(
+                    canonicalize_jcs_str_ijson_strict(unsafe_raw),
+                    Err(WebMcpGateError::CanonicalJsonError(_))
+                ),
+                "expected canonicalize_jcs_str_ijson_strict to reject >2^53-1 integer: {unsafe_raw}"
+            );
+        }
+
+        assert!(matches!(
+            canonicalize_jcs_ijson_strict(&json!({ "unsafePos": 9_007_199_254_740_992_i64 })),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+        assert!(matches!(
+            canonicalize_jcs_ijson_strict(&json!({ "unsafeNeg": -9_007_199_254_740_992_i64 })),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+        assert!(matches!(
+            canonicalize_jcs_ijson_strict(&json!({ "u64Max": u64::MAX })),
+            Err(WebMcpGateError::CanonicalJsonError(_))
+        ));
+
         Ok(())
     }
 }

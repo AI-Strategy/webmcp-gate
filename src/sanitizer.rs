@@ -116,6 +116,10 @@ pub const MAX_SCHEMA_SCAN_NODES: usize = 512;
 /// Maximum cumulative string bytes scanned across a tool's JSON Schemas (`64 KiB`, `RT-32`, `CRYP-07`).
 pub const MAX_SCHEMA_SCAN_BYTES: usize = 65_536;
 
+/// Maximum combinator/sub-schema evaluation steps permitted during a single Draft 2020-12
+/// `outputSchema` validation run (`RT-44`, defeating exponential nested `oneOf`/`anyOf` DoS).
+pub const MAX_OUTPUT_SCHEMA_EVAL_STEPS: usize = 2_048;
+
 /// Instruction-injection patterns rejected inside webpage-supplied WebMCP metadata and Safe YAML.
 pub const FORBIDDEN_INJECTION_PATTERNS: &[&str] = &[
     "ignore previous instructions",
@@ -1032,175 +1036,562 @@ fn value_matches_json_schema_type(expected_type: &str, value: &Value) -> Result<
     }
 }
 
+#[derive(Debug)]
+enum SchemaEvalFailure {
+    /// Data value violated a valid Draft 2020-12 constraint (handled normally by `anyOf`/`oneOf`/`not`).
+    ValueMismatch(String),
+    /// Schema uses an unsupported/unknown keyword, external/cyclic/unresolved `$ref`, malformed
+    /// keyword type, nesting depth `> 16`, or exceeded [`MAX_OUTPUT_SCHEMA_EVAL_STEPS`] (`2,048`).
+    /// Must propagate immediately without ever being inverted by `not` or swallowed by `anyOf`/`oneOf`.
+    FatalSchemaError(String),
+}
+
+impl SchemaEvalFailure {
+    fn into_gate_error(self, tool_name: &str) -> WebMcpGateError {
+        let reason = match self {
+            Self::ValueMismatch(msg) | Self::FatalSchemaError(msg) => msg,
+        };
+        WebMcpGateError::OutputSchemaViolation {
+            tool_name: tool_name.to_string(),
+            reason,
+        }
+    }
+}
+
+fn is_supported_output_schema_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "$schema"
+            | "$id"
+            | "$anchor"
+            | "$comment"
+            | "title"
+            | "description"
+            | "default"
+            | "examples"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+            | "$defs"
+            | "definitions"
+            | "$ref"
+            | "type"
+            | "enum"
+            | "const"
+            | "anyOf"
+            | "oneOf"
+            | "allOf"
+            | "not"
+            | "required"
+            | "properties"
+            | "additionalProperties"
+            | "minProperties"
+            | "maxProperties"
+            | "minItems"
+            | "maxItems"
+            | "uniqueItems"
+            | "prefixItems"
+            | "items"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "minLength"
+            | "maxLength"
+    )
+}
+
+fn decode_rfc6901_pointer_token(token: &str) -> Result<String, String> {
+    if !token.contains('~') {
+        return Ok(token.to_string());
+    }
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.next() {
+                Some('0') => out.push('~'),
+                Some('1') => out.push('/'),
+                other => {
+                    return Err(format!(
+                        "invalid RFC 6901 JSON Pointer '~' escape ({other:?}) in '$ref'"
+                    ));
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_local_output_schema_ref<'a>(
+    root_schema: &'a Value,
+    raw_ref: &str,
+    path: &str,
+) -> Result<(String, &'a Value), SchemaEvalFailure> {
+    if raw_ref == "#" {
+        return Ok(("#".to_string(), root_schema));
+    }
+    let (container_key, encoded_name) = if let Some(rest) = raw_ref.strip_prefix("#/$defs/") {
+        ("$defs", rest)
+    } else if let Some(rest) = raw_ref.strip_prefix("#/definitions/") {
+        ("definitions", rest)
+    } else {
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "external or unsupported '$ref' URI '{raw_ref}' in outputSchema at '{path}' (only local '#/$defs/<name>' or '#/definitions/<name>' supported)"
+        )));
+    };
+
+    if encoded_name.is_empty() || encoded_name.contains('/') {
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "unsupported '$ref' pointer '{raw_ref}' in outputSchema at '{path}'"
+        )));
+    }
+    let def_name = decode_rfc6901_pointer_token(encoded_name)
+        .map_err(|msg| SchemaEvalFailure::FatalSchemaError(format!("{msg} at '{path}'")))?;
+
+    let target = root_schema
+        .as_object()
+        .and_then(|root_obj| root_obj.get(container_key))
+        .and_then(Value::as_object)
+        .and_then(|defs| defs.get(&def_name))
+        .ok_or_else(|| {
+            SchemaEvalFailure::FatalSchemaError(format!(
+                "unresolved local '$ref' '{raw_ref}' in outputSchema at '{path}'"
+            ))
+        })?;
+
+    let canonical_key = format!("#/{container_key}/{def_name}");
+    Ok((canonical_key, target))
+}
+
+fn json_number_as_i128(v: &Value) -> Option<i128> {
+    if let Some(i) = v.as_i64() {
+        Some(i128::from(i))
+    } else {
+        v.as_u64().map(i128::from)
+    }
+}
+
+fn compare_json_numbers(lhs: &Value, rhs: &Value) -> Option<std::cmp::Ordering> {
+    if let (Some(a), Some(b)) = (json_number_as_i128(lhs), json_number_as_i128(rhs)) {
+        return Some(a.cmp(&b));
+    }
+    let a = lhs.as_f64()?;
+    let b = rhs.as_f64()?;
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    a.partial_cmp(&b)
+}
+
+fn json_schema_values_equal(a: &Value, b: &Value) -> bool {
+    if a.is_number() && b.is_number() {
+        return compare_json_numbers(a, b) == Some(std::cmp::Ordering::Equal);
+    }
+    match (a, b) {
+        (Value::Array(aa), Value::Array(bb)) => {
+            aa.len() == bb.len()
+                && aa
+                    .iter()
+                    .zip(bb.iter())
+                    .all(|(x, y)| json_schema_values_equal(x, y))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_schema_values_equal(va, vb)))
+        }
+        _ => a == b,
+    }
+}
+
+fn array_has_unique_items(items: &[Value]) -> bool {
+    if items.len() <= 1 {
+        return true;
+    }
+    let mut jcs_set = std::collections::BTreeSet::new();
+    let mut all_jcs_ok = true;
+    for item in items {
+        if let Ok(bytes) = crate::jcs::canonicalize_jcs_value(item) {
+            if !jcs_set.insert(bytes) {
+                return false;
+            }
+        } else {
+            all_jcs_ok = false;
+            break;
+        }
+    }
+    if all_jcs_ok {
+        return true;
+    }
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            if json_schema_values_equal(&items[i], &items[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn validate_output_schema_inner(
-    tool_name: &str,
+    root_schema: &Value,
     path: &str,
     schema: &Value,
     value: &Value,
     depth: usize,
-) -> Result<(), WebMcpGateError> {
+    eval_steps: &mut usize,
+    active_refs: &mut Vec<String>,
+) -> Result<(), SchemaEvalFailure> {
+    *eval_steps = eval_steps.saturating_add(1);
+    if *eval_steps > MAX_OUTPUT_SCHEMA_EVAL_STEPS {
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "outputSchema evaluation exceeded maximum combinator step budget ({MAX_OUTPUT_SCHEMA_EVAL_STEPS}) at '{path}'"
+        )));
+    }
+
     if depth > MAX_SCHEMA_VALIDATION_DEPTH {
-        return Err(WebMcpGateError::OutputSchemaViolation {
-            tool_name: tool_name.to_string(),
-            reason: format!("outputSchema validation depth exceeded at '{path}'"),
-        });
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "outputSchema validation depth exceeded maximum ({MAX_SCHEMA_VALIDATION_DEPTH}) at '{path}'"
+        )));
     }
 
     if let Some(allowed) = schema.as_bool() {
         return if allowed {
             Ok(())
         } else {
-            Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!("schema 'false' rejected value at '{path}'"),
-            })
+            Err(SchemaEvalFailure::ValueMismatch(format!(
+                "schema 'false' rejected value at '{path}'"
+            )))
         };
     }
 
     let Some(obj) = schema.as_object() else {
-        return Err(WebMcpGateError::OutputSchemaViolation {
-            tool_name: tool_name.to_string(),
-            reason: format!("malformed non-object outputSchema at '{path}'"),
-        });
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "malformed non-object outputSchema at '{path}'"
+        )));
     };
+
+    // RT-44: Fail closed on any unsupported or unknown Draft 2020-12 constraint keyword!
+    for key in obj.keys() {
+        if !is_supported_output_schema_keyword(key) {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "unsupported or unknown Draft 2020-12 outputSchema keyword '{key}' (fail-closed) at '{path}'"
+            )));
+        }
+    }
+
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(defs_val) = obj.get(defs_key)
+            && !defs_val.is_object()
+        {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "outputSchema '{defs_key}' must be a JSON object at '{path}'"
+            )));
+        }
+    }
+
+    if let Some(ref_node) = obj.get("$ref") {
+        let Some(ref_str) = ref_node.as_str() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "outputSchema '$ref' must be a string URI/pointer at '{path}'"
+            )));
+        };
+        let (canonical_ref, target_schema) =
+            resolve_local_output_schema_ref(root_schema, ref_str, path)?;
+        if active_refs.contains(&canonical_ref) {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "cyclic '$ref' '{ref_str}' detected in outputSchema at '{path}'"
+            )));
+        }
+        active_refs.push(canonical_ref);
+        let ref_res = validate_output_schema_inner(
+            root_schema,
+            path,
+            target_schema,
+            value,
+            depth + 1,
+            eval_steps,
+            active_refs,
+        );
+        active_refs.pop();
+        ref_res?;
+    }
 
     if let Some(type_node) = obj.get("type") {
         match type_node {
             Value::String(t) => {
                 let matched = value_matches_json_schema_type(t, value).map_err(|reason| {
-                    WebMcpGateError::OutputSchemaViolation {
-                        tool_name: tool_name.to_string(),
-                        reason: format!("{reason} at '{path}'"),
-                    }
+                    SchemaEvalFailure::FatalSchemaError(format!("{reason} at '{path}'"))
                 })?;
                 if !matched {
-                    return Err(WebMcpGateError::OutputSchemaViolation {
-                        tool_name: tool_name.to_string(),
-                        reason: format!("expected type '{t}' at '{path}'"),
-                    });
+                    return Err(SchemaEvalFailure::ValueMismatch(format!(
+                        "expected type '{t}' at '{path}'"
+                    )));
                 }
             }
             Value::Array(types) => {
+                if types.is_empty() {
+                    return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                        "empty 'type' array in outputSchema at '{path}'"
+                    )));
+                }
                 let mut any_matched = false;
                 for item in types {
                     let Some(t) = item.as_str() else {
-                        return Err(WebMcpGateError::OutputSchemaViolation {
-                            tool_name: tool_name.to_string(),
-                            reason: format!("non-string entry in 'type' array at '{path}'"),
-                        });
+                        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                            "non-string entry in 'type' array at '{path}'"
+                        )));
                     };
                     if value_matches_json_schema_type(t, value).map_err(|reason| {
-                        WebMcpGateError::OutputSchemaViolation {
-                            tool_name: tool_name.to_string(),
-                            reason: format!("{reason} at '{path}'"),
-                        }
+                        SchemaEvalFailure::FatalSchemaError(format!("{reason} at '{path}'"))
                     })? {
                         any_matched = true;
                         break;
                     }
                 }
                 if !any_matched {
-                    return Err(WebMcpGateError::OutputSchemaViolation {
-                        tool_name: tool_name.to_string(),
-                        reason: format!("value did not match any allowed 'type' at '{path}'"),
-                    });
+                    return Err(SchemaEvalFailure::ValueMismatch(format!(
+                        "value did not match any allowed 'type' at '{path}'"
+                    )));
                 }
             }
             _ => {
-                return Err(WebMcpGateError::OutputSchemaViolation {
-                    tool_name: tool_name.to_string(),
-                    reason: format!("invalid 'type' declaration at '{path}'"),
-                });
+                return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                    "invalid 'type' declaration at '{path}'"
+                )));
             }
         }
     }
 
-    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array)
-        && !enum_vals.contains(value)
-    {
-        return Err(WebMcpGateError::OutputSchemaViolation {
-            tool_name: tool_name.to_string(),
-            reason: format!("value is not in allowed 'enum' set at '{path}'"),
-        });
+    if let Some(enum_node) = obj.get("enum") {
+        let Some(enum_vals) = enum_node.as_array() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'enum' must be an array in outputSchema at '{path}'"
+            )));
+        };
+        if !enum_vals
+            .iter()
+            .any(|candidate| json_schema_values_equal(candidate, value))
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "value is not in allowed 'enum' set at '{path}'"
+            )));
+        }
     }
 
     if let Some(const_val) = obj.get("const")
-        && value != const_val
+        && !json_schema_values_equal(value, const_val)
     {
-        return Err(WebMcpGateError::OutputSchemaViolation {
-            tool_name: tool_name.to_string(),
-            reason: format!("value did not match 'const' constraint at '{path}'"),
-        });
+        return Err(SchemaEvalFailure::ValueMismatch(format!(
+            "value did not match 'const' constraint at '{path}'"
+        )));
     }
 
-    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
-        let ok = any_of.iter().any(|sub| {
-            validate_output_schema_inner(tool_name, path, sub, value, depth + 1).is_ok()
-        });
-        if !ok {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!("value matched none of 'anyOf' branches at '{path}'"),
-            });
+    if let Some(any_of_node) = obj.get("anyOf") {
+        let Some(any_of) = any_of_node.as_array().filter(|a| !a.is_empty()) else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'anyOf' must be a non-empty array in outputSchema at '{path}'"
+            )));
+        };
+        let mut matched_any = false;
+        for sub in any_of {
+            match validate_output_schema_inner(
+                root_schema,
+                path,
+                sub,
+                value,
+                depth + 1,
+                eval_steps,
+                active_refs,
+            ) {
+                Ok(()) => {
+                    matched_any = true;
+                    break;
+                }
+                Err(SchemaEvalFailure::ValueMismatch(_)) => {}
+                Err(fatal @ SchemaEvalFailure::FatalSchemaError(_)) => return Err(fatal),
+            }
+        }
+        if !matched_any {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "value matched none of 'anyOf' branches at '{path}'"
+            )));
         }
     }
 
-    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
-        let matches = one_of
-            .iter()
-            .filter(|sub| {
-                validate_output_schema_inner(tool_name, path, sub, value, depth + 1).is_ok()
-            })
-            .count();
+    if let Some(one_of_node) = obj.get("oneOf") {
+        let Some(one_of) = one_of_node.as_array().filter(|a| !a.is_empty()) else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'oneOf' must be a non-empty array in outputSchema at '{path}'"
+            )));
+        };
+        let mut matches = 0usize;
+        for sub in one_of {
+            match validate_output_schema_inner(
+                root_schema,
+                path,
+                sub,
+                value,
+                depth + 1,
+                eval_steps,
+                active_refs,
+            ) {
+                Ok(()) => matches = matches.saturating_add(1),
+                Err(SchemaEvalFailure::ValueMismatch(_)) => {}
+                Err(fatal @ SchemaEvalFailure::FatalSchemaError(_)) => return Err(fatal),
+            }
+        }
         if matches != 1 {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!(
-                    "value matched {matches} 'oneOf' branches (expected 1) at '{path}'"
-                ),
-            });
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "value matched {matches} 'oneOf' branches (expected 1) at '{path}'"
+            )));
         }
     }
 
-    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+    if let Some(all_of_node) = obj.get("allOf") {
+        let Some(all_of) = all_of_node.as_array().filter(|a| !a.is_empty()) else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'allOf' must be a non-empty array in outputSchema at '{path}'"
+            )));
+        };
         for sub in all_of {
-            validate_output_schema_inner(tool_name, path, sub, value, depth + 1)?;
+            validate_output_schema_inner(
+                root_schema,
+                path,
+                sub,
+                value,
+                depth + 1,
+                eval_steps,
+                active_refs,
+            )?;
         }
     }
 
-    if let Some(not_schema) = obj.get("not")
-        && validate_output_schema_inner(tool_name, path, not_schema, value, depth + 1).is_ok()
+    if let Some(not_schema) = obj.get("not") {
+        match validate_output_schema_inner(
+            root_schema,
+            path,
+            not_schema,
+            value,
+            depth + 1,
+            eval_steps,
+            active_refs,
+        ) {
+            Ok(()) => {
+                return Err(SchemaEvalFailure::ValueMismatch(format!(
+                    "value matched forbidden 'not' schema at '{path}'"
+                )));
+            }
+            Err(SchemaEvalFailure::ValueMismatch(_)) => {}
+            Err(fatal @ SchemaEvalFailure::FatalSchemaError(_)) => return Err(fatal),
+        }
+    }
+
+    let req_opt = if let Some(req_node) = obj.get("required") {
+        let Some(req_arr) = req_node.as_array() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'required' must be an array of strings at '{path}'"
+            )));
+        };
+        for r in req_arr {
+            if !r.is_string() {
+                return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                    "non-string entry in 'required' array at '{path}'"
+                )));
+            }
+        }
+        Some(req_arr)
+    } else {
+        None
+    };
+
+    let props_opt = if let Some(props_node) = obj.get("properties") {
+        let Some(props_map) = props_node.as_object() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'properties' must be an object in outputSchema at '{path}'"
+            )));
+        };
+        Some(props_map)
+    } else {
+        None
+    };
+
+    let min_props_opt = if let Some(node) = obj.get("minProperties") {
+        let Some(n) = node.as_u64() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'minProperties' must be a non-negative integer at '{path}'"
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
+    let max_props_opt = if let Some(node) = obj.get("maxProperties") {
+        let Some(n) = node.as_u64() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'maxProperties' must be a non-negative integer at '{path}'"
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
+    if let Some(ap) = obj.get("additionalProperties")
+        && !ap.is_boolean()
+        && !ap.is_object()
     {
-        return Err(WebMcpGateError::OutputSchemaViolation {
-            tool_name: tool_name.to_string(),
-            reason: format!("value matched forbidden 'not' schema at '{path}'"),
-        });
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "'additionalProperties' must be a boolean or schema object at '{path}'"
+        )));
     }
 
     if let Some(val_obj) = value.as_object() {
-        if let Some(required) = obj.get("required").and_then(Value::as_array) {
+        if let Some(min_p) = min_props_opt
+            && (val_obj.len() as u64) < min_p
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "object property count {} < minProperties {min_p} at '{path}'",
+                val_obj.len()
+            )));
+        }
+        if let Some(max_p) = max_props_opt
+            && (val_obj.len() as u64) > max_p
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "object property count {} > maxProperties {max_p} at '{path}'",
+                val_obj.len()
+            )));
+        }
+
+        if let Some(required) = req_opt {
             for req in required {
                 if let Some(req_key) = req.as_str()
                     && !val_obj.contains_key(req_key)
                 {
-                    return Err(WebMcpGateError::OutputSchemaViolation {
-                        tool_name: tool_name.to_string(),
-                        reason: format!("missing required property '{req_key}' at '{path}'"),
-                    });
+                    return Err(SchemaEvalFailure::ValueMismatch(format!(
+                        "missing required property '{req_key}' at '{path}'"
+                    )));
                 }
             }
         }
 
-        let props_opt = obj.get("properties").and_then(Value::as_object);
         if let Some(props) = props_opt {
             for (prop_key, prop_schema) in props {
                 if let Some(prop_val) = val_obj.get(prop_key) {
                     validate_output_schema_inner(
-                        tool_name,
+                        root_schema,
                         &format!("{path}.{prop_key}"),
                         prop_schema,
                         prop_val,
                         depth + 1,
+                        eval_steps,
+                        active_refs,
                     )?;
                 }
             }
@@ -1210,139 +1601,261 @@ fn validate_output_schema_inner(
             for (k, v) in val_obj {
                 let known = props_opt.is_some_and(|p| p.contains_key(k));
                 if !known {
-                    if ap == &Value::Bool(false) {
-                        return Err(WebMcpGateError::OutputSchemaViolation {
-                            tool_name: tool_name.to_string(),
-                            reason: format!("unexpected additional property '{k}' at '{path}'"),
-                        });
-                    }
-                    if ap.is_object() {
-                        validate_output_schema_inner(
-                            tool_name,
-                            &format!("{path}.{k}"),
-                            ap,
-                            v,
-                            depth + 1,
-                        )?;
-                    }
+                    validate_output_schema_inner(
+                        root_schema,
+                        &format!("{path}.{k}"),
+                        ap,
+                        v,
+                        depth + 1,
+                        eval_steps,
+                        active_refs,
+                    )?;
                 }
             }
         }
     }
 
+    let min_items_opt = if let Some(node) = obj.get("minItems") {
+        let Some(n) = node.as_u64() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'minItems' must be a non-negative integer at '{path}'"
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
+    let max_items_opt = if let Some(node) = obj.get("maxItems") {
+        let Some(n) = node.as_u64() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'maxItems' must be a non-negative integer at '{path}'"
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
+    let unique_items_opt = if let Some(node) = obj.get("uniqueItems") {
+        let Some(b) = node.as_bool() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'uniqueItems' must be a boolean at '{path}'"
+            )));
+        };
+        Some(b)
+    } else {
+        None
+    };
+
+    let prefix_items_opt = if let Some(node) = obj.get("prefixItems") {
+        let Some(arr) = node.as_array() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'prefixItems' must be an array of schemas at '{path}'"
+            )));
+        };
+        Some(arr)
+    } else {
+        None
+    };
+
+    if let Some(items_schema) = obj.get("items")
+        && !items_schema.is_boolean()
+        && !items_schema.is_object()
+    {
+        return Err(SchemaEvalFailure::FatalSchemaError(format!(
+            "'items' must be a boolean or schema object in Draft 2020-12 outputSchema at '{path}'"
+        )));
+    }
+
     if let Some(val_arr) = value.as_array() {
-        if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64)
+        if let Some(min_items) = min_items_opt
             && (val_arr.len() as u64) < min_items
         {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!(
-                    "array length {} < minItems {min_items} at '{path}'",
-                    val_arr.len()
-                ),
-            });
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "array length {} < minItems {min_items} at '{path}'",
+                val_arr.len()
+            )));
         }
-        if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64)
+        if let Some(max_items) = max_items_opt
             && (val_arr.len() as u64) > max_items
         {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!(
-                    "array length {} > maxItems {max_items} at '{path}'",
-                    val_arr.len()
-                ),
-            });
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "array length {} > maxItems {max_items} at '{path}'",
+                val_arr.len()
+            )));
+        }
+        if unique_items_opt == Some(true) && !array_has_unique_items(val_arr) {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "duplicate array elements violated 'uniqueItems: true' at '{path}'"
+            )));
         }
 
         let mut prefix_count = 0usize;
-        if let Some(prefix_items) = obj.get("prefixItems").and_then(Value::as_array) {
+        if let Some(prefix_items) = prefix_items_opt {
             prefix_count = prefix_items.len();
             for (idx, sub_schema) in prefix_items.iter().enumerate() {
                 if let Some(elem) = val_arr.get(idx) {
                     validate_output_schema_inner(
-                        tool_name,
+                        root_schema,
                         &format!("{path}[{idx}]"),
                         sub_schema,
                         elem,
                         depth + 1,
+                        eval_steps,
+                        active_refs,
                     )?;
                 }
             }
         }
 
         if let Some(items_schema) = obj.get("items") {
-            if items_schema == &Value::Bool(false) && val_arr.len() > prefix_count {
-                return Err(WebMcpGateError::OutputSchemaViolation {
-                    tool_name: tool_name.to_string(),
-                    reason: format!(
-                        "array items disallowed beyond prefixItems ({prefix_count}) at '{path}'"
-                    ),
-                });
-            }
-            if items_schema.is_object() {
+            if items_schema == &Value::Bool(false) {
+                if val_arr.len() > prefix_count {
+                    return Err(SchemaEvalFailure::ValueMismatch(format!(
+                        "array items disallowed by 'items: false' beyond prefixItems ({prefix_count}) at '{path}'"
+                    )));
+                }
+            } else if items_schema != &Value::Bool(true) {
                 for (idx, elem) in val_arr.iter().enumerate().skip(prefix_count) {
                     validate_output_schema_inner(
-                        tool_name,
+                        root_schema,
                         &format!("{path}[{idx}]"),
                         items_schema,
                         elem,
                         depth + 1,
+                        eval_steps,
+                        active_refs,
                     )?;
                 }
             }
         }
     }
 
-    if let Some(num_f) = value.as_f64() {
-        if let Some(min_f) = obj.get("minimum").and_then(Value::as_f64)
-            && num_f < min_f
+    for num_kw in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        if let Some(bound_node) = obj.get(num_kw)
+            && !bound_node.as_f64().is_some_and(f64::is_finite)
         {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!("number {num_f} < minimum {min_f} at '{path}'"),
-            });
-        }
-        if let Some(max_f) = obj.get("maximum").and_then(Value::as_f64)
-            && num_f > max_f
-        {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!("number {num_f} > maximum {max_f} at '{path}'"),
-            });
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'{num_kw}' must be a finite JSON number at '{path}'"
+            )));
         }
     }
 
+    if value.is_number() {
+        if let Some(min_node) = obj.get("minimum")
+            && compare_json_numbers(value, min_node) == Some(std::cmp::Ordering::Less)
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "number {value} < minimum {min_node} at '{path}'"
+            )));
+        }
+        if let Some(max_node) = obj.get("maximum")
+            && compare_json_numbers(value, max_node) == Some(std::cmp::Ordering::Greater)
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "number {value} > maximum {max_node} at '{path}'"
+            )));
+        }
+        if let Some(excl_min_node) = obj.get("exclusiveMinimum")
+            && matches!(
+                compare_json_numbers(value, excl_min_node),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "number {value} <= exclusiveMinimum {excl_min_node} at '{path}'"
+            )));
+        }
+        if let Some(excl_max_node) = obj.get("exclusiveMaximum")
+            && matches!(
+                compare_json_numbers(value, excl_max_node),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+        {
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "number {value} >= exclusiveMaximum {excl_max_node} at '{path}'"
+            )));
+        }
+    }
+
+    let min_len_opt = if let Some(node) = obj.get("minLength") {
+        let Some(n) = node.as_u64() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'minLength' must be a non-negative integer at '{path}'"
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
+    let max_len_opt = if let Some(node) = obj.get("maxLength") {
+        let Some(n) = node.as_u64() else {
+            return Err(SchemaEvalFailure::FatalSchemaError(format!(
+                "'maxLength' must be a non-negative integer at '{path}'"
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
     if let Some(s) = value.as_str() {
         let char_len = s.chars().count() as u64;
-        if let Some(min_l) = obj.get("minLength").and_then(Value::as_u64)
+        if let Some(min_l) = min_len_opt
             && char_len < min_l
         {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!("string length {char_len} < minLength {min_l} at '{path}'"),
-            });
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "string length {char_len} < minLength {min_l} at '{path}'"
+            )));
         }
-        if let Some(max_l) = obj.get("maxLength").and_then(Value::as_u64)
+        if let Some(max_l) = max_len_opt
             && char_len > max_l
         {
-            return Err(WebMcpGateError::OutputSchemaViolation {
-                tool_name: tool_name.to_string(),
-                reason: format!("string length {char_len} > maxLength {max_l} at '{path}'"),
-            });
+            return Err(SchemaEvalFailure::ValueMismatch(format!(
+                "string length {char_len} > maxLength {max_l} at '{path}'"
+            )));
         }
     }
 
     Ok(())
 }
 
-/// Validates a runtime JSON return payload against a Chrome 159+ `outputSchema` definition,
-/// enforcing `type`, `required`, nested `properties`, `items`/`prefixItems`, `enum`/`const`, and bounds.
+/// Fail-closed Chrome 159+ Draft 2020-12 `outputSchema` validator (`RT-44`), enforcing:
+/// - [`MAX_OUTPUT_SCHEMA_EVAL_STEPS`] (`2,048`) combinator step budget against nested `oneOf`/`anyOf` DoS,
+/// - Cycle-checked local `#/$defs/<name>` and `#/definitions/<name>` `$ref` resolution (`depth <= 16`),
+/// - Boolean `items: false`, tuple `prefixItems`, `not`, `minProperties`/`maxProperties`,
+///   `exclusiveMinimum`/`exclusiveMaximum`, `uniqueItems`, and
+/// - Hard fail-closed [`WebMcpGateError::OutputSchemaViolation`] rejection on external `$ref` URIs
+///   or unsupported/unknown Draft 2020-12 constraint keywords (`pattern`, `patternProperties`,
+///   `if`/`then`/`else`, `multipleOf`).
+pub fn validate_output_schema(
+    tool_name: &str,
+    schema: &Value,
+    value: &Value,
+) -> Result<(), WebMcpGateError> {
+    let mut eval_steps = 0usize;
+    let mut active_refs = Vec::new();
+    validate_output_schema_inner(
+        schema,
+        "$",
+        schema,
+        value,
+        0,
+        &mut eval_steps,
+        &mut active_refs,
+    )
+    .map_err(|err| err.into_gate_error(tool_name))
+}
+
+/// Validates a runtime JSON return payload against a Chrome 159+ `outputSchema` definition (`RT-44`).
 pub fn validate_value_against_output_schema(
     tool_name: &str,
     schema: &Value,
     value: &Value,
 ) -> Result<(), WebMcpGateError> {
-    validate_output_schema_inner(tool_name, "$", schema, value, 0)
+    validate_output_schema(tool_name, schema, value)
 }
 
 fn shannon_entropy_milli_bits(bytes: &[u8]) -> u32 {
@@ -6077,5 +6590,184 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn rt44_output_schema_supports_local_refs_draft2020_constraints_and_fails_closed_on_unsupported_or_2048_step_dos()
+    -> Result<(), WebMcpGateError> {
+        // 1. Local `#/$defs/<name>` and `#/definitions/<name>` `$ref` resolution, boolean `items: false`,
+        //    tuple `prefixItems`, `not`, `minProperties`/`maxProperties`, `exclusiveMinimum`/`exclusiveMaximum`,
+        //    and `uniqueItems` (including 1 vs 1.0 mathematical equality!).
+        let rich_schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "LineItem": {
+                    "type": "object",
+                    "properties": {
+                        "sku": { "type": "string", "not": { "const": "FORBIDDEN-SKU" } },
+                        "unitMinor": { "type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 100000 }
+                    },
+                    "required": ["sku", "unitMinor"],
+                    "minProperties": 2,
+                    "maxProperties": 3,
+                    "additionalProperties": { "type": "string" }
+                }
+            },
+            "definitions": {
+                "FixedTuple": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "string" },
+                        { "type": "integer", "minimum": 1 }
+                    ],
+                    "items": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "line": { "$ref": "#/$defs/LineItem" },
+                "tuple": { "$ref": "#/definitions/FixedTuple" },
+                "emptyList": { "type": "array", "items": false },
+                "tags": { "type": "array", "items": { "type": "number" }, "uniqueItems": true }
+            },
+            "required": ["line", "tuple", "emptyList", "tags"],
+            "additionalProperties": false
+        });
+
+        let valid_payload = json!({
+            "line": { "sku": "NODE-99", "unitMinor": 5000, "note": "rush" },
+            "tuple": ["USD", 10],
+            "emptyList": [],
+            "tags": [10, 20, 30]
+        });
+        validate_output_schema("quote_tool", &rich_schema, &valid_payload)?;
+
+        // `not` violation (`sku == "FORBIDDEN-SKU"`)
+        let mut bad_not = valid_payload.clone();
+        bad_not["line"]["sku"] = json!("FORBIDDEN-SKU");
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_not),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+
+        // `exclusiveMinimum: 0` and `exclusiveMaximum: 100000` boundary rejections
+        let mut bad_excl_min = valid_payload.clone();
+        bad_excl_min["line"]["unitMinor"] = json!(0);
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_excl_min),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+        let mut bad_excl_max = valid_payload.clone();
+        bad_excl_max["line"]["unitMinor"] = json!(100000);
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_excl_max),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+
+        // `maxProperties: 3` violation on `$ref` LineItem
+        let mut bad_max_props = valid_payload.clone();
+        bad_max_props["line"]["extra1"] = json!("a");
+        bad_max_props["line"]["extra2"] = json!("b");
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_max_props),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+
+        // `prefixItems` + `items: false` rejects extra 3rd tuple element, and standalone `items: false` rejects non-empty array
+        let mut bad_tuple = valid_payload.clone();
+        bad_tuple["tuple"] = json!(["USD", 10, "extra"]);
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_tuple),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+        let mut bad_empty_items = valid_payload.clone();
+        bad_empty_items["emptyList"] = json!([1]);
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_empty_items),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+
+        // `uniqueItems: true` rejects `[10, 10.0]` under JSON Schema mathematical number equality!
+        let mut bad_unique = valid_payload;
+        bad_unique["tags"] = serde_json::from_str("[10, 10.0]")
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert!(matches!(
+            validate_output_schema("quote_tool", &rich_schema, &bad_unique),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+
+        // 2. Direct and mutual `$ref` cycles plus external/unresolved `$ref` URIs MUST fail closed
+        //    (even when nested inside `not`, proving fatal schema errors are never inverted!).
+        let cyclic_schema = json!({
+            "$defs": {
+                "A": { "$ref": "#/$defs/B" },
+                "B": { "$ref": "#/$defs/A" }
+            },
+            "not": { "$ref": "#/$defs/A" }
+        });
+        assert!(matches!(
+            validate_output_schema("cycle_tool", &cyclic_schema, &json!({"x": 1})),
+            Err(WebMcpGateError::OutputSchemaViolation { .. })
+        ));
+
+        for bad_ref_schema in [
+            json!({ "$ref": "https://evil.attacker.tld/schema.json" }),
+            json!({ "$ref": "file:///etc/passwd" }),
+            json!({ "$ref": "#/$defs/DoesNotExist" }),
+            json!({ "not": { "$ref": "https://evil.attacker.tld/schema.json" } }),
+        ] {
+            assert!(matches!(
+                validate_output_schema("ref_tool", &bad_ref_schema, &json!({})),
+                Err(WebMcpGateError::OutputSchemaViolation { .. })
+            ));
+        }
+
+        // 3. Unsupported Draft 2020-12 constraint keywords (`pattern`, `patternProperties`,
+        //    `if`/`then`/`else`, `multipleOf`) MUST fail closed (even inside `not` or `oneOf`)!
+        for unsupported_schema in [
+            json!({ "type": "string", "pattern": "^[a-z]+$" }),
+            json!({ "type": "object", "patternProperties": { "^x_": { "type": "string" } } }),
+            json!({ "if": { "type": "string" }, "then": { "minLength": 2 }, "else": { "type": "null" } }),
+            json!({ "type": "integer", "multipleOf": 5 }),
+            json!({ "not": { "type": "string", "pattern": "^admin" } }),
+        ] {
+            assert!(
+                matches!(
+                    validate_output_schema(
+                        "unsupported_kw_tool",
+                        &unsupported_schema,
+                        &json!("admin")
+                    ),
+                    Err(WebMcpGateError::OutputSchemaViolation { .. })
+                ),
+                "expected unsupported keyword schema to fail closed: {unsupported_schema}"
+            );
+        }
+
+        // 4. Combinator step budget (`MAX_OUTPUT_SCHEMA_EVAL_STEPS = 2_048`) defeats exponential
+        //    nested `oneOf`/`anyOf` DoS (`4^6 = 4,096 > 2,048` steps at depth 6 <= 16)!
+        let mut combinator_bomb = json!({ "const": "never_matches" });
+        for _ in 0..6 {
+            combinator_bomb = json!({
+                "oneOf": [
+                    combinator_bomb.clone(),
+                    combinator_bomb.clone(),
+                    combinator_bomb.clone(),
+                    combinator_bomb
+                ]
+            });
+        }
+        let wrapped_in_not = json!({ "not": combinator_bomb });
+        let err = validate_output_schema("bomb_tool", &wrapped_in_not, &json!("trigger"));
+        assert!(
+            matches!(
+                &err,
+                Err(WebMcpGateError::OutputSchemaViolation { reason, .. })
+                    if reason.contains("step budget")
+            ),
+            "expected 2,048-step combinator DoS cap to abort immediately, got: {err:?}"
+        );
+
+        Ok(())
     }
 }
