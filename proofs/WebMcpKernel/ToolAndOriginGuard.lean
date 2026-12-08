@@ -2188,4 +2188,484 @@ theorem admitted_invocation_strictly_readonly_and_allowlisted
         exact hA
   exact ⟨hAllow, hCaller, hDTier, hTier, hRo, hLock, hVerb⟩
 
+/-!
+## 10. Monotone `OwaspSecurityMonitor` Admission & Non-Evictable Sentinel Bucketing (`RT2-01`, `RT2-02`, `RT2-36`)
+-/
+
+/-- Transport channel governed by `OwaspSecurityMonitor` (`MCP` vs `HTTP`). -/
+inductive GuardTransport where
+  | mcp
+  | http
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Sentinel circuit-breaker bucket key for all unallowlisted origin probes (`RT2-02`). -/
+def UNALLOWLISTED_CIRCUIT_SENTINEL : String := "__unallowlisted__"
+
+/-- Maps an origin probe to its circuit key: unallowlisted origins collapse to a single
+    non-evicting sentinel bucket so attacker origin spraying consumes at most `1` key (`RT2-02`). -/
+def resolveCircuitKey (originAllowlisted : Bool) (canonicalOrigin : String) : String :=
+  if originAllowlisted then canonicalOrigin else UNALLOWLISTED_CIRCUIT_SENTINEL
+
+/-- Abstract `OwaspSecurityMonitor` state tracking consecutive failures and latched blocks. -/
+structure OwaspMonitorState where
+  emergencyHalted : Bool
+  circuitOpen : Bool
+  callerQuarantined : Bool
+  tableSaturated : Bool
+  consecutiveFailures : UInt32
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Passive local read operations (`tools/list`, `resources/read`, etc.) never decrement
+    `consecutiveFailures` and never clear latched emergency/circuit/quarantine flags (`RT2-02`). -/
+def recordPassiveLocalRead (st : OwaspMonitorState) : OwaspMonitorState :=
+  st
+
+/-- Pure scalar OWASP guard admission monitor mirroring `src/verified_kernel/arithmetic_and_tiers.rs::check_owasp_guard_monotone` 1-to-1. -/
+def checkOwaspGuardMonotone
+    (emergencyHalted callerForbidden callerQuarantined tableSaturated circuitOpen : Bool)
+    (rateCount rateLimit consecutiveFailures maxConsecutiveFailures : UInt32) :
+    Except KernelErrorClass UInt32 :=
+  if emergencyHalted then
+    .error .safetyTierBlocked
+  else if callerForbidden then
+    .error .callerForbidden
+  else if callerQuarantined then
+    .error .quarantinedPrincipal
+  else if tableSaturated || circuitOpen then
+    .error .safetyTierBlocked
+  else if maxConsecutiveFailures.toNat > 0 && consecutiveFailures.toNat ≥ maxConsecutiveFailures.toNat then
+    .error .safetyTierBlocked
+  else if rateLimit == 0 || rateCount.toNat ≥ rateLimit.toNat then
+    .error .safetyTierBlocked
+  else
+    .ok (UInt32.ofNat (rateLimit.toNat - rateCount.toNat - 1))
+
+/-- Verified OWASP guard admission witness (`RT2-01`, `RT2-02`, `RT2-36`). -/
+structure AdmittedOwaspGuard where
+  callerId : CanonicalCallerId
+  circuitKey : String
+  rateRemaining : UInt32
+  consecutiveFailures : UInt32
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure cross-transport OWASP guard admission monitor mirroring `decide_owasp_guard_admission` 1-to-1. -/
+def decideOwaspGuardAdmission
+    (_transport : GuardTransport)
+    (callerRaw : String)
+    (forbiddenRaw : List String)
+    (circuitKey : String)
+    (emergencyHalted callerQuarantined tableSaturated circuitOpen : Bool)
+    (rateCount rateLimit consecutiveFailures maxConsecutiveFailures : UInt32) :
+    Except KernelErrorClass AdmittedOwaspGuard := do
+  let caller ← canonicalizeCallerId callerRaw
+  let forbidden ← canonicalizeForbiddenCallers forbiddenRaw
+  if circuitKey.isEmpty then
+    .error .canonicalIdInvalid
+  else
+    let callerForbidden := isCallerInList caller forbidden
+    let rateRemaining ← checkOwaspGuardMonotone
+      emergencyHalted callerForbidden callerQuarantined tableSaturated circuitOpen
+      rateCount rateLimit consecutiveFailures maxConsecutiveFailures
+    .ok {
+      callerId := caller
+      circuitKey := circuitKey
+      rateRemaining := rateRemaining
+      consecutiveFailures := consecutiveFailures
+    }
+
+/-- **Theorem 23 (`owasp_circuit_and_watchdog_monotone_non_evictable`, `RT2-01`, `RT2-02`, `RT2-36`)**:
+    1. Passive local reads never decrement `consecutiveFailures` or clear latched flags.
+    2. Unallowlisted origin probes collapse to the single sentinel bucket `UNALLOWLISTED_CIRCUIT_SENTINEL`.
+    3. Once `emergencyHalted`, `circuitOpen`, `callerQuarantined`, or `tableSaturated` latches,
+       `decideOwaspGuardAdmission` rejects fail-closed across BOTH `.mcp` and `.http` transports. -/
+theorem owasp_circuit_and_watchdog_monotone_non_evictable :
+    (∀ st : OwaspMonitorState,
+      (recordPassiveLocalRead st).consecutiveFailures = st.consecutiveFailures ∧
+      (recordPassiveLocalRead st).emergencyHalted = st.emergencyHalted ∧
+      (recordPassiveLocalRead st).circuitOpen = st.circuitOpen) ∧
+    (∀ o₁ o₂ : String,
+      resolveCircuitKey false o₁ = UNALLOWLISTED_CIRCUIT_SENTINEL ∧
+      resolveCircuitKey false o₁ = resolveCircuitKey false o₂) ∧
+    (∀ (tr : GuardTransport) (callerRaw : String) (forbRaw : List String) (ckey : String)
+       (em cq ts co : Bool) (rc rl cf mcf : UInt32),
+      (em = true ∨ cq = true ∨ ts = true ∨ co = true) →
+      ∀ w, decideOwaspGuardAdmission tr callerRaw forbRaw ckey em cq ts co rc rl cf mcf ≠ .ok w) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro st; exact ⟨rfl, rfl, rfl⟩
+  · intro o₁ o₂; exact ⟨rfl, rfl⟩
+  · intro tr callerRaw forbRaw ckey em cq ts co rc rl cf mcf hLatched w hOk
+    unfold decideOwaspGuardAdmission at hOk
+    cases hc : canonicalizeCallerId callerRaw with
+    | error e => simp [hc, Bind.bind, Except.bind] at hOk
+    | ok caller =>
+      simp only [hc, Bind.bind, Except.bind] at hOk
+      cases hf : canonicalizeForbiddenCallers forbRaw with
+      | error e => simp [hf] at hOk
+      | ok forb =>
+        simp only [hf] at hOk
+        by_cases hEmpty : ckey.isEmpty = true
+        · simp [hEmpty] at hOk
+        · simp only [hEmpty, Bool.false_eq_true, ↓reduceIte] at hOk
+          have hMonErr : ∃ e, checkOwaspGuardMonotone em (isCallerInList caller forb) cq ts co rc rl cf mcf = .error e := by
+            unfold checkOwaspGuardMonotone
+            rcases hLatched with rfl | rfl | rfl | rfl
+            · exact ⟨.safetyTierBlocked, rfl⟩
+            · by_cases hE : em = true
+              · exact ⟨.safetyTierBlocked, by simp [hE]⟩
+              · by_cases hF : isCallerInList caller forb = true
+                · exact ⟨.callerForbidden, by simp [hE, hF]⟩
+                · exact ⟨.quarantinedPrincipal, by simp [hE, hF]⟩
+            · by_cases hE : em = true
+              · exact ⟨.safetyTierBlocked, by simp [hE]⟩
+              · by_cases hF : isCallerInList caller forb = true
+                · exact ⟨.callerForbidden, by simp [hE, hF]⟩
+                · by_cases hQ : cq = true
+                  · exact ⟨.quarantinedPrincipal, by simp [hE, hF, hQ]⟩
+                  · exact ⟨.safetyTierBlocked, by simp [hE, hF, hQ]⟩
+            · by_cases hE : em = true
+              · exact ⟨.safetyTierBlocked, by simp [hE]⟩
+              · by_cases hF : isCallerInList caller forb = true
+                · exact ⟨.callerForbidden, by simp [hE, hF]⟩
+                · by_cases hQ : cq = true
+                  · exact ⟨.quarantinedPrincipal, by simp [hE, hF, hQ]⟩
+                  · exact ⟨.safetyTierBlocked, by simp [hE, hF, hQ]⟩
+          rcases hMonErr with ⟨e, hErr⟩
+          simp [hErr] at hOk
+
+/-!
+## 11. `CanonicalRoutePath` Non-Bypass Percent-Decoding & Classification (`RT2-04`, `RT2-36`)
+-/
+
+/-- RFC 3986 §2.3 unreserved byte predicate (`ALPHA / DIGIT / '-' / '.' / '_' / '~'`). -/
+def isRfc3986UnreservedByte (b : UInt8) : Bool :=
+  let v := b.toNat
+  decide ((65 ≤ v ∧ v ≤ 90) ∨ (97 ≤ v ∧ v ≤ 122) ∨ (48 ≤ v ∧ v ≤ 57) ∨
+          v = 45 ∨ v = 46 ∨ v = 95 ∨ v = 126)
+
+/-- Hex nibble decoder for `%XX` route decoding. -/
+def hexByteToNibble? (b : UInt8) : Option UInt8 :=
+  let v := b.toNat
+  if 48 ≤ v && v ≤ 57 then some (UInt8.ofNat (v - 48))
+  else if 97 ≤ v && v ≤ 102 then some (UInt8.ofNat (v - 87))
+  else if 65 ≤ v && v ≤ 70 then some (UInt8.ofNat (v - 55))
+  else none
+
+/-- Decodes `%XX` strictly when the decoded byte is RFC 3986 §2.3 unreserved (`RT2-04`).
+    Mirrors `src/verified_kernel/arithmetic_and_tiers.rs::decode_unreserved_percent_byte` 1-to-1. -/
+def decodeUnreservedPercentByte (hi lo : UInt8) : Option UInt8 :=
+  match hexByteToNibble? hi, hexByteToNibble? lo with
+  | some h, some l =>
+    let decoded := (h <<< 4) ||| l
+    if isRfc3986UnreservedByte decoded then some decoded else none
+  | _, _ => none
+
+/-- Forbidden raw route bytes (controls, whitespace, `\`, `;`, `?`, `#`). -/
+def isForbiddenRouteByte (b : UInt8) : Bool :=
+  let v := b.toNat
+  v < 0x20 || v == 0x7F || v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D ||
+  v == 0x0C || v == 92 || v == 59 || v == 63 || v == 35
+
+/-- Structurally recursive route byte decoder with explicit fuel (zero `WellFounded.fix`). -/
+def decodeRouteBytesAux : Nat → List UInt8 → Except KernelErrorClass (List Char)
+  | 0, bs =>
+    match bs with
+    | [] => .ok []
+    | _ :: _ => .error .originInvalid
+  | fuel' + 1, bs =>
+    match bs with
+    | [] => .ok []
+    | b :: rest =>
+      if isForbiddenRouteByte b then
+        .error .originInvalid
+      else if b == 37 then
+        match rest with
+        | hi :: lo :: tail =>
+          match decodeUnreservedPercentByte hi lo with
+          | none => .error .originInvalid
+          | some dec =>
+            match decodeRouteBytesAux fuel' tail with
+            | .error e => .error e
+            | .ok tailChars => .ok (Char.ofNat dec.toNat :: tailChars)
+        | _ => .error .originInvalid
+      else if b.toNat < 0x80 then
+        match decodeRouteBytesAux fuel' rest with
+        | .error e => .error e
+        | .ok tailChars => .ok (Char.ofNat b.toNat :: tailChars)
+      else
+        .error .originInvalid
+
+/-- Decodes raw route bytes enforcing RFC 3986 unreserved-only `%XX` and rejecting controls,
+    whitespace, `\`, `;`, `?`, `#`, and non-ASCII bytes (`RT2-04`). -/
+def decodeRouteBytes (bs : List UInt8) : Except KernelErrorClass (List Char) :=
+  decodeRouteBytesAux bs.length bs
+
+/-- Splits a list of characters on `'/'`. -/
+def splitOnSlashAux (cur : List Char) : List Char → List (List Char)
+  | [] => [cur.reverse]
+  | c :: rest =>
+    if c == '/' then cur.reverse :: splitOnSlashAux [] rest
+    else splitOnSlashAux (c :: cur) rest
+
+def splitOnSlash (xs : List Char) : List (List Char) :=
+  splitOnSlashAux [] xs
+
+/-- Checks whether `xs` contains consecutive `'/'` (`"//"`). -/
+def containsDoubleSlash : List Char → Bool
+  | [] => false
+  | [_] => false
+  | a :: b :: rest => (a == '/' && b == '/') || containsDoubleSlash (b :: rest)
+
+/-- Strips trailing `'/'` characters from a `List Char`. -/
+def trimTrailingSlashes (xs : List Char) : List Char :=
+  (xs.reverse.dropWhile (fun c => c == '/')).reverse
+
+/-- ASCII lowercase for `List Char`. -/
+def asciiLowerChars (xs : List Char) : List Char :=
+  xs.map asciiLowerChar
+
+/-- Checks if `lowerPath` equals `normPrefix` or begins with `normPrefix ++ ['/']`. -/
+def matchesLockedPrefix (lowerPath : List Char) (rawPrefix : String) : Bool :=
+  let normPrefix := asciiLowerChars (trimTrailingSlashes rawPrefix.toList)
+  if normPrefix.isEmpty then false
+  else if lowerPath == normPrefix then true
+  else
+    match stripCharPrefix normPrefix lowerPath with
+    | some ('/' :: _) => true
+    | _ => false
+
+/-- Verified canonical route path witness (`RT2-04`, `RT2-36`). -/
+structure CanonicalRoutePath where
+  canonicalPath : String
+  isLockedDown : Bool
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure route canonicalizer and locked-down prefix classifier mirroring
+    `src/verified_kernel/decisions.rs::canonicalize_and_classify_route_path` 1-to-1 (`RT2-04`). -/
+def canonicalizeAndClassifyRoutePath
+    (rawPath : String)
+    (lockedDownPrefixes : List String) : Except KernelErrorClass CanonicalRoutePath :=
+  let bytes := rawPath.toUTF8.data.toList
+  match bytes with
+  | [] => .error .originInvalid
+  | b0 :: _ =>
+    if b0 != 47 then
+      .error .originInvalid
+    else do
+      let decodedChars ← decodeRouteBytes bytes
+      let segs := (splitOnSlash decodedChars).drop 1
+      if segs.any (fun s => s == ['.'] || s == ['.', '.']) then
+        .error .originInvalid
+      else if decodedChars.length > 1 && containsDoubleSlash decodedChars then
+        .error .originInvalid
+      else
+        let lowerPath := asciiLowerChars decodedChars
+        let isLocked := lockedDownPrefixes.any (matchesLockedPrefix lowerPath)
+        .ok {
+          canonicalPath := String.mk decodedChars
+          isLockedDown := isLocked
+        }
+
+private theorem decodeUnreservedPercentByte_ne_percent (hi lo dec : UInt8)
+    (hDec : decodeUnreservedPercentByte hi lo = some dec) :
+    isRfc3986UnreservedByte dec = true ∧ dec ≠ 47 ∧ dec ≠ 92 ∧ dec ≠ 59 ∧ dec ≠ 37 := by
+  unfold decodeUnreservedPercentByte at hDec
+  cases hh : hexByteToNibble? hi with
+  | none => rw [hh] at hDec; cases hDec
+  | some hv =>
+    rw [hh] at hDec
+    cases hl : hexByteToNibble? lo with
+    | none => rw [hl] at hDec; cases hDec
+    | some lv =>
+      rw [hl] at hDec
+      dsimp only at hDec
+      by_cases hU : isRfc3986UnreservedByte ((hv <<< 4) ||| lv) = true
+      · rw [if_pos hU] at hDec
+        injection hDec with hEq
+        rw [hEq] at hU
+        refine ⟨hU, ?_, ?_, ?_, ?_⟩ <;>
+          (intro hBad; rw [hBad] at hU; cases hU)
+      · rw [if_neg hU] at hDec; cases hDec
+
+private theorem decodeRouteBytes_no_percent_aux :
+    ∀ (fuel : Nat) (bs : List UInt8) (cs : List Char),
+      decodeRouteBytesAux fuel bs = .ok cs → '%' ∉ cs
+  | 0, [], cs, h => by
+    injection h with hEq; subst hEq
+    intro hMem; cases hMem
+  | 0, _ :: _, _, h => by
+    cases h
+  | _ + 1, [], cs, h => by
+    injection h with hEq; subst hEq
+    intro hMem; cases hMem
+  | k + 1, b :: rest, cs, h => by
+    change (if isForbiddenRouteByte b then Except.error KernelErrorClass.originInvalid
+      else if b == 37 then
+        match rest with
+        | hi :: lo :: tail =>
+          match decodeUnreservedPercentByte hi lo with
+          | none => Except.error KernelErrorClass.originInvalid
+          | some dec =>
+            match decodeRouteBytesAux k tail with
+            | .error e => .error e
+            | .ok tailChars => .ok (Char.ofNat dec.toNat :: tailChars)
+        | _ => Except.error KernelErrorClass.originInvalid
+      else if b.toNat < 0x80 then
+        match decodeRouteBytesAux k rest with
+        | .error e => .error e
+        | .ok tailChars => .ok (Char.ofNat b.toNat :: tailChars)
+      else Except.error KernelErrorClass.originInvalid) = .ok cs at h
+    cases hBad : isForbiddenRouteByte b with
+    | true => rw [hBad] at h; simp at h
+    | false =>
+      rw [hBad] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      cases hPct : (b == 37) with
+      | true =>
+        rw [hPct] at h; simp only [↓reduceIte] at h
+        cases rest with
+        | nil => cases h
+        | cons hi rest2 =>
+          cases rest2 with
+          | nil => cases h
+          | cons lo tail =>
+            dsimp only at h
+            cases hDec : decodeUnreservedPercentByte hi lo with
+            | none => rw [hDec] at h; cases h
+            | some dec =>
+              rw [hDec] at h; dsimp only at h
+              cases hTail : decodeRouteBytesAux k tail with
+              | error e => rw [hTail] at h; cases h
+              | ok tcs =>
+                rw [hTail] at h
+                injection h with hEq; subst hEq
+                have hNotTail := decodeRouteBytes_no_percent_aux k tail tcs hTail
+                intro hMem
+                rcases List.mem_cons.mp hMem with hHead | hIn
+                · have hNe37 := (decodeUnreservedPercentByte_ne_percent hi lo dec hDec).2.2.2.2
+                  have hValid : dec.toNat.isValidChar := by
+                    unfold Nat.isValidChar
+                    have hLt : dec.toNat < 256 := dec.toBitVec.isLt
+                    omega
+                  have hC : (Char.ofNat dec.toNat).toNat = dec.toNat := by
+                    simp [Char.ofNat, Char.ofNatAux, Char.toNat, hValid, UInt32.toNat_ofNat]
+                  have hNatEq := congrArg Char.toNat hHead
+                  have hPctNat : ('%' : Char).toNat = 37 := rfl
+                  have hNat37 : dec.toNat = 37 := by omega
+                  exact hNe37 (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat37))
+                · exact hNotTail hIn
+      | false =>
+        rw [hPct] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        by_cases hAscii : b.toNat < 0x80
+        · rw [if_pos hAscii] at h
+          cases hTail : decodeRouteBytesAux k rest with
+          | error e => rw [hTail] at h; cases h
+          | ok tcs =>
+            rw [hTail] at h
+            injection h with hEq; subst hEq
+            have hNotTail := decodeRouteBytes_no_percent_aux k rest tcs hTail
+            intro hMem
+            rcases List.mem_cons.mp hMem with hHead | hIn
+            · have hValid : b.toNat.isValidChar := by
+                unfold Nat.isValidChar; omega
+              have hC : (Char.ofNat b.toNat).toNat = b.toNat := by
+                simp [Char.ofNat, Char.ofNatAux, Char.toNat, hValid, UInt32.toNat_ofNat]
+              have hNatEq := congrArg Char.toNat hHead
+              have hPctNat : ('%' : Char).toNat = 37 := rfl
+              have hNat37 : b.toNat = 37 := by omega
+              have hB : b = 37 := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat37)
+              rw [hB] at hPct; cases hPct
+            · exact hNotTail hIn
+        · rw [if_neg hAscii] at h; cases h
+
+private theorem decodeRouteBytes_no_percent (bs : List UInt8) (cs : List Char)
+    (h : decodeRouteBytes bs = .ok cs) : '%' ∉ cs :=
+  decodeRouteBytes_no_percent_aux bs.length bs cs h
+
+/-- **Theorem 24 (`canonical_route_path_no_percent_bypass`, `RT2-04`, `RT2-36`)**:
+    1. `decodeUnreservedPercentByte` only ever produces RFC 3986 §2.3 unreserved bytes (never `/`, `\`, `;`, `?`, `#`, or `%`).
+    2. For any `rawPath` admitted as non-locked-down (`isLockedDown = false`) by
+       `canonicalizeAndClassifyRoutePath`, the canonicalized path contains zero `'%'` characters
+       (making downstream RFC 3986 percent-decoding an exact no-op) and matches zero prefixes in
+       `lockedDownPrefixes` on a segment boundary. -/
+theorem canonical_route_path_no_percent_bypass :
+    (∀ hi lo dec, decodeUnreservedPercentByte hi lo = some dec →
+      isRfc3986UnreservedByte dec = true ∧ dec ≠ 47 ∧ dec ≠ 92 ∧ dec ≠ 59 ∧ dec ≠ 37) ∧
+    (∀ (rawPath : String) (prefixes : List String) (cp : CanonicalRoutePath),
+      canonicalizeAndClassifyRoutePath rawPath prefixes = .ok cp →
+      cp.isLockedDown = false →
+      '%' ∉ cp.canonicalPath.toList ∧
+      ∀ p ∈ prefixes, matchesLockedPrefix (asciiLowerChars cp.canonicalPath.toList) p = false) := by
+  refine ⟨decodeUnreservedPercentByte_ne_percent, ?_⟩
+  · intro rawPath prefixes cp hOk hPass
+    unfold canonicalizeAndClassifyRoutePath at hOk
+    cases hBytes : rawPath.toUTF8.data.toList with
+    | nil => rw [hBytes] at hOk; cases hOk
+    | cons b0 rest =>
+      rw [hBytes] at hOk
+      dsimp only at hOk
+      by_cases hSlash : (b0 != 47) = true
+      · rw [if_pos hSlash] at hOk; cases hOk
+      · rw [if_neg hSlash] at hOk
+        cases hDec : decodeRouteBytes (b0 :: rest) with
+        | error e => simp [hDec, Bind.bind, Except.bind] at hOk
+        | ok dcs =>
+          simp only [hDec, Bind.bind, Except.bind] at hOk
+          by_cases hDot : ((splitOnSlash dcs).drop 1).any (fun s => s == ['.'] || s == ['.', '.']) = true
+          · rw [if_pos hDot] at hOk; cases hOk
+          · rw [if_neg hDot] at hOk
+            by_cases hDbl : (dcs.length > 1 && containsDoubleSlash dcs) = true
+            · rw [if_pos hDbl] at hOk; cases hOk
+            · rw [if_neg hDbl] at hOk
+              injection hOk with hCpEq
+              subst hCpEq
+              dsimp only at hPass ⊢
+              refine ⟨decodeRouteBytes_no_percent _ _ hDec, ?_⟩
+              intro p hMem
+              cases hm : matchesLockedPrefix (asciiLowerChars dcs) p with
+              | false => exact hm
+              | true =>
+                have hAny : prefixes.any (matchesLockedPrefix (asciiLowerChars dcs)) = true :=
+                  List.any_eq_true.mpr ⟨p, hMem, hm⟩
+                rw [hAny] at hPass
+                cases hPass
+
+/-- Pure zero-glue tool invocation kernel monitor mirroring `src/verified_kernel/decisions.rs::decide_tool_invocation`
+    1-to-1 for `OracleMain` execution (`RT2-38`). -/
+def decideToolInvocationOracleKernel
+    (callerRaw : String)
+    (forbiddenRaw : List String)
+    (reqOrigRaw pinOrigRaw liveOrigRaw : String)
+    (toolName expHex pinHex liveHex : String)
+    (pinnedNavEpoch liveNavEpoch : UInt64)
+    (sourceKind : ToolSourceKind)
+    (readOnlyHint consequentialHint debugging : Bool)
+    (annotationAutosubmit : Option Bool)
+    (includeDebuggingTools readOnlyOnlyMvp enableAp2GatedSales hasVerifiedAp2Settlement : Bool) :
+    Except KernelErrorClass (CanonicalOrigin × String × UInt64 × KernelSafetyTier) := do
+  let caller ← canonicalizeCallerId callerRaw
+  let forbidden ← canonicalizeForbiddenCallers forbiddenRaw
+  let reqOrig ← parseCanonicalOrigin true none reqOrigRaw
+  let pinOrig ← parseCanonicalOrigin true none pinOrigRaw
+  let liveOrig ← parseCanonicalOrigin true none liveOrigRaw
+  if !isValidHex64 expHex || !isValidHex64 pinHex || !isValidHex64 liveHex then
+    .error .canonicalIdInvalid
+  else if isCallerInList caller forbidden then
+    .error .callerForbidden
+  else if reqOrig != pinOrig || reqOrig != liveOrig then
+    .error .originInvalid
+  else if toolName.isEmpty then
+    .error .canonicalIdInvalid
+  else if pinnedNavEpoch != liveNavEpoch || pinHex != expHex || liveHex != pinHex then
+    .error .rugPullDetected
+  else if debugging && !includeDebuggingTools then
+    .error .safetyTierBlocked
+  else
+    let tier := classifySafetyTierFields
+      toolName sourceKind readOnlyHint consequentialHint annotationAutosubmit
+    if readOnlyOnlyMvp && tier != .readOnly then
+      .error .safetyTierBlocked
+    else if tier == .consequentialMandateGated && (!enableAp2GatedSales || !hasVerifiedAp2Settlement) then
+      .error .safetyTierBlocked
+    else
+      .ok (reqOrig, toolName, liveNavEpoch, tier)
+
 end WebMcpKernel.ToolAndOriginGuard

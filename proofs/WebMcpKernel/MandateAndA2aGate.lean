@@ -2037,4 +2037,545 @@ theorem worm_chain_no_prefix_truncation
           rfl
         exact ⟨hSeq0, hPrev0, hTyp0, hSeq1, hPrev1, hTime, hTrunc⟩
 
+/-!
+## 10. Cross-Rail Checkout Mutual Exclusion & `x402` Settlement Kernel (`RT2-11`, `RT2-13`, `RT2-34`)
+-/
+
+/-- All four payment rails governed by the unified `SettledCheckoutRegistry` (`RT2-13`). -/
+inductive SettlementRail where
+  | cardNetworkAp2
+  | achWireB2b
+  | invoiceNetTerms
+  | usdcX402
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Unified cross-rail settled-checkout registry indexing both `(buyerCo, checkoutHash)` and
+    `(buyerCo, merchantId, quoteId)` across AP2 and `x402` (`RT2-13`). -/
+structure SettledCheckoutRegistry where
+  settledHashes : List (CanonicalPrincipalId × String)
+  settledQuotes : List (CanonicalPrincipalId × CanonicalPrincipalId × String)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure cross-rail settlement admission: rejects any replay of `(buyerCo, checkoutHash)` or
+    `(buyerCo, merchantId, quoteId)` regardless of which rail originally settled it (`RT2-13`). -/
+def admitCrossRailSettlement
+    (reg : SettledCheckoutRegistry)
+    (_rail : SettlementRail)
+    (buyerCo merchantId : CanonicalPrincipalId)
+    (checkoutHash quoteId : String) : Except KernelErrorClass SettledCheckoutRegistry :=
+  if reg.settledHashes.any (fun p => p == (buyerCo, checkoutHash)) ||
+     reg.settledQuotes.any (fun q => q == (buyerCo, merchantId, quoteId)) then
+    .error .idempotencyOrReplayConflict
+  else
+    .ok {
+      settledHashes := (buyerCo, checkoutHash) :: reg.settledHashes
+      settledQuotes := (buyerCo, merchantId, quoteId) :: reg.settledQuotes
+    }
+
+/-- Wire-exact `x402` settlement kernel input mirroring `src/verified_kernel/decisions.rs::X402SettlementDecisionInput`. -/
+structure X402SettlementKernelInput where
+  checkoutHashHex : String
+  expectedCheckoutHashHex : String
+  payeeDestinationHashHex : String
+  allowedPayeeDestinationHashHex : String
+  assetAndNetworkHashHex : String
+  expectedAssetAndNetworkHashHex : String
+  amountMinor : UInt64
+  expectedCartTotalMinor : UInt64
+  nowUnix : UInt64
+  expiresAtUnix : UInt64
+  signatureAndReceiptVerified : Bool
+  alreadyReplayedOrSettledOnOtherRail : Bool
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Verified `x402` settlement decision witness (`RT2-11`, `RT2-34`). -/
+structure AdmittedX402Settlement where
+  checkoutHashHex : String
+  payeeDestinationHashHex : String
+  amountMinor : UInt64
+  settledAtUnix : UInt64
+  expiresAtUnix : UInt64
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure executable `x402` settlement decision monitor mirroring `decide_x402_settlement` 1-to-1 (`RT2-11`, `RT2-34`). -/
+def decideX402SettlementKernel (inp : X402SettlementKernelInput) :
+    Except KernelErrorClass AdmittedX402Settlement :=
+  if !inp.signatureAndReceiptVerified then
+    .error .invalidSignatureOrTyp
+  else if inp.alreadyReplayedOrSettledOnOtherRail then
+    .error .idempotencyOrReplayConflict
+  else if inp.nowUnix.toNat ≥ inp.expiresAtUnix.toNat then
+    .error .outsideAdmissibleEnvelope
+  else if inp.amountMinor == 0 || inp.expectedCartTotalMinor == 0 ||
+          inp.amountMinor != inp.expectedCartTotalMinor then
+    .error .invalidPaymentInstrument
+  else if inp.checkoutHashHex != inp.expectedCheckoutHashHex then
+    .error .invalidSignatureOrTyp
+  else if inp.payeeDestinationHashHex != inp.allowedPayeeDestinationHashHex then
+    .error .invalidPaymentInstrument
+  else if inp.assetAndNetworkHashHex != inp.expectedAssetAndNetworkHashHex then
+    .error .currencyMismatch
+  else
+    .ok {
+      checkoutHashHex := inp.checkoutHashHex
+      payeeDestinationHashHex := inp.payeeDestinationHashHex
+      amountMinor := inp.amountMinor
+      settledAtUnix := inp.nowUnix
+      expiresAtUnix := inp.expiresAtUnix
+    }
+
+/-- **Theorem 27 (`cross_rail_checkout_mutual_exclusion`, `RT2-13`)**:
+    Once `admitCrossRailSettlement` commits `(buyerCo, checkoutHash)` and `(buyerCo, merchantId, quoteId)`
+    on any rail `r₁`, every subsequent settlement attempt on ANY rail `r₂` (whether `r₂ = r₁` or
+    `r₂ ≠ r₁`) reusing either `checkoutHash` or `(merchantId, quoteId)` fails closed with
+    `.error .idempotencyOrReplayConflict`. Moreover, `decideX402SettlementKernel` rejects any
+    cross-rail-settled checkout (`alreadyReplayedOrSettledOnOtherRail = true`). -/
+theorem cross_rail_checkout_mutual_exclusion
+    (reg reg' : SettledCheckoutRegistry)
+    (r₁ r₂ : SettlementRail)
+    (buyerCo merchantId merchantId' : CanonicalPrincipalId)
+    (checkoutHash checkoutHash' quoteId quoteId' : String)
+    (hAdmit : admitCrossRailSettlement reg r₁ buyerCo merchantId checkoutHash quoteId = .ok reg') :
+    admitCrossRailSettlement reg' r₂ buyerCo merchantId' checkoutHash quoteId' =
+      .error .idempotencyOrReplayConflict ∧
+    admitCrossRailSettlement reg' r₂ buyerCo merchantId checkoutHash' quoteId =
+      .error .idempotencyOrReplayConflict ∧
+    (∀ x : X402SettlementKernelInput,
+      x.signatureAndReceiptVerified = true →
+      x.alreadyReplayedOrSettledOnOtherRail = true →
+      decideX402SettlementKernel x = .error .idempotencyOrReplayConflict) := by
+  unfold admitCrossRailSettlement at hAdmit
+  by_cases hDup : (reg.settledHashes.any (fun p => p == (buyerCo, checkoutHash)) ||
+      reg.settledQuotes.any (fun q => q == (buyerCo, merchantId, quoteId))) = true
+  · rw [if_pos hDup] at hAdmit; cases hAdmit
+  · rw [if_neg hDup] at hAdmit
+    injection hAdmit with hRegEq
+    subst hRegEq
+    refine ⟨?_, ?_, ?_⟩
+    · unfold admitCrossRailSettlement
+      simp only [List.any_cons, beq_self_eq_true, Bool.true_or, ↓reduceIte]
+    · unfold admitCrossRailSettlement
+      simp only [List.any_cons, beq_self_eq_true, Bool.true_or, Bool.or_true, ↓reduceIte]
+    · intro x hSig hRep
+      unfold decideX402SettlementKernel
+      simp [hSig, hRep]
+
+/-!
+## 11. Net-Terms Credit Exposure Conservation (`RT2-14`)
+-/
+
+/-- Wire-exact Net-Terms credit exposure input mirroring `src/verified_kernel/arithmetic_and_tiers.rs::NetTermsCreditExposureInput`. -/
+structure NetTermsCreditExposureInput where
+  hasNegotiatedTerms : Bool
+  paymentNetDays : UInt16
+  maxAllowedNetDays : UInt16
+  orderAmountMicroUsd : UInt64
+  pairOpenCreditMicroUsd : UInt64
+  globalOpenCreditMicroUsd : UInt64
+  policyMaxOpenCreditMicroUsd : UInt64
+  trailing90dPaidUpfrontMicroUsd : UInt64
+  creditMultiplierBps : UInt32
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Post-order Net-Terms credit exposure state mirroring `NetTermsCreditExposureAfter`. -/
+structure NetTermsCreditExposureAfter where
+  pairAfterMicroUsd : UInt64
+  globalAfterMicroUsd : UInt64
+  effectiveCreditCapMicroUsd : UInt64
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure Net-Terms credit exposure conservation check mirroring `check_net_terms_credit_exposure` 1-to-1 (`RT2-14`). -/
+def checkNetTermsCreditExposure (inp : NetTermsCreditExposureInput) :
+    Except KernelErrorClass NetTermsCreditExposureAfter :=
+  if !inp.hasNegotiatedTerms ||
+     inp.paymentNetDays == 0 ||
+     inp.paymentNetDays.toNat > inp.maxAllowedNetDays.toNat ||
+     inp.orderAmountMicroUsd == 0 then
+    .error .invalidPaymentInstrument
+  else
+    let earnedNat : Nat :=
+      (inp.trailing90dPaidUpfrontMicroUsd.toNat * inp.creditMultiplierBps.toNat) / 10000
+    let earnedCap : UInt64 :=
+      if earnedNat ≥ UInt64.size then UInt64.ofNat (UInt64.size - 1) else UInt64.ofNat earnedNat
+    let effectiveCap : UInt64 :=
+      if inp.policyMaxOpenCreditMicroUsd.toNat < earnedCap.toNat then
+        inp.policyMaxOpenCreditMicroUsd
+      else
+        earnedCap
+    match checkedAddU64 inp.pairOpenCreditMicroUsd inp.orderAmountMicroUsd with
+    | .error e => .error e
+    | .ok pairAfter =>
+      match checkedAddU64 inp.globalOpenCreditMicroUsd inp.orderAmountMicroUsd with
+      | .error e => .error e
+      | .ok globalAfter =>
+        if pairAfter.toNat > effectiveCap.toNat || globalAfter.toNat > effectiveCap.toNat then
+          .error .hnpBudgetExceeded
+        else
+          .ok {
+            pairAfterMicroUsd := pairAfter
+            globalAfterMicroUsd := globalAfter
+            effectiveCreditCapMicroUsd := effectiveCap
+          }
+
+/-- **Theorem 28 (`credit_exposure_net_terms_conservation`, `RT2-14`)**:
+    Whenever `checkNetTermsCreditExposure inp = .ok after`:
+    1. `inp.hasNegotiatedTerms = true` with `0 < inp.paymentNetDays ≤ inp.maxAllowedNetDays` and `orderAmount > 0`,
+    2. Both per-pair and buyer-global open credit balances conserve exact integer addition without `UInt64` wrap,
+    3. Both post-order balances stay `≤ effectiveCreditCapMicroUsd`,
+    4. `effectiveCreditCapMicroUsd ≤ min(policyMaxOpenCreditMicroUsd, floor(trailing90dPaidUpfront * creditMultiplierBps / 10000))`. -/
+theorem credit_exposure_net_terms_conservation
+    (inp : NetTermsCreditExposureInput) (after : NetTermsCreditExposureAfter)
+    (hOk : checkNetTermsCreditExposure inp = .ok after) :
+    inp.hasNegotiatedTerms = true ∧
+    0 < inp.paymentNetDays.toNat ∧
+    inp.paymentNetDays.toNat ≤ inp.maxAllowedNetDays.toNat ∧
+    0 < inp.orderAmountMicroUsd.toNat ∧
+    after.pairAfterMicroUsd.toNat = inp.pairOpenCreditMicroUsd.toNat + inp.orderAmountMicroUsd.toNat ∧
+    after.globalAfterMicroUsd.toNat = inp.globalOpenCreditMicroUsd.toNat + inp.orderAmountMicroUsd.toNat ∧
+    after.pairAfterMicroUsd.toNat ≤ after.effectiveCreditCapMicroUsd.toNat ∧
+    after.globalAfterMicroUsd.toNat ≤ after.effectiveCreditCapMicroUsd.toNat ∧
+    after.effectiveCreditCapMicroUsd.toNat ≤ inp.policyMaxOpenCreditMicroUsd.toNat ∧
+    after.effectiveCreditCapMicroUsd.toNat ≤
+      (inp.trailing90dPaidUpfrontMicroUsd.toNat * inp.creditMultiplierBps.toNat) / 10000 := by
+  unfold checkNetTermsCreditExposure at hOk
+  by_cases hPre : (!inp.hasNegotiatedTerms || inp.paymentNetDays == 0 ||
+      decide (inp.paymentNetDays.toNat > inp.maxAllowedNetDays.toNat) ||
+      inp.orderAmountMicroUsd == 0) = true
+  · rw [if_pos hPre] at hOk; cases hOk
+  · rw [if_neg hPre] at hOk
+    dsimp only at hOk
+    have hNeg : inp.hasNegotiatedTerms = true := by
+      cases hn : inp.hasNegotiatedTerms
+      · simp [hn] at hPre
+      · rfl
+    have hDaysPos : 0 < inp.paymentNetDays.toNat := by
+      cases hd : (inp.paymentNetDays == 0)
+      · have hNe : inp.paymentNetDays ≠ 0 := fun h => by rw [h] at hd; cases hd
+        have : inp.paymentNetDays.toNat ≠ 0 := fun h => hNe (UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h))
+        omega
+      · simp [hd] at hPre
+    have hDaysLe : inp.paymentNetDays.toNat ≤ inp.maxAllowedNetDays.toNat := by
+      by_cases hGt : inp.paymentNetDays.toNat > inp.maxAllowedNetDays.toNat
+      · have hD : decide (inp.paymentNetDays.toNat > inp.maxAllowedNetDays.toNat) = true := decide_eq_true hGt
+        simp [hD] at hPre
+      · omega
+    have hAmtPos : 0 < inp.orderAmountMicroUsd.toNat := by
+      cases ha : (inp.orderAmountMicroUsd == 0)
+      · have hNe : inp.orderAmountMicroUsd ≠ 0 := fun h => by rw [h] at ha; cases ha
+        have : inp.orderAmountMicroUsd.toNat ≠ 0 := fun h => hNe (UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h))
+        omega
+      · simp [ha] at hPre
+    cases hPair : checkedAddU64 inp.pairOpenCreditMicroUsd inp.orderAmountMicroUsd with
+    | error e => rw [hPair] at hOk; cases hOk
+    | ok pairAfter =>
+      rw [hPair] at hOk
+      dsimp only at hOk
+      cases hGlob : checkedAddU64 inp.globalOpenCreditMicroUsd inp.orderAmountMicroUsd with
+      | error e => rw [hGlob] at hOk; cases hOk
+      | ok globalAfter =>
+        rw [hGlob] at hOk
+        dsimp only at hOk
+        let earnedNat := (inp.trailing90dPaidUpfrontMicroUsd.toNat * inp.creditMultiplierBps.toNat) / 10000
+        let earnedCap : UInt64 :=
+          if earnedNat ≥ UInt64.size then UInt64.ofNat (UInt64.size - 1) else UInt64.ofNat earnedNat
+        let effectiveCap : UInt64 :=
+          if inp.policyMaxOpenCreditMicroUsd.toNat < earnedCap.toNat then
+            inp.policyMaxOpenCreditMicroUsd
+          else
+            earnedCap
+        change (if (decide (pairAfter.toNat > effectiveCap.toNat) ||
+            decide (globalAfter.toNat > effectiveCap.toNat)) = true then
+          Except.error KernelErrorClass.hnpBudgetExceeded
+        else
+          Except.ok { pairAfterMicroUsd := pairAfter, globalAfterMicroUsd := globalAfter, effectiveCreditCapMicroUsd := effectiveCap }) = .ok after at hOk
+        by_cases hOver : (decide (pairAfter.toNat > effectiveCap.toNat) ||
+            decide (globalAfter.toNat > effectiveCap.toNat)) = true
+        · rw [if_pos hOver] at hOk; cases hOk
+        · rw [if_neg hOver] at hOk
+          injection hOk with hAfterEq
+          subst hAfterEq
+          have hPairExact := (checkedAddU64_sound _ _ _).mp hPair
+          have hGlobExact := (checkedAddU64_sound _ _ _).mp hGlob
+          have hPairLe : pairAfter.toNat ≤ effectiveCap.toNat := by
+            by_cases hGt : pairAfter.toNat > effectiveCap.toNat
+            · simp [decide_eq_true hGt] at hOver
+            · omega
+          have hGlobLe : globalAfter.toNat ≤ effectiveCap.toNat := by
+            by_cases hGt : globalAfter.toNat > effectiveCap.toNat
+            · simp [decide_eq_true hGt] at hOver
+            · omega
+          have hEarnedLe : earnedCap.toNat ≤ earnedNat := by
+            show (if earnedNat ≥ UInt64.size then UInt64.ofNat (UInt64.size - 1) else UInt64.ofNat earnedNat).toNat ≤ earnedNat
+            by_cases hBig : earnedNat ≥ UInt64.size
+            · rw [if_pos hBig]
+              have hSz : (UInt64.ofNat (UInt64.size - 1)).toNat = UInt64.size - 1 := by decide
+              omega
+            · rw [if_neg hBig]
+              have hMod : (UInt64.ofNat earnedNat).toNat = earnedNat % UInt64.size := rfl
+              rw [hMod, Nat.mod_eq_of_lt (by omega)]
+              exact Nat.le_refl _
+          have hEffPol : effectiveCap.toNat ≤ inp.policyMaxOpenCreditMicroUsd.toNat := by
+            show (if inp.policyMaxOpenCreditMicroUsd.toNat < earnedCap.toNat then inp.policyMaxOpenCreditMicroUsd else earnedCap).toNat ≤ _
+            split <;> omega
+          have hEffEarn : effectiveCap.toNat ≤ earnedNat := by
+            have hEffLeCap : effectiveCap.toNat ≤ earnedCap.toNat := by
+              show (if inp.policyMaxOpenCreditMicroUsd.toNat < earnedCap.toNat then inp.policyMaxOpenCreditMicroUsd else earnedCap).toNat ≤ _
+              split <;> omega
+            omega
+          exact ⟨hNeg, hDaysPos, hDaysLe, hAmtPos, hPairExact.2, hGlobExact.2,
+                 hPairLe, hGlobLe, hEffPol, hEffEarn⟩
+
+/-!
+## 12. 3-Tier Cumulative HNP Anti-Structuring Conservation (`RT2-15`)
+-/
+
+/-- Wire-exact 3-tier HNP budget input mirroring `src/verified_kernel/arithmetic_and_tiers.rs::ThreeTierHnpBudgetInput`. -/
+structure ThreeTierHnpBudgetInput where
+  txAmountMinor : UInt64
+  tier1RollingSpentMinor : UInt64
+  tier1MaxPerTxMinor : UInt64
+  tier1MaxRollingWindowMinor : UInt64
+  txAmountMicroUsd : UInt64
+  tier2AgentRollingMicroUsd : UInt64
+  tier2AgentMaxPerTxMicroUsd : UInt64
+  tier2AgentMaxRollingMicroUsd : UInt64
+  tier3CompanyRollingMicroUsd : UInt64
+  tier3CompanyMaxPerTxMicroUsd : UInt64
+  tier3CompanyMaxRollingMicroUsd : UInt64
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Post-transaction 3-tier HNP rolling spend totals mirroring `ThreeTierHnpBudgetAfter`. -/
+structure ThreeTierHnpBudgetAfter where
+  tier1AfterMinor : UInt64
+  tier2AgentAfterMicroUsd : UInt64
+  tier3CompanyAfterMicroUsd : UInt64
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Pure single-tier cumulative HNP budget check mirroring `check_hnp_cumulative_budget` 1-to-1. -/
+def checkHnpCumulativeBudgetKernel
+    (rollingSpent txAmount maxPerTx maxRolling : UInt64) : Except KernelErrorClass UInt64 :=
+  if txAmount == 0 then
+    .error .hitlRequiredOrInvalid
+  else
+    match checkedAddU64 rollingSpent txAmount with
+    | .error e => .error e
+    | .ok after =>
+      if txAmount.toNat > maxPerTx.toNat || after.toNat > maxRolling.toNat then
+        .error .hnpBudgetExceeded
+      else
+        .ok after
+
+/-- Pure 3-tier cumulative HNP structuring check mirroring `check_hnp_three_tier_budget` 1-to-1 (`RT2-15`). -/
+def checkHnpThreeTierBudget (inp : ThreeTierHnpBudgetInput) :
+    Except KernelErrorClass ThreeTierHnpBudgetAfter :=
+  if inp.txAmountMinor == 0 || inp.txAmountMicroUsd == 0 then
+    .error .hitlRequiredOrInvalid
+  else do
+    let t1 ← checkHnpCumulativeBudgetKernel
+      inp.tier1RollingSpentMinor inp.txAmountMinor
+      inp.tier1MaxPerTxMinor inp.tier1MaxRollingWindowMinor
+    let t2 ← checkHnpCumulativeBudgetKernel
+      inp.tier2AgentRollingMicroUsd inp.txAmountMicroUsd
+      inp.tier2AgentMaxPerTxMicroUsd inp.tier2AgentMaxRollingMicroUsd
+    let t3 ← checkHnpCumulativeBudgetKernel
+      inp.tier3CompanyRollingMicroUsd inp.txAmountMicroUsd
+      inp.tier3CompanyMaxPerTxMicroUsd inp.tier3CompanyMaxRollingMicroUsd
+    .ok {
+      tier1AfterMinor := t1
+      tier2AgentAfterMicroUsd := t2
+      tier3CompanyAfterMicroUsd := t3
+    }
+
+/-- Multi-tenant company-level HNP micro-USD ledger (`company -> rollingMicroUsd`, `RT2-15`). -/
+def CompanyHnpLedger := CanonicalPrincipalId → UInt64
+
+/-- A single autonomous HNP checkout step across an arbitrary `(company, agent, currency)` tuple. -/
+structure AutonomousHnpStep where
+  company : CanonicalPrincipalId
+  agent : CanonicalPrincipalId
+  currency : CurrencyCode
+  txAmountMicroUsd : UInt64
+  companyMaxPerTxMicroUsd : UInt64
+  companyMaxRollingMicroUsd : UInt64
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Applies one autonomous HNP checkout step to a multi-tenant company ledger, updating only
+    `step.company` when `checkHnpCumulativeBudgetKernel` admits it (`RT2-15`). -/
+def applyCompanyHnpStep (led : CompanyHnpLedger) (step : AutonomousHnpStep) : CompanyHnpLedger :=
+  match checkHnpCumulativeBudgetKernel (led step.company) step.txAmountMicroUsd
+      step.companyMaxPerTxMicroUsd step.companyMaxRollingMicroUsd with
+  | .ok after => fun c => if c == step.company then after else led c
+  | .error _ => led
+
+/-- Applies a finite sequence of autonomous HNP checkouts across arbitrary agents and currencies. -/
+def applyCompanyHnpSequence (led : CompanyHnpLedger) : List AutonomousHnpStep → CompanyHnpLedger
+  | [] => led
+  | step :: rest => applyCompanyHnpSequence (applyCompanyHnpStep led step) rest
+
+private theorem checkHnpCumulativeBudgetKernel_ok_inv
+    (rolling tx maxTx maxRoll after : UInt64)
+    (hOk : checkHnpCumulativeBudgetKernel rolling tx maxTx maxRoll = .ok after) :
+    0 < tx.toNat ∧
+    after.toNat = rolling.toNat + tx.toNat ∧
+    tx.toNat ≤ maxTx.toNat ∧
+    after.toNat ≤ maxRoll.toNat := by
+  unfold checkHnpCumulativeBudgetKernel at hOk
+  cases hZero : (tx == 0) with
+  | true => simp [hZero] at hOk
+  | false =>
+    simp only [hZero, Bool.false_eq_true, ↓reduceIte] at hOk
+    have hTxPos : 0 < tx.toNat := by
+      have hNe : tx ≠ 0 := fun h => by rw [h] at hZero; cases hZero
+      have : tx.toNat ≠ 0 := fun h => hNe (UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h))
+      omega
+    cases hAdd : checkedAddU64 rolling tx with
+    | error e => rw [hAdd] at hOk; cases hOk
+    | ok sum =>
+      rw [hAdd] at hOk
+      dsimp only at hOk
+      by_cases hOver : (decide (tx.toNat > maxTx.toNat) || decide (sum.toNat > maxRoll.toNat)) = true
+      · rw [if_pos hOver] at hOk; cases hOk
+      · rw [if_neg hOver] at hOk
+        injection hOk with hEq
+        subst hEq
+        have hExact := (checkedAddU64_sound _ _ _).mp hAdd
+        have h1 : tx.toNat ≤ maxTx.toNat := by
+          by_cases hGt : tx.toNat > maxTx.toNat
+          · simp [decide_eq_true hGt] at hOver
+          · omega
+        have h2 : sum.toNat ≤ maxRoll.toNat := by
+          by_cases hGt : sum.toNat > maxRoll.toNat
+          · simp [decide_eq_true hGt] at hOver
+          · omega
+        exact ⟨hTxPos, hExact.2, h1, h2⟩
+
+/-- **Theorem 29 (`hnp_three_tier_structuring_non_bypass`, `RT2-15`)**:
+    1. Single-step 3-tier conservation: any admitted `checkHnpThreeTierBudget` conserves exact
+       non-wrapping addition across Tier 1 `(company, agent, currency)`, Tier 2 `(company, agent)`,
+       and Tier 3 `company` micro-USD accumulators, bounded by all three rolling caps.
+    2. Multi-step structuring non-bypass & cross-tenant isolation: for ANY finite sequence of
+       autonomous HNP checkouts partitioned arbitrarily across `M` agents and `N` currencies,
+       if every step for company `c` uses cap `≤ companyCap c`, then `applyCompanyHnpSequence`
+       preserves `(led c).toNat ≤ companyCap c`, and steps by `c' ≠ c` leave `led c` invariant. -/
+theorem hnp_three_tier_structuring_non_bypass :
+    (∀ (inp : ThreeTierHnpBudgetInput) (after : ThreeTierHnpBudgetAfter),
+      checkHnpThreeTierBudget inp = .ok after →
+      after.tier1AfterMinor.toNat = inp.tier1RollingSpentMinor.toNat + inp.txAmountMinor.toNat ∧
+      after.tier1AfterMinor.toNat ≤ inp.tier1MaxRollingWindowMinor.toNat ∧
+      after.tier2AgentAfterMicroUsd.toNat = inp.tier2AgentRollingMicroUsd.toNat + inp.txAmountMicroUsd.toNat ∧
+      after.tier2AgentAfterMicroUsd.toNat ≤ inp.tier2AgentMaxRollingMicroUsd.toNat ∧
+      after.tier3CompanyAfterMicroUsd.toNat = inp.tier3CompanyRollingMicroUsd.toNat + inp.txAmountMicroUsd.toNat ∧
+      after.tier3CompanyAfterMicroUsd.toNat ≤ inp.tier3CompanyMaxRollingMicroUsd.toNat) ∧
+    (∀ (led : CompanyHnpLedger) (step : AutonomousHnpStep) (c : CanonicalPrincipalId),
+      step.company ≠ c → applyCompanyHnpStep led step c = led c) ∧
+    (∀ (steps : List AutonomousHnpStep) (led : CompanyHnpLedger)
+       (c : CanonicalPrincipalId) (cap : Nat),
+      (led c).toNat ≤ cap →
+      (∀ s ∈ steps, s.company = c → s.companyMaxRollingMicroUsd.toNat ≤ cap) →
+      (applyCompanyHnpSequence led steps c).toNat ≤ cap) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro inp after hOk
+    unfold checkHnpThreeTierBudget at hOk
+    by_cases hZero : (inp.txAmountMinor == 0 || inp.txAmountMicroUsd == 0) = true
+    · rw [if_pos hZero] at hOk; cases hOk
+    · rw [if_neg hZero] at hOk
+      cases h1 : checkHnpCumulativeBudgetKernel inp.tier1RollingSpentMinor inp.txAmountMinor
+          inp.tier1MaxPerTxMinor inp.tier1MaxRollingWindowMinor with
+      | error e => simp [h1, Bind.bind, Except.bind] at hOk
+      | ok t1 =>
+        simp only [h1, Bind.bind, Except.bind] at hOk
+        cases h2 : checkHnpCumulativeBudgetKernel inp.tier2AgentRollingMicroUsd inp.txAmountMicroUsd
+            inp.tier2AgentMaxPerTxMicroUsd inp.tier2AgentMaxRollingMicroUsd with
+        | error e => simp [h2] at hOk
+        | ok t2 =>
+          simp only [h2] at hOk
+          cases h3 : checkHnpCumulativeBudgetKernel inp.tier3CompanyRollingMicroUsd inp.txAmountMicroUsd
+              inp.tier3CompanyMaxPerTxMicroUsd inp.tier3CompanyMaxRollingMicroUsd with
+          | error e => simp [h3] at hOk
+          | ok t3 =>
+            simp only [h3] at hOk
+            injection hOk with hEq
+            subst hEq
+            have i1 := checkHnpCumulativeBudgetKernel_ok_inv _ _ _ _ _ h1
+            have i2 := checkHnpCumulativeBudgetKernel_ok_inv _ _ _ _ _ h2
+            have i3 := checkHnpCumulativeBudgetKernel_ok_inv _ _ _ _ _ h3
+            exact ⟨i1.2.1, i1.2.2.2, i2.2.1, i2.2.2.2, i3.2.1, i3.2.2.2⟩
+  · intro led step c hNe
+    unfold applyCompanyHnpStep
+    cases checkHnpCumulativeBudgetKernel (led step.company) step.txAmountMicroUsd
+        step.companyMaxPerTxMicroUsd step.companyMaxRollingMicroUsd with
+    | error _ => rfl
+    | ok after =>
+      have hBeq : (c == step.company) = false := beq_false_of_ne hNe.symm
+      simp [hBeq]
+  · intro steps
+    induction steps with
+    | nil =>
+      intro led c cap hInit _
+      exact hInit
+    | cons step rest ih =>
+      intro led c cap hInit hCaps
+      have hStepBound : (applyCompanyHnpStep led step c).toNat ≤ cap := by
+        unfold applyCompanyHnpStep
+        cases hRes : checkHnpCumulativeBudgetKernel (led step.company) step.txAmountMicroUsd
+            step.companyMaxPerTxMicroUsd step.companyMaxRollingMicroUsd with
+        | error _ => exact hInit
+        | ok after =>
+          dsimp only
+          by_cases hEq : (c == step.company) = true
+          · rw [if_pos hEq]
+            have hCEq : step.company = c := (eq_of_beq hEq).symm
+            have hCapStep := hCaps step (List.mem_cons_self) hCEq
+            have hInv := checkHnpCumulativeBudgetKernel_ok_inv _ _ _ _ _ hRes
+            omega
+          · rw [if_neg hEq]
+            exact hInit
+      exact ih (applyCompanyHnpStep led step) c cap hStepBound
+        (fun s hMem => hCaps s (List.mem_cons_of_mem step hMem))
+
+/-- Pure scalar AP2 + A2A completion kernel monitor mirroring `decide_ap2_settlement` +
+    `decide_a2a_completion` 1-to-1 for zero-glue `OracleMain` execution (`RT2-38`). -/
+def decideMandateA2aKernel
+    (taskId : String)
+    (currentState : A2aTaskStatus)
+    (priorSecurityLocked : Bool)
+    (requestEnablesSecurityExtension : Bool)
+    (requireAuth : Bool)
+    (hasVerifiedAuth : Bool)
+    (targetTier : KernelSafetyTier)
+    (signaturesAndKidsVerified : Bool)
+    (intentMaxAmountMinor cartTotalMinor rollingHnpSpentMinor maxPerTxMinor maxRollingWindowMinor : UInt64)
+    (hasUnacknowledgedFailureTaint hasVerifiedHitlTicket hasVerifiedX402 : Bool) :
+    Except KernelErrorClass UInt64 := do
+  let ap2RollingAfterOpt : Option UInt64 ←
+    if hasVerifiedX402 then
+      .ok none
+    else if !signaturesAndKidsVerified || cartTotalMinor.toNat > intentMaxAmountMinor.toNat then
+      .error .invalidSignatureOrTyp
+    else if hasUnacknowledgedFailureTaint && !hasVerifiedHitlTicket then
+      .error .hitlRequiredOrInvalid
+    else do
+      let rollingAfter ← checkedAddU64 rollingHnpSpentMinor cartTotalMinor
+      if !hasVerifiedHitlTicket then
+        if cartTotalMinor == 0 ||
+           cartTotalMinor.toNat > maxPerTxMinor.toNat ||
+           rollingAfter.toNat > maxRollingWindowMinor.toNat then
+          .error .hitlRequiredOrInvalid
+        else
+          .ok (some rollingAfter)
+      else
+        .ok (some rollingAfter)
+  if taskId.isEmpty then
+    .error .canonicalIdInvalid
+  else if currentState.isTerminal then
+    .error .invalidPolicy
+  else if priorSecurityLocked && !requestEnablesSecurityExtension then
+    .error .securityLatchDowngrade
+  else if requireAuth && !hasVerifiedAuth then
+    .error .unauthenticatedCaller
+  else if targetTier == .consequentialMandateGated && !(ap2RollingAfterOpt.isSome || hasVerifiedX402) then
+    .error .invalidSignatureOrTyp
+  else
+    .ok (ap2RollingAfterOpt.getD rollingHnpSpentMinor)
+
 end WebMcpKernel.MandateAndA2aGate

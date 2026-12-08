@@ -952,4 +952,363 @@ theorem currencySpec_registry_decimals_canonical
       · rw [if_neg hd] at hOk
         cases hOk
 
+/-!
+## 6. RFC 7493 Strict I-JSON Float-Safe Integer Closure (`±(2^53 - 1)`, `RT2-25`)
+-/
+
+/-- Maximum IEEE-754 binary64 / RFC 7493 I-JSON exact safe integer (`2^53 - 1`). -/
+def MAX_IJSON_SAFE_INT : Nat := 9007199254740991
+
+/-- Minimum IEEE-754 binary64 / RFC 7493 I-JSON exact safe integer (`-(2^53 - 1)`). -/
+def MIN_IJSON_SAFE_INT : Int := -9007199254740991
+
+/-- Predicate checking whether an arbitrary-precision `Int` lies inside `±(2^53 - 1)`. -/
+def isStrictIJsonSafeInt (n : Int) : Bool :=
+  decide (MIN_IJSON_SAFE_INT ≤ n ∧ n ≤ (MAX_IJSON_SAFE_INT : Int))
+
+/-- Converts a single decimal digit `0..9` to its ASCII `'0'..'9'` character. -/
+def digitToAsciiChar (d : Nat) : Char :=
+  Char.ofNat (48 + d)
+
+/-- Converts an ASCII decimal digit `'0'..'9'` to `0..9`. -/
+def asciiCharToDigit? (c : Char) : Option Nat :=
+  let v := c.toNat
+  if 48 ≤ v && v ≤ 57 then some (v - 48) else none
+
+/-- Canonical base-10 digit list for `n > 0` (most-significant digit first, no leading `'0'`). -/
+def posNatToDigitsAux : Nat → Nat → List Char → List Char
+  | 0, _, acc => acc
+  | _ + 1, 0, acc => acc
+  | fuel + 1, n, acc => posNatToDigitsAux fuel (n / 10) (digitToAsciiChar (n % 10) :: acc)
+
+/-- Canonical RFC 8785 JCS decimal formatting for `Nat` (`0` -> `"0"`, `n > 0` -> no leading zeros). -/
+def formatJcsNat (n : Nat) : String :=
+  if n == 0 then "0"
+  else String.mk (posNatToDigitsAux (n + 1) n [])
+
+/-- Canonical RFC 8785 JCS decimal formatting for `Int` (never emits `"-0"`). -/
+def formatJcsInt (n : Int) : String :=
+  if n < 0 then "-" ++ formatJcsNat n.natAbs
+  else formatJcsNat n.natAbs
+
+/-- Parses a non-empty list of ASCII decimal digits into `Nat`. -/
+def parseDigitsLoop (acc : Nat) : List Char → Option Nat
+  | [] => some acc
+  | c :: rest =>
+    match asciiCharToDigit? c with
+    | some d => parseDigitsLoop (acc * 10 + d) rest
+    | none => none
+
+/-- Parses canonical unsigned decimal digits (no leading zeros except `"0"` itself). -/
+def parseCanonicalNatChars : List Char → Option Nat
+  | [] => none
+  | c :: rest =>
+    if c == '0' then
+      if rest.isEmpty then some 0 else none
+    else
+      match asciiCharToDigit? c with
+      | some d => parseDigitsLoop d rest
+      | none => none
+
+/-- Lexical RFC 7493 Strict I-JSON integer parser over `[-(2^53 - 1), +(2^53 - 1)]` (`RT2-25`). -/
+def parseStrictIJsonInt (s : String) : Except KernelErrorClass Int :=
+  match s.toList with
+  | [] => .error .invalidJson
+  | c :: rest =>
+    if c == '-' then
+      match parseCanonicalNatChars rest with
+      | none => .error .invalidJson
+      | some mag =>
+        if mag == 0 || mag > MAX_IJSON_SAFE_INT then
+          .error .invalidJson
+        else
+          .ok (-(Int.ofNat mag))
+    else
+      match parseCanonicalNatChars (c :: rest) with
+      | none => .error .invalidJson
+      | some mag =>
+        if mag > MAX_IJSON_SAFE_INT then
+          .error .invalidJson
+        else
+          .ok (Int.ofNat mag)
+
+private theorem asciiCharToDigit_digitToAsciiChar (d : Nat) (h : d < 10) :
+    asciiCharToDigit? (digitToAsciiChar d) = some d := by
+  have hCases : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨
+                d = 5 ∨ d = 6 ∨ d = 7 ∨ d = 8 ∨ d = 9 := by omega
+  rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+private theorem parseDigitsLoop_posNatToDigitsAux :
+    ∀ (fuel n acc : Nat) (tail : List Char),
+      n < fuel →
+      parseDigitsLoop acc (posNatToDigitsAux fuel n tail) =
+        parseDigitsLoop (acc * (10 ^ (posNatToDigitsAux fuel n []).length) + n) tail := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro n acc tail hLt
+    omega
+  | succ f ih =>
+    intro n acc tail hLt
+    cases n with
+    | zero =>
+      simp [posNatToDigitsAux]
+    | succ m =>
+      have hDivLt : (m + 1) / 10 < f := by omega
+      have hStep : posNatToDigitsAux (f + 1) (m + 1) tail =
+          posNatToDigitsAux f ((m + 1) / 10) (digitToAsciiChar ((m + 1) % 10) :: tail) := rfl
+      have hStepEmpty : posNatToDigitsAux (f + 1) (m + 1) [] =
+          posNatToDigitsAux f ((m + 1) / 10) [digitToAsciiChar ((m + 1) % 10)] := rfl
+      rw [hStep, hStepEmpty]
+      have hLenAux : ∀ (k x : Nat) (xs : List Char),
+          (posNatToDigitsAux k x xs).length = (posNatToDigitsAux k x []).length + xs.length := by
+        intro k
+        induction k with
+        | zero => intro x xs; simp [posNatToDigitsAux]
+        | succ k' ihk =>
+          intro x xs
+          cases x with
+          | zero => simp [posNatToDigitsAux]
+          | succ x' =>
+            simp only [posNatToDigitsAux]
+            rw [ihk ((x' + 1) / 10) (digitToAsciiChar ((x' + 1) % 10) :: xs)]
+            rw [ihk ((x' + 1) / 10) [digitToAsciiChar ((x' + 1) % 10)]]
+            simp only [List.length_cons, List.length_nil]
+            omega
+      rw [hLenAux f ((m + 1) / 10) [digitToAsciiChar ((m + 1) % 10)]]
+      simp only [List.length_singleton]
+      rw [ih ((m + 1) / 10) acc (digitToAsciiChar ((m + 1) % 10) :: tail) hDivLt]
+      simp only [parseDigitsLoop, asciiCharToDigit_digitToAsciiChar ((m + 1) % 10) (Nat.mod_lt _ (by decide))]
+      have hArith :
+          (acc * 10 ^ (posNatToDigitsAux f ((m + 1) / 10) []).length + (m + 1) / 10) * 10 + (m + 1) % 10 =
+          acc * 10 ^ ((posNatToDigitsAux f ((m + 1) / 10) []).length + 1) + (m + 1) := by
+        rw [Nat.pow_succ, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc, Nat.div_add_mod' (m + 1) 10]
+      rw [hArith]
+
+private theorem posNatToDigitsAux_head_ne_zero :
+    ∀ (fuel n : Nat) (tail : List Char),
+      0 < n → n < fuel →
+      ∃ c rest, posNatToDigitsAux fuel n tail = c :: rest ∧ c ≠ '0' ∧ c ≠ '-' := by
+  intro fuel
+  induction fuel with
+  | zero => intro n tail hPos hLt; omega
+  | succ f ih =>
+    intro n tail hPos hLt
+    cases n with
+    | zero => omega
+    | succ m =>
+      change ∃ c rest, posNatToDigitsAux f ((m + 1) / 10) (digitToAsciiChar ((m + 1) % 10) :: tail) = c :: rest ∧ c ≠ '0' ∧ c ≠ '-'
+      by_cases hDiv : (m + 1) / 10 = 0
+      · have hModPos : 0 < (m + 1) % 10 := by omega
+        have hModLt : (m + 1) % 10 < 10 := Nat.mod_lt _ (by decide)
+        rw [hDiv]
+        cases f with
+        | zero =>
+          refine ⟨digitToAsciiChar ((m + 1) % 10), tail, rfl, ?_, ?_⟩
+          · intro hEq
+            have hDig := congrArg asciiCharToDigit? hEq
+            rw [asciiCharToDigit_digitToAsciiChar _ hModLt] at hDig
+            have hZero : asciiCharToDigit? '0' = some 0 := by decide
+            rw [hZero] at hDig
+            injection hDig with h0; omega
+          · intro hEq
+            have hDig := congrArg asciiCharToDigit? hEq
+            rw [asciiCharToDigit_digitToAsciiChar _ hModLt] at hDig
+            have hDash : asciiCharToDigit? '-' = none := by decide
+            rw [hDash] at hDig
+            cases hDig
+        | succ f' =>
+          refine ⟨digitToAsciiChar ((m + 1) % 10), tail, rfl, ?_, ?_⟩
+          · intro hEq
+            have hDig := congrArg asciiCharToDigit? hEq
+            rw [asciiCharToDigit_digitToAsciiChar _ hModLt] at hDig
+            have hZero : asciiCharToDigit? '0' = some 0 := by decide
+            rw [hZero] at hDig
+            injection hDig with h0; omega
+          · intro hEq
+            have hDig := congrArg asciiCharToDigit? hEq
+            rw [asciiCharToDigit_digitToAsciiChar _ hModLt] at hDig
+            have hDash : asciiCharToDigit? '-' = none := by decide
+            rw [hDash] at hDig
+            cases hDig
+      · exact ih ((m + 1) / 10) (digitToAsciiChar ((m + 1) % 10) :: tail) (by omega) (by omega)
+
+private theorem str_toList_append (a b : String) : (a ++ b).toList = a.toList ++ b.toList := by
+  cases a; cases b; rfl
+
+private theorem parseCanonicalNatChars_formatJcsNat (n : Nat) :
+    parseCanonicalNatChars (formatJcsNat n).toList = some n := by
+  unfold formatJcsNat
+  cases n with
+  | zero => decide
+  | succ m =>
+    have hNe : (m + 1 == 0) = false := beq_false_of_ne (by omega)
+    simp only [hNe, Bool.false_eq_true, ↓reduceIte]
+    change parseCanonicalNatChars (posNatToDigitsAux (m + 2) (m + 1) []) = some (m + 1)
+    rcases posNatToDigitsAux_head_ne_zero (m + 2) (m + 1) [] (by omega) (by omega) with ⟨c, rest, hEq, hNe0, _⟩
+    have hLoop := parseDigitsLoop_posNatToDigitsAux (m + 2) (m + 1) 0 [] (by omega)
+    simp only [Nat.zero_mul, Nat.zero_add] at hLoop
+    rw [hEq] at hLoop ⊢
+    unfold parseCanonicalNatChars
+    have hc0 : (c == '0') = false := beq_false_of_ne hNe0
+    simp only [hc0, Bool.false_eq_true, ↓reduceIte]
+    change (match asciiCharToDigit? c with | some d => parseDigitsLoop (0 * 10 + d) rest | none => none) = some (m + 1) at hLoop
+    cases hd : asciiCharToDigit? c with
+    | none => rw [hd] at hLoop; cases hLoop
+    | some d =>
+      rw [hd] at hLoop
+      dsimp only at hLoop ⊢
+      simp only [Nat.zero_mul, Nat.zero_add] at hLoop
+      exact hLoop
+
+/-- **Theorem 19 (`strict_ijson_float_safe_roundtrip_idempotent`, `RT2-25`)**:
+    RFC 7493 Strict I-JSON float-safe integer closure over `[-(2^53 - 1), +(2^53 - 1)]`:
+    1. Every integer `n` admitted by `parseStrictIJsonInt` lies strictly within
+       `[-(2^53 - 1), +(2^53 - 1)]`.
+    2. For every integer `n` within `[-(2^53 - 1), +(2^53 - 1)]`,
+       `parseStrictIJsonInt (formatJcsInt n) = .ok n` (exact round-trip closure).
+    3. `formatJcsInt` is injective on `Int`: `n₁ ≠ n₂ → formatJcsInt n₁ ≠ formatJcsInt n₂`
+       (zero precision-loss digest collision). -/
+theorem strict_ijson_float_safe_roundtrip_idempotent :
+    (∀ s n, parseStrictIJsonInt s = .ok n →
+      MIN_IJSON_SAFE_INT ≤ n ∧ n ≤ (MAX_IJSON_SAFE_INT : Int)) ∧
+    (∀ n : Int, MIN_IJSON_SAFE_INT ≤ n → n ≤ (MAX_IJSON_SAFE_INT : Int) →
+      parseStrictIJsonInt (formatJcsInt n) = .ok n) ∧
+    (∀ n₁ n₂ : Int, n₁ ≠ n₂ → formatJcsInt n₁ ≠ formatJcsInt n₂) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro s n hOk
+    unfold parseStrictIJsonInt at hOk
+    cases hChars : s.toList with
+    | nil => rw [hChars] at hOk; cases hOk
+    | cons c rest =>
+      rw [hChars] at hOk
+      dsimp only at hOk
+      by_cases hDash : (c == '-') = true
+      · rw [if_pos hDash] at hOk
+        cases hp : parseCanonicalNatChars rest with
+        | none => rw [hp] at hOk; cases hOk
+        | some mag =>
+          rw [hp] at hOk
+          dsimp only at hOk
+          by_cases hBad : (mag == 0 || decide (mag > MAX_IJSON_SAFE_INT)) = true
+          · rw [if_pos hBad] at hOk; cases hOk
+          · rw [if_neg hBad] at hOk
+            injection hOk with hEq
+            subst hEq
+            have hLe : mag ≤ MAX_IJSON_SAFE_INT := by
+              by_cases hGt : mag > MAX_IJSON_SAFE_INT
+              · have hD : decide (mag > MAX_IJSON_SAFE_INT) = true := decide_eq_true hGt
+                simp [hD] at hBad
+              · omega
+            unfold MIN_IJSON_SAFE_INT MAX_IJSON_SAFE_INT at *
+            simp only [Int.ofNat_eq_coe]
+            omega
+      · rw [if_neg hDash] at hOk
+        cases hp : parseCanonicalNatChars (c :: rest) with
+        | none => rw [hp] at hOk; cases hOk
+        | some mag =>
+          rw [hp] at hOk
+          dsimp only at hOk
+          by_cases hGt : mag > MAX_IJSON_SAFE_INT
+          · rw [if_pos hGt] at hOk; cases hOk
+          · rw [if_neg hGt] at hOk
+            injection hOk with hEq
+            subst hEq
+            unfold MIN_IJSON_SAFE_INT MAX_IJSON_SAFE_INT at *
+            simp only [Int.ofNat_eq_coe]
+            omega
+  · intro n hMin hMax
+    unfold formatJcsInt parseStrictIJsonInt
+    by_cases hNeg : n < 0
+    · rw [if_pos hNeg]
+      have hMagPos : 0 < n.natAbs := by omega
+      have hMagLe : n.natAbs ≤ MAX_IJSON_SAFE_INT := by
+        unfold MIN_IJSON_SAFE_INT MAX_IJSON_SAFE_INT at *
+        omega
+      have hList : ("-" ++ formatJcsNat n.natAbs).toList = '-' :: (formatJcsNat n.natAbs).toList := by
+        rw [str_toList_append]; rfl
+      rw [hList]
+      dsimp only
+      rw [if_pos (by decide : ('-' == '-') = true)]
+      rw [parseCanonicalNatChars_formatJcsNat n.natAbs]
+      dsimp only
+      have hCond : (n.natAbs == 0 || decide (n.natAbs > MAX_IJSON_SAFE_INT)) = false := by
+        have h1 : (n.natAbs == 0) = false := beq_false_of_ne (by omega)
+        have h2 : decide (n.natAbs > MAX_IJSON_SAFE_INT) = false := decide_eq_false (by omega)
+        simp [h1, h2]
+      rw [if_neg (by simp [hCond])]
+      congr 1
+      simp only [Int.ofNat_eq_coe]
+      omega
+    · rw [if_neg hNeg]
+      have hMagLe : n.natAbs ≤ MAX_IJSON_SAFE_INT := by
+        unfold MAX_IJSON_SAFE_INT at *
+        omega
+      have hParsed := parseCanonicalNatChars_formatJcsNat n.natAbs
+      have hNotNilAndNotDash : ∃ c cs, (formatJcsNat n.natAbs).toList = c :: cs ∧ c ≠ '-' := by
+        cases hN : n.natAbs with
+        | zero => exact ⟨'0', [], rfl, by decide⟩
+        | succ m =>
+          unfold formatJcsNat
+          have hNe : (m + 1 == 0) = false := beq_false_of_ne (by omega)
+          simp only [hNe, Bool.false_eq_true, ↓reduceIte]
+          rcases posNatToDigitsAux_head_ne_zero (m + 2) (m + 1) [] (by omega) (by omega) with ⟨c, rest, hEq, _, hNeDash⟩
+          exact ⟨c, rest, hEq, hNeDash⟩
+      rcases hNotNilAndNotDash with ⟨c, cs, hFmt, hNeDash⟩
+      rw [hFmt] at hParsed ⊢
+      dsimp only
+      have hNotDash : (c == '-') = false := beq_false_of_ne hNeDash
+      rw [if_neg (by simp [hNotDash]), hParsed]
+      dsimp only
+      rw [if_neg (by omega)]
+      congr 1
+      simp only [Int.ofNat_eq_coe]
+      omega
+  · intro n₁ n₂ hNe hEq
+    have hNatInj : ∀ a b : Nat, formatJcsNat a = formatJcsNat b → a = b := by
+      intro a b hF
+      have hp : parseCanonicalNatChars (formatJcsNat a).toList = parseCanonicalNatChars (formatJcsNat b).toList :=
+        congrArg (fun s => parseCanonicalNatChars s.toList) hF
+      rw [parseCanonicalNatChars_formatJcsNat a, parseCanonicalNatChars_formatJcsNat b] at hp
+      injection hp
+    have hNoDash : ∀ a : Nat, ∀ rest, (formatJcsNat a).toList ≠ '-' :: rest := by
+      intro a rest hF
+      cases a with
+      | zero =>
+        change ['0'] = '-' :: rest at hF
+        cases hF
+      | succ m =>
+        unfold formatJcsNat at hF
+        have hNe0 : (m + 1 == 0) = false := beq_false_of_ne (by omega)
+        simp only [hNe0, Bool.false_eq_true, ↓reduceIte] at hF
+        rcases posNatToDigitsAux_head_ne_zero (m + 2) (m + 1) [] (by omega) (by omega) with ⟨c, r, hEqC, _, hNeD⟩
+        change posNatToDigitsAux (m + 2) (m + 1) [] = '-' :: rest at hF
+        rw [hEqC] at hF
+        exact hNeD (List.cons.inj hF).1
+    unfold formatJcsInt at hEq
+    by_cases h1 : n₁ < 0 <;> by_cases h2 : n₂ < 0
+    · rw [if_pos h1, if_pos h2] at hEq
+      have hL := congrArg String.toList hEq
+      simp only [str_toList_append] at hL
+      have hTail : (formatJcsNat n₁.natAbs).toList = (formatJcsNat n₂.natAbs).toList :=
+        (List.cons.inj hL).2
+      have hStr : formatJcsNat n₁.natAbs = formatJcsNat n₂.natAbs := by
+        cases hf1 : formatJcsNat n₁.natAbs
+        cases hf2 : formatJcsNat n₂.natAbs
+        simp [hf1, hf2] at hTail
+        rw [hTail]
+      have hAbs := hNatInj n₁.natAbs n₂.natAbs hStr
+      omega
+    · rw [if_pos h1, if_neg h2] at hEq
+      have hL := congrArg String.toList hEq
+      simp only [str_toList_append] at hL
+      exact hNoDash n₂.natAbs (formatJcsNat n₁.natAbs).toList hL.symm
+    · rw [if_neg h1, if_pos h2] at hEq
+      have hL := congrArg String.toList hEq
+      simp only [str_toList_append] at hL
+      exact hNoDash n₁.natAbs (formatJcsNat n₂.natAbs).toList hL
+    · rw [if_neg h1, if_neg h2] at hEq
+      have hAbs := hNatInj n₁.natAbs n₂.natAbs hEq
+      omega
+
 end WebMcpKernel.Types
