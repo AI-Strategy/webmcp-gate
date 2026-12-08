@@ -7,6 +7,7 @@ use crate::jcs::jcs_sha256_hex;
 use crate::sales::reject_confused_deputy_metadata;
 use crate::types::{CanonicalHex64, CompanyId, PrincipalId};
 use crate::unicode_guard::{has_invisible_bidi_or_control, is_any_control_char};
+use crate::verified_kernel::capabilities::AdmittedA2aCompletion;
 
 use super::*;
 
@@ -1070,9 +1071,43 @@ impl A2aTask {
         Ok(())
     }
 
-    /// Transitions the task to `next_state`, rejecting illegal, post-terminal, or bounded
-    /// pause-loop (`> 8` pauses, `RT-35`) transitions fail-closed.
+    /// Transitions the task to a non-`Completed` `next_state`, rejecting illegal, post-terminal,
+    /// bounded pause-loop (`> 8` pauses, `RT-35`), or witness-free `TaskState::Completed`
+    /// transitions fail-closed (`RT2-34`: use [`A2aTask::complete`] with [`AdmittedA2aCompletion`]).
     pub fn transition_to(
+        &mut self,
+        next_state: TaskState,
+        status_message: Option<A2aMessage>,
+        reason: Option<String>,
+    ) -> Result<(), WebMcpGateError> {
+        if next_state == TaskState::Completed {
+            return Err(WebMcpGateError::A2aProtocolError(format!(
+                "A2A task '{}' cannot transition to 'completed' without consuming an AdmittedA2aCompletion kernel witness via A2aTask::complete (RT2-34)",
+                self.id
+            )));
+        }
+        self.transition_to_inner(next_state, status_message, reason)
+    }
+
+    /// Consumes a verified [`AdmittedA2aCompletion`] kernel witness by value and transitions this
+    /// task into absorbing [`TaskState::Completed`] (`RT2-34`).
+    pub fn complete(
+        &mut self,
+        witness: AdmittedA2aCompletion,
+        status_message: Option<A2aMessage>,
+        reason: Option<String>,
+    ) -> Result<(), WebMcpGateError> {
+        if witness.task_id() != self.id {
+            return Err(WebMcpGateError::A2aProtocolError(format!(
+                "AdmittedA2aCompletion witness task_id '{}' does not match target task '{}' (RT2-34)",
+                witness.task_id(),
+                self.id
+            )));
+        }
+        self.transition_to_inner(TaskState::Completed, status_message, reason)
+    }
+
+    fn transition_to_inner(
         &mut self,
         next_state: TaskState,
         status_message: Option<A2aMessage>,

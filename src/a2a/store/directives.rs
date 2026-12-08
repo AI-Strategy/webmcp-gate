@@ -6,7 +6,9 @@ use crate::error::WebMcpGateError;
 use crate::policy::SalesToolSafetyTier;
 use crate::sales::{X402Challenge, X402PaymentProof, X402ProtocolVersion};
 use crate::types::{CompanyId, PrincipalId};
-use crate::verified_kernel::{KernelA2aTaskLifecycle, KernelSafetyTier};
+use crate::verified_kernel::{
+    KernelA2aTaskLifecycle, KernelSafetyTier, capabilities::AdmittedX402Settlement,
+};
 
 use crate::a2a::*;
 
@@ -167,64 +169,19 @@ pub(in crate::a2a) fn issue_and_store_x402_challenge(
     endpoint_url: &str,
     now_unix: u64,
 ) -> Result<X402Challenge, WebMcpGateError> {
-    let payee_address = str_field(directives, &["payeeAddress", "payee_address"])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            WebMcpGateError::A2aProtocolError(
-                "x402 challenge requires explicit non-empty 'payeeAddress'".to_string(),
-            )
-        })?
-        .to_string();
-    let amount_minor = directives
-        .get("amountMinor")
-        .or_else(|| directives.get("amount_minor"))
-        .and_then(Value::as_u64)
-        .filter(|&amt| amt > 0)
-        .ok_or_else(|| {
-            WebMcpGateError::A2aProtocolError(
-                "x402 challenge requires explicit positive integer 'amountMinor'".to_string(),
-            )
-        })?;
-    let asset_symbol = str_field(directives, &["currency", "asset"])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            WebMcpGateError::A2aProtocolError(
-                "x402 challenge requires explicit non-empty 'currency' or 'asset'".to_string(),
-            )
-        })?
-        .to_string();
-    let caip2_network = str_field(directives, &["caip2Network", "caip2_network"])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            WebMcpGateError::A2aProtocolError(
-                "x402 challenge requires explicit non-empty 'caip2Network'".to_string(),
-            )
-        })?
-        .to_string();
-    let challenge = X402Challenge {
-        version: X402ProtocolVersion::V2,
-        challenge_id: mint_csprng_hex128("x402")?,
-        resource_uri: endpoint_url.to_string(),
-        payee_address,
-        amount_minor,
-        asset_symbol,
-        caip2_network,
-        checkout_hash_sha256: str_field(
-            directives,
-            &["checkoutHashSha256", "checkout_hash_sha256"],
+    if has_any_present_key(directives, CALLER_FORBIDDEN_X402_MINT_KEYS) {
+        return Err(WebMcpGateError::A2aProtocolError(
+            "caller directives cannot specify x402 challenge terms (payeeAddress/amountMinor/caip2Network/caip19AssetId); server-sealed A2aServerX402Tariff is mandatory (RT2-11)"
+                .to_string(),
+        ));
+    }
+    let tariff = store.server_x402_tariff.clone().ok_or_else(|| {
+        WebMcpGateError::SalesMandateError(
+            "no server-sealed A2aServerX402Tariff configured on A2aTaskStore: refusing to mint x402 challenge from untrusted caller input (RT2-11)"
+                .to_string(),
         )
-        .map(str::to_string),
-        expires_at_unix: now_unix.saturating_add(900),
-        nonce: mint_csprng_hex128("nonce")?,
-    };
-    challenge.validate(now_unix)?;
-    store
-        .issued_x402_challenges
-        .insert(task.id.clone(), challenge.clone(), now_unix);
-    Ok(challenge)
+    })?;
+    store.issue_server_sealed_x402_challenge(&task.id, &tariff, endpoint_url, now_unix)
 }
 
 pub(super) fn try_resolve_inline_dpop_caller(
@@ -259,12 +216,34 @@ pub(super) fn try_resolve_inline_dpop_caller(
             "inline DPoP authentication requires 'callerKid'".to_string(),
         )
     })?;
-    let endpoint_url = ctx
+    ctx.webmcp_policy.validate_caller(caller_id_str)?;
+    let default_endpoint_url = ctx
         .agent_card
         .effective_interfaces()
         .first()
         .map(|i| i.url.clone())
         .unwrap_or_else(|| "https://seller.example.com/a2a/v1/rpc".to_string());
+    let target_uri = str_field(directives, &["requestTargetUri", "request_target_uri"])
+        .map(str::to_string)
+        .unwrap_or(default_endpoint_url);
+    let req_origin = extract_normalized_http_origin(&target_uri)?;
+    let card_interfaces = ctx.agent_card.effective_interfaces();
+    if !card_interfaces.is_empty() {
+        let mut origin_matched = false;
+        for iface in &card_interfaces {
+            if let Ok(card_origin) = extract_normalized_http_origin(&iface.url)
+                && card_origin == req_origin
+            {
+                origin_matched = true;
+                break;
+            }
+        }
+        if !origin_matched {
+            return Err(WebMcpGateError::DpopVerificationFailed(format!(
+                "inline DPoP requestTargetUri origin '{req_origin}' does not match AgentCard interface origin (RT2-17)"
+            )));
+        }
+    }
     let caller_id = PrincipalId::parse(caller_id_str)?;
     let company_id = CompanyId::parse(company_id_str)?;
     let key_rec = ctx
@@ -276,22 +255,23 @@ pub(super) fn try_resolve_inline_dpop_caller(
         directives,
         &["authToken", "auth_token", "bearerToken", "bearer_token"],
     );
+    let jti_cache = store.dpop_jti_cache_for(&company_id, &expected_jkt)?;
     let verified_dpop = verify_dpop_proof(
         dpop_jws,
         "POST",
-        &endpoint_url,
+        &target_uri,
         access_tok,
         Some(&expected_jkt),
         ctx.now_unix,
         300,
-        &mut store.dpop_jti_cache,
+        jti_cache,
     )?;
     Ok(Some(AuthenticatedCaller {
         caller_id,
         company_id,
         auth_proof: VerifiedA2aAuthProof::DpopBoundJwt {
             sub: caller_id_str.to_string(),
-            aud: endpoint_url,
+            aud: verified_dpop.claims.htu,
             jti: verified_dpop.claims.jti,
             cnf_jkt: verified_dpop.jkt,
         },
@@ -305,7 +285,7 @@ pub(super) fn verify_inline_or_context_caller_auth(
     directives: &Value,
     needs_x402: bool,
     pre_verified_dpop: Option<Result<Option<AuthenticatedCaller>, WebMcpGateError>>,
-) -> Result<Option<AuthenticatedCaller>, WebMcpGateError> {
+) -> Result<(Option<AuthenticatedCaller>, Option<AdmittedX402Settlement>), WebMcpGateError> {
     if needs_x402 {
         if let Some(ref existing_caller) = ctx.caller
             && matches!(
@@ -313,7 +293,7 @@ pub(super) fn verify_inline_or_context_caller_auth(
                 VerifiedA2aAuthProof::VerifiedX402 { .. }
             )
         {
-            return Ok(Some(existing_caller.clone()));
+            return Ok((Some(existing_caller.clone()), None));
         }
 
         let has_v2_hdr_key =
@@ -343,7 +323,7 @@ pub(super) fn verify_inline_or_context_caller_auth(
                         .to_string(),
                 ));
             }
-            return Ok(None);
+            return Ok((None, None));
         };
 
         let required_field_version = if has_v2_hdr_key {
@@ -378,17 +358,20 @@ pub(super) fn verify_inline_or_context_caller_auth(
             parsed
         };
 
-        let challenge = store
+        let sealed = store
             .issued_x402_challenges
             .get_at(&task.id, ctx.now_unix)
             .cloned()
             .ok_or_else(|| {
                 WebMcpGateError::SalesMandateError(format!(
-                    "no active server-issued X402Challenge for task '{}'",
+                    "no active server-sealed X402Challenge for task '{}' (RT2-11)",
                     task.id
                 ))
             })?;
+        let seal_key = store.ensure_x402_seal_key()?;
+        sealed.verify_seal(&seal_key, &task.id, ctx.now_unix)?;
 
+        ctx.webmcp_policy.validate_caller(&proof.payer_agent_id)?;
         let payer_principal = PrincipalId::parse(&proof.payer_agent_id)?;
         if let Some(ref c) = ctx.caller
             && c.caller_id != payer_principal
@@ -408,37 +391,47 @@ pub(super) fn verify_inline_or_context_caller_auth(
                     .to_string(),
             ));
         }
-        let proof_hash = proof.verify_against_challenge_with_ledger(
-            &challenge,
-            &key_rec.verifying_key,
-            ctx.now_unix,
-            ctx.x402_replay_ledger,
-        )?;
+        let (proof_hash, x402_witness) = ctx
+            .x402_replay_ledger
+            .verify_and_record_proof_with_cross_rail(
+                &key_rec.buyer_company_id,
+                &proof,
+                &sealed.challenge,
+                &key_rec.verifying_key,
+                sealed.expected_amount_minor,
+                &sealed.allowed_payee_address,
+                &sealed.expected_caip19_asset_id,
+                ctx.now_unix,
+                ctx.idempotency_ledger.settled_checkouts_mut(),
+            )?;
         store.issued_x402_challenges.remove(&task.id);
 
-        return Ok(Some(AuthenticatedCaller {
-            caller_id: payer_principal,
-            company_id: key_rec.buyer_company_id.clone(),
-            auth_proof: VerifiedA2aAuthProof::VerifiedX402 {
-                challenge_id: challenge.challenge_id,
-                proof_hash_sha256: proof_hash,
-            },
-        }));
+        return Ok((
+            Some(AuthenticatedCaller {
+                caller_id: payer_principal,
+                company_id: key_rec.buyer_company_id.clone(),
+                auth_proof: VerifiedA2aAuthProof::VerifiedX402 {
+                    challenge_id: sealed.challenge.challenge_id,
+                    proof_hash_sha256: proof_hash,
+                },
+            }),
+            Some(x402_witness),
+        ));
     }
 
     if let Some(ref existing_caller) = ctx.caller {
-        return Ok(Some(existing_caller.clone()));
+        return Ok((Some(existing_caller.clone()), None));
     }
 
     match pre_verified_dpop {
         Some(res) => {
             if let Some(caller) = res? {
-                return Ok(Some(caller));
+                return Ok((Some(caller), None));
             }
         }
         None => {
             if let Some(caller) = try_resolve_inline_dpop_caller(store, ctx, directives)? {
-                return Ok(Some(caller));
+                return Ok((Some(caller), None));
             }
         }
     }
@@ -461,7 +454,7 @@ pub(super) fn verify_inline_or_context_caller_auth(
         ));
     }
 
-    Ok(None)
+    Ok((None, None))
 }
 
 pub(super) fn ingest_directive_mid_chain_failures(
@@ -470,6 +463,7 @@ pub(super) fn ingest_directive_mid_chain_failures(
     directives: &Value,
     now_unix: u64,
 ) -> Result<(), WebMcpGateError> {
+    let scope = A2aContextScope::for_task(task);
     if let Some(single_val) = directives
         .get("midChainFailureTaint")
         .or_else(|| directives.get("mid_chain_failure_taint"))
@@ -480,7 +474,7 @@ pub(super) fn ingest_directive_mid_chain_failures(
                 WebMcpGateError::A2aProtocolError(format!("invalid midChainFailureTaint: {e}"))
             })?;
         task.record_mid_chain_failure(taint.clone())?;
-        store.record_context_mid_chain_failure(&task.context_id, None, taint, now_unix)?;
+        store.record_context_mid_chain_failure_for_scope(scope.clone(), None, taint, now_unix)?;
     }
 
     if let Some(list_val) = directives
@@ -494,7 +488,12 @@ pub(super) fn ingest_directive_mid_chain_failures(
             })?;
         for taint in list {
             task.record_mid_chain_failure(taint.clone())?;
-            store.record_context_mid_chain_failure(&task.context_id, None, taint, now_unix)?;
+            store.record_context_mid_chain_failure_for_scope(
+                scope.clone(),
+                None,
+                taint,
+                now_unix,
+            )?;
         }
     }
 
@@ -512,7 +511,12 @@ pub(super) fn ingest_directive_mid_chain_failures(
         for h in raw_hashes {
             let taint = MidChainFailureTaint::new("mid_chain_workflow_step", h)?;
             task.record_mid_chain_failure(taint.clone())?;
-            store.record_context_mid_chain_failure(&task.context_id, None, taint, now_unix)?;
+            store.record_context_mid_chain_failure_for_scope(
+                scope.clone(),
+                None,
+                taint,
+                now_unix,
+            )?;
         }
     }
 

@@ -48,6 +48,24 @@
 //!     enforces strict `user`/`agent` [`A2aRole`]s; [`A2aPart`] rejects unknown fields and multi-arm
 //!     oneof polyglots; and [`negotiate_a2a_extensions`] rejects raw C0/C1 control characters
 //!     (`\r`, `\n`) *before* `.trim()`.
+//! - **Round-2 Hardening (`v0.5.1` — `RT2-11`, `RT2-17`, `RT2-29`, `RT2-34`):**
+//!   - `RT2-11`: [`A2aServerX402Tariff`] + [`ServerSealedX402Challenge`] enforce server-sealed
+//!     `x402` challenge issuance (rejecting caller-supplied `payeeAddress`/`amountMinor`/`caip2Network`
+//!     directives), keyed-BLAKE3 server seal verification, and cross-rail mutual exclusion via
+//!     [`X402ReplayLedger::verify_and_record_proof_with_cross_rail`] against
+//!     [`IdempotencyLedger::settled_checkouts_mut`].
+//!   - `RT2-17`: [`A2aExecutionContext::authenticate_dpop_caller_for_uri`] enforces exact-URI
+//!     canonicalized DPoP `htu` validation (same-origin against `AgentCard` + `verify_dpop_proof`
+//!     canonicalization), `webmcp_policy.validate_caller`, and separate unowned non-terminal task
+//!     capacity/TTL bounds so unauthenticated requests cannot brick the task store.
+//!   - `RT2-29`: [`A2aContextScope`] namespaces `security_locked` (`UCP-E-000006`) and
+//!     [`MidChainFailureTaint`] (`RT-21`) by `(CompanyId, PrincipalId, context_id)`, partitions
+//!     DPoP `jti` anti-replay per `(CompanyId, jkt)` with `try_insert_no_live_eviction`, and
+//!     requires a constant-time CSPRNG `resume_token` capability to resume unowned `AuthRequired` tasks.
+//!   - `RT2-34`: [`A2aTask::complete`] consumes [`AdmittedA2aCompletion`] by value (rejecting
+//!     witness-free `transition_to(TaskState::Completed, ...)`), and A2A completion gates invoke
+//!     [`verified_kernel::decide_a2a_completion_with_witnesses`] with unforgeable
+//!     [`AdmittedAp2Settlement`] / [`AdmittedX402Settlement`] witnesses.
 
 /// Canonical Google A2A protocol version string.
 pub const A2A_PROTOCOL_VERSION_V1: &str = "1.0";

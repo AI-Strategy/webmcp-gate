@@ -12,7 +12,7 @@ use crate::sales::{
     verify_ap2_checkout_gate_extended,
 };
 use crate::types::{CompanyId, PrincipalId, ProvenanceRecord};
-use crate::verified_kernel::{KernelSafetyTier, decide_a2a_completion};
+use crate::verified_kernel::{KernelSafetyTier, decide_a2a_completion_with_witnesses};
 
 use crate::a2a::*;
 use super::directives::*;
@@ -107,7 +107,7 @@ pub(super) fn apply_working_step_with_context(
         || was_resuming_auth_required
         || bool_field(directives, &["requireAuth", "require_auth", "authRequired"]) == Some(true);
 
-    let verified_caller = match verify_inline_or_context_caller_auth(
+    let (verified_caller, x402_witness) = match verify_inline_or_context_caller_auth(
         store,
         ctx,
         task,
@@ -115,7 +115,7 @@ pub(super) fn apply_working_step_with_context(
         needs_x402,
         pre_verified_dpop,
     ) {
-        Ok(c) => c,
+        Ok(pair) => pair,
         Err(err) => {
             return task.transition_to(
                 TaskState::Rejected,
@@ -132,7 +132,10 @@ pub(super) fn apply_working_step_with_context(
         store
             .task_owners
             .insert(task.id.clone(), (c.company_id.clone(), c.caller_id.clone()));
+        store.unowned_auth_resume_tokens.remove(&task.id);
     }
+
+    let task_scope = A2aContextScope::for_task(task);
 
     if let Err(taint_err) =
         ingest_directive_mid_chain_failures(store, task, directives, ctx.now_unix)
@@ -160,7 +163,7 @@ pub(super) fn apply_working_step_with_context(
             .first()
             .map(|i| i.url.clone())
             .unwrap_or_else(|| "https://seller.example.com/a2a/v1/rpc".to_string());
-        let (scheme, challenge_payload) = if needs_x402 {
+        let (scheme, mut challenge_payload) = if needs_x402 {
             let chal = issue_and_store_x402_challenge(
                 store,
                 task,
@@ -183,6 +186,12 @@ pub(super) fn apply_working_step_with_context(
                 }),
             )
         };
+        if task.owner_company_id.is_none() {
+            let resume_token = store.mint_unowned_auth_resume_token(&task.id, ctx.now_unix)?;
+            if let Some(obj) = challenge_payload.as_object_mut() {
+                obj.insert("resumeToken".to_string(), Value::String(resume_token));
+            }
+        }
         let art_id = format!("{}-auth-{}", task.id, task.artifacts.len() + 1);
         let challenge_art = build_auth_challenge_artifact(
             &art_id,
@@ -198,14 +207,20 @@ pub(super) fn apply_working_step_with_context(
         );
     }
 
-    // 3. Consequential AP2 Mandate + HITL Approval Gate (`RT-01`, `RT-02`, `RT-17`)
-    let prior_locked = store.is_security_locked(&task.context_id, Some(&task.id), ctx.now_unix)
-        || task.security_locked
+    // 3. Consequential AP2 Mandate + HITL Approval Gate (`RT-01`, `RT-02`, `RT-17`, `RT2-29`)
+    let prior_locked = store.is_security_locked_for_caller(
+        &task.context_id,
+        Some(&task.id),
+        verified_caller
+            .as_ref()
+            .map(|c| (&c.company_id, &c.caller_id)),
+        ctx.now_unix,
+    ) || task.security_locked
         || task.ap2_mandate_active;
     let effective_security_locked = prior_locked || negotiated.security_locked;
     if effective_security_locked {
         task.latch_security_lock(negotiated.ap2_mandate_active || task.ap2_mandate_active);
-        store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
+        store.latch_security_lock_for_scope(task_scope.clone(), &task.id, ctx.now_unix)?;
     }
 
     if consequential {
@@ -258,7 +273,7 @@ pub(super) fn apply_working_step_with_context(
                 });
             }
             task.latch_security_lock(true);
-            store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
+            store.latch_security_lock_for_scope(task_scope.clone(), &task.id, ctx.now_unix)?;
             task.push_artifact(challenge_art)?;
             return task.transition_to(
                 TaskState::InputRequired,
@@ -380,8 +395,11 @@ pub(super) fn apply_working_step_with_context(
             None => Vec::new(),
         };
 
-        let mut active_failure_hashes =
-            store.context_unacknowledged_failure_hashes(&task.context_id, None, ctx.now_unix);
+        let mut active_failure_hashes = store.context_unacknowledged_failure_hashes_for_scope(
+            &task_scope,
+            Some(&task.id),
+            ctx.now_unix,
+        );
         for th in task.unacknowledged_failure_hashes() {
             if !active_failure_hashes.contains(&th) {
                 active_failure_hashes.push(th);
@@ -445,7 +463,7 @@ pub(super) fn apply_working_step_with_context(
                     });
                 }
                 task.latch_security_lock(true);
-                store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
+                store.latch_security_lock_for_scope(task_scope.clone(), &task.id, ctx.now_unix)?;
                 task.push_artifact(challenge_artifact)?;
                 return task.transition_to(
                     TaskState::InputRequired,
@@ -454,9 +472,7 @@ pub(super) fn apply_working_step_with_context(
                 );
             }
             Ok((SalesGateOutcome::Authorized { settlement_receipt }, Some(ap2_witness))) => {
-                let has_x402 =
-                    matches!(caller.auth_proof, VerifiedA2aAuthProof::VerifiedX402 { .. });
-                let completion_witness = match decide_a2a_completion(
+                let completion_witness = match decide_a2a_completion_with_witnesses(
                     task.id.clone(),
                     to_kernel_lifecycle(task.status.state),
                     prior_locked,
@@ -465,7 +481,7 @@ pub(super) fn apply_working_step_with_context(
                     true,
                     KernelSafetyTier::ConsequentialMandateGated,
                     Some(&ap2_witness),
-                    has_x402,
+                    x402_witness.as_ref(),
                 ) {
                     Ok(w) => w,
                     Err(kerr) => {
@@ -478,8 +494,8 @@ pub(super) fn apply_working_step_with_context(
                 };
 
                 if !active_failure_hashes.is_empty() {
-                    store.clear_acknowledged_context_failures(
-                        &task.context_id,
+                    store.clear_acknowledged_context_failures_for_scope(
+                        &task_scope,
                         &active_failure_hashes,
                         ctx.now_unix,
                     );
@@ -489,7 +505,7 @@ pub(super) fn apply_working_step_with_context(
                         .retain(|t| !ack_set.contains(t.failure_hash_sha256.as_str()));
                 }
                 task.latch_security_lock(true);
-                store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
+                store.latch_security_lock_for_scope(task_scope, &task.id, ctx.now_unix)?;
 
                 let art_id = format!("{}-result-{}", task.id, task.artifacts.len() + 1);
                 let hitl_verified = settlement_receipt.hitl_ticket_hash_sha256.is_some();
@@ -506,6 +522,7 @@ pub(super) fn apply_working_step_with_context(
                             "hitlVerified": hitl_verified,
                             "authVerified": true,
                             "ap2Verified": true,
+                            "x402Verified": x402_witness.is_some(),
                             "verifiedTaskId": completion_witness.task_id(),
                             "settlementReceipt": settlement_receipt,
                         }),
@@ -514,8 +531,8 @@ pub(super) fn apply_working_step_with_context(
                     metadata: None,
                     extensions: negotiated.active_extensions.clone(),
                 })?;
-                return task.transition_to(
-                    TaskState::Completed,
+                return task.complete(
+                    completion_witness,
                     None,
                     Some("AP2 mandates verified and settlement receipt sealed".to_string()),
                 );
@@ -539,10 +556,7 @@ pub(super) fn apply_working_step_with_context(
 
     // 4. Non-consequential discovery / quote-draft completion verified through kernel witness
     let has_auth = verified_caller.is_some();
-    let has_x402 = verified_caller
-        .as_ref()
-        .is_some_and(|c| matches!(c.auth_proof, VerifiedA2aAuthProof::VerifiedX402 { .. }));
-    let completion_witness = match decide_a2a_completion(
+    let completion_witness = match decide_a2a_completion_with_witnesses(
         task.id.clone(),
         to_kernel_lifecycle(task.status.state),
         prior_locked,
@@ -551,7 +565,7 @@ pub(super) fn apply_working_step_with_context(
         has_auth,
         to_kernel_safety_tier(tier),
         None,
-        has_x402,
+        x402_witness.as_ref(),
     ) {
         Ok(w) => w,
         Err(kerr) => {
@@ -574,6 +588,7 @@ pub(super) fn apply_working_step_with_context(
                 "action": action_name,
                 "hitlVerified": false,
                 "authVerified": has_auth,
+                "x402Verified": x402_witness.is_some(),
                 "verifiedTaskId": completion_witness.task_id(),
             }),
             mime_type: Some("application/json".to_string()),
@@ -581,16 +596,17 @@ pub(super) fn apply_working_step_with_context(
         metadata: None,
         extensions: negotiated.active_extensions.clone(),
     })?;
-    task.transition_to(
-        TaskState::Completed,
+    task.complete(
+        completion_witness,
         None,
         Some("non-consequential task completed cleanly".to_string()),
     )
 }
 
-/// Fail-closed evaluation step for legacy context-free [`handle_a2a_jsonrpc`] (`RT-01`):
+/// Fail-closed evaluation step for legacy context-free [`handle_a2a_jsonrpc`] (`RT-01`, `RT2-11`, `RT2-34`):
 /// - Never accepts self-asserted `hitlApproved`, unverified `hitlApprovalTicket`, or unverified
 ///   `authToken` strings.
+/// - Never mints `x402` challenges from caller-controlled directives (`RT2-11`).
 /// - Pauses initial unverified auth/consequential requests in [`TaskState::AuthRequired`] /
 ///   [`TaskState::InputRequired`], and transitions any unverified resume or forged approval attempt
 ///   strictly to [`TaskState::Rejected`].
@@ -598,6 +614,7 @@ pub(super) fn apply_working_step_without_context(
     task: &mut A2aTask,
     separated: &SeparatedMessagePayload,
     store_requires_auth: bool,
+    server_x402_tariff: Option<&A2aServerX402Tariff>,
     was_resuming_input_required: bool,
     was_resuming_auth_required: bool,
 ) -> Result<(), WebMcpGateError> {
@@ -683,39 +700,26 @@ pub(super) fn apply_working_step_without_context(
         }
         let scheme = if needs_x402 { "x402" } else { "dpop" };
         let challenge_payload = if needs_x402 {
-            let caip2_network = str_field(directives, &["caip2Network", "caip2_network"])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    WebMcpGateError::A2aProtocolError(
-                        "x402 challenge requires explicit non-empty 'caip2Network'".to_string(),
-                    )
-                })?;
-            let asset = str_field(directives, &["currency", "asset"])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    WebMcpGateError::A2aProtocolError(
-                        "x402 challenge requires explicit non-empty 'currency' or 'asset'"
-                            .to_string(),
-                    )
-                })?;
-            let amount_minor = directives
-                .get("amountMinor")
-                .or_else(|| directives.get("amount_minor"))
-                .and_then(Value::as_u64)
-                .filter(|&amt| amt > 0)
-                .ok_or_else(|| {
-                    WebMcpGateError::A2aProtocolError(
-                        "x402 challenge requires explicit positive integer 'amountMinor'"
-                            .to_string(),
-                    )
-                })?;
+            if has_any_present_key(directives, CALLER_FORBIDDEN_X402_MINT_KEYS) {
+                return Err(WebMcpGateError::A2aProtocolError(
+                    "caller directives cannot specify x402 challenge terms (payeeAddress/amountMinor/caip2Network/caip19AssetId); server-sealed A2aServerX402Tariff is mandatory (RT2-11)"
+                        .to_string(),
+                ));
+            }
+            let tariff = server_x402_tariff.ok_or_else(|| {
+                WebMcpGateError::SalesMandateError(
+                    "no server-sealed A2aServerX402Tariff configured on A2aTaskStore (RT2-11)"
+                        .to_string(),
+                )
+            })?;
+            tariff.validate()?;
             json!({
                 "header": "PAYMENT-REQUIRED",
-                "caip2Network": caip2_network,
-                "asset": asset,
-                "amountMinor": amount_minor,
+                "payeeAddress": tariff.payee_address,
+                "caip2Network": tariff.caip2_network,
+                "caip19AssetId": tariff.caip19_asset_id,
+                "asset": tariff.asset_symbol,
+                "amountMinor": tariff.amount_minor,
             })
         } else {
             json!({
@@ -820,6 +824,27 @@ pub(super) fn apply_working_step_without_context(
         );
     }
 
+    let completion_witness = match decide_a2a_completion_with_witnesses(
+        task.id.clone(),
+        to_kernel_lifecycle(task.status.state),
+        task.security_locked,
+        false,
+        false,
+        false,
+        to_kernel_safety_tier(tier),
+        None,
+        None,
+    ) {
+        Ok(w) => w,
+        Err(kerr) => {
+            return task.transition_to(
+                TaskState::Rejected,
+                None,
+                Some(format!("verified kernel rejected A2A completion: {kerr:?}")),
+            );
+        }
+    };
+
     let art_id = format!("{}-result-{}", task.id, task.artifacts.len() + 1);
     task.push_artifact(A2aArtifact {
         artifact_id: art_id,
@@ -831,14 +856,15 @@ pub(super) fn apply_working_step_without_context(
                 "action": action_name,
                 "hitlVerified": false,
                 "authVerified": false,
+                "verifiedTaskId": completion_witness.task_id(),
             }),
             mime_type: Some("application/json".to_string()),
         }],
         metadata: None,
         extensions: Vec::new(),
     })?;
-    task.transition_to(
-        TaskState::Completed,
+    task.complete(
+        completion_witness,
         None,
         Some("non-consequential task completed cleanly".to_string()),
     )

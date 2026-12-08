@@ -658,8 +658,21 @@ fn rt01_rejects_self_asserted_hitl_approved_fake_tickets_camelcase_bypass_and_da
 }
 
 #[test]
-fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task() {
-    let mut strict_auth_store = A2aTaskStore::new().with_require_auth(true);
+fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task()
+-> Result<(), WebMcpGateError> {
+    let tariff = A2aServerX402Tariff {
+        payee_address: "0x1111222233334444555566667777888899990000".to_string(),
+        amount_minor: 250,
+        asset_symbol: "USDC".to_string(),
+        caip2_network: "eip155:8453".to_string(),
+        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+            .to_string(),
+        checkout_hash_sha256: None,
+        challenge_ttl_secs: 900,
+    };
+    let mut strict_auth_store = A2aTaskStore::new()
+        .with_require_auth(true)
+        .with_server_x402_tariff(tariff.clone())?;
 
     let send_req = json!({
         "jsonrpc": "2.0",
@@ -674,10 +687,7 @@ fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task() {
                         "kind": "data",
                         "data": {
                             "action": "sales.catalog.search",
-                            "requireX402": true,
-                            "caip2Network": "eip155:8453",
-                            "currency": "USDC",
-                            "amountMinor": 250
+                            "requireX402": true
                         }
                     }
                 ]
@@ -708,7 +718,7 @@ fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task() {
 
     // On a public discovery store where a specific message requested `x402`, canceling the unowned
     // paused (`auth-required`) task transitions to `canceled`, and subsequent cancel fails closed.
-    let mut public_store = A2aTaskStore::new();
+    let mut public_store = A2aTaskStore::new().with_server_x402_tariff(tariff)?;
     let resp = handle_a2a_jsonrpc(&send_req, &mut public_store);
     assert_eq!(resp["result"]["status"]["state"], "auth-required");
     let task_id = resp["result"]["id"].as_str().unwrap_or("").to_string();
@@ -724,6 +734,7 @@ fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task() {
 
     let second_cancel = handle_a2a_jsonrpc(&cancel_req, &mut public_store);
     assert_eq!(second_cancel["error"]["code"], A2A_ERR_ILLEGAL_STATE);
+    Ok(())
 }
 
 #[test]
@@ -1204,7 +1215,14 @@ fn rt17_persists_monotonic_ucp_security_lock_across_rpcs_and_snapshot_deserializ
         assert_eq!(resp["result"]["securityLocked"], true);
         resp["result"]["id"].as_str().unwrap_or("").to_string()
     };
-    assert!(store.is_context_security_locked("ctx-monotonic-rt17", 1_700_000_201));
+    assert!(store.is_security_locked_for_caller(
+        "ctx-monotonic-rt17",
+        None,
+        Some((&caller.company_id, &caller.caller_id)),
+        1_700_000_201
+    ));
+    // RT2-29: Unauthenticated lookup on the same context_id must NOT see Tenant's lock.
+    assert!(!store.is_context_security_locked("ctx-monotonic-rt17", 1_700_000_201));
 
     // Turn 2: Dropping `X-A2A-Extensions` (`None`) MUST be rejected across `tasks/get`,
     // `tasks/cancel`, `message/send` resume, AND `message/send` new-task on the locked context!
@@ -1940,12 +1958,36 @@ fn rt35_a2a_enforces_pause_cycle_cap_history_artifact_caps_and_terminal_lru_evic
     // via `tasks/get` MUST cause LRU eviction to evict `"task-b-second"`, NOT `"task-a-first"`!
     let mut t_a = A2aTask::new_submitted("task-a-first", "ctx-lru");
     t_a.transition_to(TaskState::Working, None, None)?;
-    t_a.transition_to(TaskState::Completed, None, None)?;
+    let w_a = crate::verified_kernel::decide_a2a_completion_with_witnesses(
+        "task-a-first".to_string(),
+        crate::verified_kernel::KernelA2aTaskLifecycle::Working,
+        false,
+        false,
+        false,
+        false,
+        crate::verified_kernel::KernelSafetyTier::ReadOnlyDiscovery,
+        None,
+        None,
+    )
+    .map_err(|e| e.into_gate_error("task-a-first"))?;
+    t_a.complete(w_a, None, None)?;
     lru_store.insert_task(t_a)?;
 
     let mut t_b = A2aTask::new_submitted("task-b-second", "ctx-lru");
     t_b.transition_to(TaskState::Working, None, None)?;
-    t_b.transition_to(TaskState::Completed, None, None)?;
+    let w_b = crate::verified_kernel::decide_a2a_completion_with_witnesses(
+        "task-b-second".to_string(),
+        crate::verified_kernel::KernelA2aTaskLifecycle::Working,
+        false,
+        false,
+        false,
+        false,
+        crate::verified_kernel::KernelSafetyTier::ReadOnlyDiscovery,
+        None,
+        None,
+    )
+    .map_err(|e| e.into_gate_error("task-b-second"))?;
+    t_b.complete(w_b, None, None)?;
     lru_store.insert_task(t_b)?;
 
     let mut t_c_active = A2aTask::new_submitted("task-c-active", "ctx-lru");
@@ -2025,8 +2067,20 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
     let mut store = A2aTaskStore::new();
     let now_unix = 1_700_200_000_u64;
 
-    // 1. Start an x402-gated catalog search -> pauses in `auth-required` and stores V2 challenge.
-    let (tid1, cid1) = {
+    let server_tariff = A2aServerX402Tariff {
+        payee_address: "0x1111222233334444555566667777888899990000".to_string(),
+        amount_minor: 300,
+        asset_symbol: "USDC".to_string(),
+        caip2_network: "eip155:8453".to_string(),
+        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+            .to_string(),
+        checkout_hash_sha256: None,
+        challenge_ttl_secs: 900,
+    };
+    store.set_server_x402_tariff(server_tariff)?;
+
+    // 1. Start an x402-gated catalog search -> pauses in `auth-required` and stores server-sealed V2 challenge.
+    let (tid1, cid1, resume_tok1) = {
         let mut ctx = A2aExecutionContext {
             agent_card: &card,
             raw_extension_header: Some(EXT_X402_V2),
@@ -2054,11 +2108,7 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
                             "kind": "data",
                             "data": {
                                 "action": "sales.catalog.search",
-                                "requireX402": true,
-                                "payeeAddress": "0x1111222233334444555566667777888899990000",
-                                "currency": "USDC",
-                                "caip2Network": "eip155:8453",
-                                "amountMinor": 300
+                                "requireX402": true
                             }
                         }]
                     }
@@ -2068,15 +2118,22 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
             &mut ctx,
         );
         assert_eq!(r["result"]["status"]["state"], "auth-required");
+        let rtok = r["result"]["artifacts"][0]["parts"][0]["data"]["challenge"]["resumeToken"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(!rtok.is_empty());
         (
             r["result"]["id"].as_str().unwrap_or("").to_string(),
             r["result"]["contextId"].as_str().unwrap_or("").to_string(),
+            rtok,
         )
     };
 
-    let challenge = store
-        .get_issued_x402_challenge(&tid1, now_unix)
+    let sealed_chal = store
+        .get_sealed_x402_challenge(&tid1, now_unix)
         .ok_or_else(|| WebMcpGateError::A2aProtocolError("missing x402 challenge".to_string()))?;
+    let challenge = sealed_chal.challenge.clone();
     assert_eq!(challenge.resource_uri, "https://seller.example.com/a2a/v1");
 
     let proof_v2 = X402PaymentProof::sign_for_challenge(
@@ -2123,6 +2180,7 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
                             "data": {
                                 "action": "sales.catalog.search",
                                 "requireX402": true,
+                                "resumeToken": resume_tok1,
                                 "xPayment": proof_v2_hdr_val
                             }
                         }]
@@ -2167,6 +2225,7 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
                             "data": {
                                 "action": "sales.catalog.search",
                                 "requireX402": true,
+                                "resumeToken": resume_tok1,
                                 "paymentSignature": proof_v2_hdr_val
                             }
                         }]
@@ -2181,14 +2240,28 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
     assert_eq!(x402_ledger.len(), 1);
 
     // 4. Replaying the exact same `proof_v2` against another task holding the same challenge
-    //    tuple MUST be rejected by `x402_replay_ledger` (`RT-36`)!
+    //    tuple MUST be rejected by `x402_replay_ledger` / `SettledCheckoutRegistry` (`RT-36`, `RT2-11`)!
     let mut replay_task = A2aTask::new_submitted("task-x402-replay-2", "ctx-x402-replay-2");
     replay_task.transition_to(TaskState::Working, None, None)?;
     replay_task.transition_to(TaskState::AuthRequired, None, None)?;
     store.insert_task(replay_task)?;
-    store
-        .issued_x402_challenges
-        .insert("task-x402-replay-2".to_string(), challenge, now_unix);
+    let replay_rtok = store.mint_unowned_auth_resume_token("task-x402-replay-2", now_unix)?;
+    let seal_key = store.ensure_x402_seal_key()?;
+    let replay_seal = crate::a2a::store::compute_x402_challenge_seal(
+        &seal_key,
+        "task-x402-replay-2",
+        &sealed_chal.challenge,
+        &sealed_chal.expected_caip19_asset_id,
+        &sealed_chal.expected_checkout_hash_sha256,
+    )?;
+    let mut replay_sealed = sealed_chal;
+    replay_sealed.server_seal_blake3 = replay_seal;
+    store.issued_x402_challenges.try_insert_no_live_eviction(
+        "task-x402-replay-2".to_string(),
+        replay_sealed,
+        now_unix,
+        "test",
+    )?;
     {
         let mut ctx = A2aExecutionContext {
             agent_card: &card,
@@ -2220,6 +2293,7 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
                             "data": {
                                 "action": "sales.catalog.search",
                                 "requireX402": true,
+                                "resumeToken": replay_rtok,
                                 "paymentSignature": proof_v2
                             }
                         }]
@@ -2534,4 +2608,584 @@ fn x402_challenge_fails_closed_when_required_payment_directives_missing() {
         &mut store,
     );
     assert!(resp.get("error").is_some());
+}
+
+#[test]
+fn rt2_11_a2a_enforces_server_sealed_x402_tariff_blocks_bec_and_amount_1_and_cross_rail_double_spend()
+-> Result<(), WebMcpGateError> {
+    let now_unix = 1_770_500_000;
+    let card = build_seller_sales_agent_card(
+        "Seller RT2-11",
+        "https://seller.example.com",
+        "https://seller.example.com/a2a/v1/rpc",
+        false,
+        true,
+        &[],
+    );
+    let buyer = Ed25519Identity::from_secret_bytes("buyer-rt2-11", [0x61; 32]);
+    let gate_signer = Ed25519Identity::from_secret_bytes("gate-rt2-11", [0x62; 32]);
+    let company = CompanyId::parse("co-rt2-11")?;
+    let agent = PrincipalId::parse("agent-rt2-11")?;
+
+    let mut sales_policy = SalesGatePolicy::default();
+    sales_policy.register_buyer_key_record(crate::sales::BuyerKeyRecord {
+        kid: "buyer-rt2-11".to_string(),
+        verifying_key: buyer.verifying_key_bytes(),
+        buyer_company_id: company.clone(),
+        allowed_agent_ids: BTreeSet::from([agent]),
+    });
+
+    let webmcp_policy = WebMcpGatePolicy::default();
+    let rep = ReputationLedger::new();
+    let rep_pol = ReputationTrustPolicy::default();
+    let projected = BTreeMap::new();
+    let mut idem = IdempotencyLedger::new();
+    let mut x402_ledger = X402ReplayLedger::new();
+    let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com");
+
+    let server_payee = "0x1111222233334444555566667777888899990000";
+    let attacker_payee = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    let checkout_hash = "b".repeat(64);
+    let tariff = A2aServerX402Tariff {
+        payee_address: server_payee.to_string(),
+        amount_minor: 50_000,
+        asset_symbol: "USDC".to_string(),
+        caip2_network: "eip155:8453".to_string(),
+        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+            .to_string(),
+        checkout_hash_sha256: Some(checkout_hash.clone()),
+        challenge_ttl_secs: 900,
+    };
+
+    // 1. Without a server-sealed tariff, requesting x402 MUST fail closed.
+    let mut unconfigured_store = A2aTaskStore::new();
+    {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(EXT_X402_V2),
+            caller: None,
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep,
+            reputation_policy: &rep_pol,
+            worm_log: &mut worm,
+            gate_signer: &gate_signer,
+            projected_tools: &projected,
+            now_unix,
+        };
+        let err_resp = handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{ "kind": "data", "data": { "action": "sales.catalog.search", "requireX402": true } }]
+                    }
+                }
+            }),
+            &mut unconfigured_store,
+            &mut ctx,
+        );
+        assert!(err_resp.get("error").is_some());
+    }
+
+    // 2. With a server-sealed tariff, caller-injected BEC `payeeAddress` or `amountMinor: 1` MUST fail closed.
+    let mut store = A2aTaskStore::new().with_server_x402_tariff(tariff)?;
+    {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(EXT_X402_V2),
+            caller: None,
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep,
+            reputation_policy: &rep_pol,
+            worm_log: &mut worm,
+            gate_signer: &gate_signer,
+            projected_tools: &projected,
+            now_unix,
+        };
+        let bec_resp = handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{
+                            "kind": "data",
+                            "data": {
+                                "action": "sales.catalog.search",
+                                "requireX402": true,
+                                "payeeAddress": attacker_payee,
+                                "amountMinor": 1
+                            }
+                        }]
+                    }
+                }
+            }),
+            &mut store,
+            &mut ctx,
+        );
+        assert!(bec_resp.get("error").is_some());
+    }
+
+    // 3. Clean request mints server-sealed challenge using ONLY tariff terms; tampering with stored
+    //    challenge breaks keyed-BLAKE3 seal; valid proof settles and populates SettledCheckoutRegistry.
+    let (tid, cid, rtok) = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(EXT_X402_V2),
+            caller: None,
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep,
+            reputation_policy: &rep_pol,
+            worm_log: &mut worm,
+            gate_signer: &gate_signer,
+            projected_tools: &projected,
+            now_unix,
+        };
+        let resp = handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{ "kind": "data", "data": { "action": "sales.catalog.search", "requireX402": true } }]
+                    }
+                }
+            }),
+            &mut store,
+            &mut ctx,
+        );
+        assert_eq!(resp["result"]["status"]["state"], "auth-required");
+        (
+            resp["result"]["id"].as_str().unwrap_or("").to_string(),
+            resp["result"]["contextId"].as_str().unwrap_or("").to_string(),
+            resp["result"]["artifacts"][0]["parts"][0]["data"]["challenge"]["resumeToken"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
+
+    let sealed = store
+        .get_sealed_x402_challenge(&tid, now_unix)
+        .ok_or_else(|| WebMcpGateError::A2aProtocolError("missing sealed challenge".to_string()))?;
+    assert_eq!(sealed.challenge.payee_address, server_payee);
+    assert_eq!(sealed.challenge.amount_minor, 50_000);
+    assert_eq!(
+        sealed.challenge.checkout_hash_sha256.as_deref(),
+        Some(checkout_hash.as_str())
+    );
+
+    // Tampered seal check fails closed.
+    let mut tampered = sealed.clone();
+    tampered.challenge.amount_minor = 1;
+    let seal_key = store.ensure_x402_seal_key()?;
+    assert!(tampered.verify_seal(&seal_key, &tid, now_unix).is_err());
+
+    // Valid proof settles and locks `checkout_hash` in `idem.settled_checkouts()`.
+    let proof = X402PaymentProof::sign_for_challenge(
+        &sealed.challenge,
+        "agent-rt2-11",
+        now_unix,
+        now_unix + 300,
+        &buyer,
+    )?;
+    let (_, hdr_val) = proof.encode_header()?;
+    {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(EXT_X402_V2),
+            caller: None,
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem,
+            x402_replay_ledger: &mut x402_ledger,
+            reputation_ledger: &rep,
+            reputation_policy: &rep_pol,
+            worm_log: &mut worm,
+            gate_signer: &gate_signer,
+            projected_tools: &projected,
+            now_unix,
+        };
+        let ok_resp = handle_a2a_jsonrpc_with_context(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "taskId": tid,
+                        "contextId": cid,
+                        "parts": [{
+                            "kind": "data",
+                            "data": {
+                                "action": "sales.catalog.search",
+                                "requireX402": true,
+                                "resumeToken": rtok,
+                                "paymentSignature": hdr_val
+                            }
+                        }]
+                    }
+                }
+            }),
+            &mut store,
+            &mut ctx,
+        );
+        assert_eq!(ok_resp["result"]["status"]["state"], "completed");
+        assert_eq!(
+            ok_resp["result"]["artifacts"]
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|a| a["parts"][0]["data"]["x402Verified"].as_bool()),
+            Some(true)
+        );
+    }
+
+    // Cross-rail double-spend check: `checkout_hash` is now recorded as settled in `SettledCheckoutRegistry`!
+    let ch_hex = crate::types::CanonicalHex64::parse(&checkout_hash)?;
+    assert!(
+        idem.settled_checkouts()
+            .verify_checkout_unsettled(&company, &ch_hex, now_unix)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_17_a2a_enforces_exact_uri_canonicalized_dpop_htu_forbidden_caller_and_unowned_task_cap()
+-> Result<(), WebMcpGateError> {
+    let now_unix = 1_770_600_000;
+    let card = build_seller_sales_agent_card(
+        "Seller RT2-17",
+        "https://seller.example.com",
+        "https://seller.example.com/a2a/v1/rpc",
+        false,
+        false,
+        &[],
+    );
+    let buyer = Ed25519Identity::from_secret_bytes("buyer-rt2-17", [0x63; 32]);
+    let gate_signer = Ed25519Identity::from_secret_bytes("gate-rt2-17", [0x64; 32]);
+    let company = CompanyId::parse("co-rt2-17")?;
+    let agent = PrincipalId::parse("agent-rt2-17")?;
+    let forbidden_agent = PrincipalId::parse("agent-banned-rt2-17")?;
+
+    let mut sales_policy = SalesGatePolicy::default();
+    sales_policy.register_buyer_key_record(crate::sales::BuyerKeyRecord {
+        kid: "buyer-rt2-17".to_string(),
+        verifying_key: buyer.verifying_key_bytes(),
+        buyer_company_id: company,
+        allowed_agent_ids: BTreeSet::from([agent, forbidden_agent]),
+    });
+
+    let webmcp_policy = WebMcpGatePolicy {
+        forbidden_callers: BTreeSet::from(["agent-banned-rt2-17".to_string()]),
+        ..WebMcpGatePolicy::default()
+    };
+    let rep = ReputationLedger::new();
+    let rep_pol = ReputationTrustPolicy::default();
+    let projected = BTreeMap::new();
+    let mut idem = IdempotencyLedger::new();
+    let mut x402_ledger = X402ReplayLedger::new();
+    let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com");
+    let mut store = A2aTaskStore::new();
+
+    let events_uri = "https://seller.example.com/a2a/v1/tasks/task-42/events";
+    let rpc_uri = "https://seller.example.com/a2a/v1/rpc";
+
+    let proof_for_events = crate::attestation::sign_dpop_proof(
+        &buyer,
+        &crate::attestation::DpopProofClaims {
+            jti: "jti-rt2-17-events-1".to_string(),
+            htm: "GET".to_string(),
+            htu: events_uri.to_string(),
+            iat: now_unix,
+            ath: None,
+            nonce: None,
+        },
+    )?;
+    let proof_for_rpc = crate::attestation::sign_dpop_proof(
+        &buyer,
+        &crate::attestation::DpopProofClaims {
+            jti: "jti-rt2-17-rpc-1".to_string(),
+            htm: "GET".to_string(),
+            htu: rpc_uri.to_string(),
+            iat: now_unix,
+            ath: None,
+            nonce: None,
+        },
+    )?;
+
+    let mut ctx = A2aExecutionContext {
+        agent_card: &card,
+        raw_extension_header: None,
+        caller: None,
+        webmcp_policy: &webmcp_policy,
+        sales_policy: &sales_policy,
+        idempotency_ledger: &mut idem,
+        x402_replay_ledger: &mut x402_ledger,
+        reputation_ledger: &rep,
+        reputation_policy: &rep_pol,
+        worm_log: &mut worm,
+        gate_signer: &gate_signer,
+        projected_tools: &projected,
+        now_unix,
+    };
+
+    // 1. Exact URI match for `/events` succeeds.
+    let authed = ctx.authenticate_dpop_caller_for_uri(
+        &mut store,
+        "agent-rt2-17",
+        "co-rt2-17",
+        "buyer-rt2-17",
+        &proof_for_events,
+        None,
+        "GET",
+        events_uri,
+    )?;
+    assert_eq!(authed.caller_id.as_str(), "agent-rt2-17");
+
+    // 2. Cross-route replay (proof signed for `/a2a/v1/rpc` used on `/events`) MUST fail.
+    assert!(
+        ctx.authenticate_dpop_caller_for_uri(
+            &mut store,
+            "agent-rt2-17",
+            "co-rt2-17",
+            "buyer-rt2-17",
+            &proof_for_rpc,
+            None,
+            "GET",
+            events_uri,
+        )
+        .is_err()
+    );
+
+    // 3. Non-canonical / leading-zero port / dot-segment / cross-origin target URIs MUST fail.
+    for bad_uri in [
+        "https://seller.example.com:0443/a2a/v1/rpc",
+        "https://seller.example.com/a2a/v1/../admin",
+        "https://seller.example.com/a2a/v1/rpc?foo=1",
+        "https://evil.example.com/a2a/v1/rpc",
+    ] {
+        assert!(
+            ctx.authenticate_dpop_caller_for_uri(
+                &mut store,
+                "agent-rt2-17",
+                "co-rt2-17",
+                "buyer-rt2-17",
+                &proof_for_rpc,
+                None,
+                "GET",
+                bad_uri,
+            )
+            .is_err(),
+            "expected bad URI '{bad_uri}' to be rejected"
+        );
+    }
+
+    // 4. Forbidden caller in `webmcp_policy.forbidden_callers` MUST be rejected (`RT2-01`).
+    let proof_for_banned = crate::attestation::sign_dpop_proof(
+        &buyer,
+        &crate::attestation::DpopProofClaims {
+            jti: "jti-rt2-17-banned-1".to_string(),
+            htm: "POST".to_string(),
+            htu: rpc_uri.to_string(),
+            iat: now_unix,
+            ath: None,
+            nonce: None,
+        },
+    )?;
+    assert!(matches!(
+        ctx.authenticate_dpop_caller_for_uri(
+            &mut store,
+            "agent-banned-rt2-17",
+            "co-rt2-17",
+            "buyer-rt2-17",
+            &proof_for_banned,
+            None,
+            "POST",
+            rpc_uri,
+        ),
+        Err(WebMcpGateError::ForbiddenCaller { .. })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn rt2_29_a2a_namespaces_taints_and_security_locks_by_tenant_principal_and_requires_resume_token()
+-> Result<(), WebMcpGateError> {
+    let now_unix = 1_770_700_000;
+    let mut store = A2aTaskStore::new().with_require_auth(true);
+
+    let co_a = CompanyId::parse("tenant-a")?;
+    let co_b = CompanyId::parse("tenant-b")?;
+    let agent_a1 = PrincipalId::parse("agent-a1")?;
+    let agent_a2 = PrincipalId::parse("agent-a2")?;
+    let agent_b1 = PrincipalId::parse("agent-b1")?;
+
+    let shared_ctx = "shared-ctx-collision";
+    let taint_a = MidChainFailureTaint::new("apply_coupon", "a".repeat(64))?;
+
+    // 1. Tenant A (`co_a`, `agent_a1`) records a taint and latches `security_locked`.
+    store.record_context_mid_chain_failure_for_caller(
+        &co_a,
+        &agent_a1,
+        shared_ctx,
+        None,
+        taint_a.clone(),
+        now_unix,
+    )?;
+    store.latch_security_lock_for_scope(
+        A2aContextScope::Authenticated {
+            company_id: co_a.clone(),
+            caller_id: agent_a1.clone(),
+            context_id: shared_ctx.to_string(),
+        },
+        "task-a-1",
+        now_unix,
+    )?;
+
+    // Tenant A sees its taint and lock.
+    assert!(store.is_security_locked_for_caller(
+        shared_ctx,
+        None,
+        Some((&co_a, &agent_a1)),
+        now_unix
+    ));
+    assert_eq!(
+        store.context_unacknowledged_failure_hashes_for_caller(
+            &co_a, &agent_a1, shared_ctx, None, now_unix
+        ),
+        vec![taint_a.failure_hash_sha256.clone()]
+    );
+
+    // Tenant B (`co_b`, `agent_b1`) and same-company different principal (`co_a`, `agent_a2`)
+    // MUST NOT see Tenant A's taint or lock!
+    assert!(!store.is_security_locked_for_caller(
+        shared_ctx,
+        None,
+        Some((&co_b, &agent_b1)),
+        now_unix
+    ));
+    assert!(!store.is_security_locked_for_caller(
+        shared_ctx,
+        None,
+        Some((&co_a, &agent_a2)),
+        now_unix
+    ));
+    assert!(
+        store
+            .context_unacknowledged_failure_hashes_for_caller(
+                &co_b, &agent_b1, shared_ctx, None, now_unix
+            )
+            .is_empty()
+    );
+
+    // Tenant B clearing Tenant A's failure hash under Tenant B's scope MUST NOT erase Tenant A's taint!
+    store.clear_acknowledged_context_failures_for_scope(
+        &A2aContextScope::Authenticated {
+            company_id: co_b.clone(),
+            caller_id: agent_b1.clone(),
+            context_id: shared_ctx.to_string(),
+        },
+        std::slice::from_ref(&taint_a.failure_hash_sha256),
+        now_unix,
+    );
+    assert_eq!(
+        store.context_unacknowledged_failure_hashes_for_caller(
+            &co_a, &agent_a1, shared_ctx, None, now_unix
+        ),
+        vec![taint_a.failure_hash_sha256]
+    );
+
+    // 2. Unowned `AuthRequired` task requires exact CSPRNG `resume_token` (`RT2-29`).
+    let mut unowned_auth = A2aTask::new_submitted("task-unowned-auth-1", "ctx-unowned-1");
+    unowned_auth.transition_to(TaskState::Working, None, None)?;
+    unowned_auth.transition_to(TaskState::AuthRequired, None, None)?;
+    store.insert_task_at(unowned_auth, now_unix)?;
+    let valid_rtok = store.mint_unowned_auth_resume_token("task-unowned-auth-1", now_unix)?;
+
+    // Tokenless and wrong-token access MUST be denied!
+    assert!(!store.verify_task_access("task-unowned-auth-1", None, true));
+    assert!(!store.verify_task_access_with_resume_token(
+        "task-unowned-auth-1",
+        None,
+        None,
+        now_unix
+    ));
+    assert!(!store.verify_task_access_with_resume_token(
+        "task-unowned-auth-1",
+        None,
+        Some("rtok-wrong"),
+        now_unix
+    ));
+    // Exact CSPRNG token succeeds!
+    assert!(store.verify_task_access_with_resume_token(
+        "task-unowned-auth-1",
+        None,
+        Some(&valid_rtok),
+        now_unix
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn rt2_34_a2a_requires_admitted_a2a_completion_witness_by_value() -> Result<(), WebMcpGateError> {
+    let mut task = A2aTask::new_submitted("task-rt2-34", "ctx-rt2-34");
+    task.transition_to(TaskState::Working, None, None)?;
+
+    // Witness-free transition_to(TaskState::Completed) MUST fail closed (`RT2-34`).
+    assert!(task.transition_to(TaskState::Completed, None, None).is_err());
+    assert_eq!(task.status.state, TaskState::Working);
+
+    // Witness minted for a different task_id MUST fail closed (`RT2-34`).
+    let wrong_witness = crate::verified_kernel::decide_a2a_completion_with_witnesses(
+        "task-other".to_string(),
+        crate::verified_kernel::KernelA2aTaskLifecycle::Working,
+        false,
+        false,
+        false,
+        false,
+        crate::verified_kernel::KernelSafetyTier::ReadOnlyDiscovery,
+        None,
+        None,
+    )
+    .map_err(|e| e.into_gate_error("task-other"))?;
+    assert!(task.complete(wrong_witness, None, None).is_err());
+    assert_eq!(task.status.state, TaskState::Working);
+
+    // Witness minted for this task_id consumed by value succeeds!
+    let valid_witness = crate::verified_kernel::decide_a2a_completion_with_witnesses(
+        "task-rt2-34".to_string(),
+        crate::verified_kernel::KernelA2aTaskLifecycle::Working,
+        false,
+        false,
+        false,
+        false,
+        crate::verified_kernel::KernelSafetyTier::ReadOnlyDiscovery,
+        None,
+        None,
+    )
+    .map_err(|e| e.into_gate_error("task-rt2-34"))?;
+    task.complete(valid_witness, None, Some("verified completion".to_string()))?;
+    assert_eq!(task.status.state, TaskState::Completed);
+
+    Ok(())
 }
