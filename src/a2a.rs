@@ -19,13 +19,17 @@
 //!   pauses), `auth-required` (`x402` / Bearer challenges), and the four irreversible terminal
 //!   states (`completed`, `failed`, `rejected`, `canceled`), serializing canonical kebab-case
 //!   while accepting v1.0 ProtoJSON `TASK_STATE_*` enum names on deserialization.
-//! - **Cryptographically Wired Complete Mediation (`v0.4.0` — `RT-01`, `RT-16`, `RT-17`, `RT-38`):**
+//! - **Cryptographically Wired Complete Mediation (`v0.4.0` — `RT-01`, `RT-16`, `RT-17`, `RT-21`, `RT-38`, `SOTA-09`):**
 //!   JSON-presence and self-asserted `"hitlApproved": true` shortcuts are eliminated. Consequential
 //!   and authenticated A2A transitions require [`handle_a2a_jsonrpc_with_context`] carrying an
-//!   [`A2aExecutionContext`] that verifies RFC 9449 DPoP / `x402` caller proofs, isolates control
-//!   metadata from untrusted `A2aPart::Data` overrides, classifies actions fail-closed through the
-//!   verified kernel safety lattice, and requires an [`AdmittedAp2Settlement`] +
-//!   [`AdmittedA2aCompletion`] kernel witness before entering `TaskState::Completed`.
+//!   [`A2aExecutionContext`] that verifies RFC 9449 DPoP / `x402` caller proofs, enforces strict
+//!   tenant/principal `(CompanyId, PrincipalId)` task ownership (`RT-16`), persists monotonic
+//!   `UCP-E-000006` `security_locked` latches across snapshot deserialization and RPC calls (`RT-17`),
+//!   propagates mid-chain workflow failure taints ("Pizza Coupon Guard", `RT-21`), signs/verifies
+//!   `AgentCard` detached JWS signatures (`SOTA-09`), isolates control metadata from untrusted
+//!   `A2aPart::Data` overrides, classifies actions fail-closed through the verified kernel safety
+//!   lattice, and requires an [`AdmittedAp2Settlement`] + [`AdmittedA2aCompletion`] kernel witness
+//!   before entering `TaskState::Completed`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,7 +37,10 @@ use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
-use crate::attestation::{CheckpointedMerkleWormLog, Ed25519Identity, verify_dpop_proof};
+use crate::attestation::{
+    CheckpointedMerkleWormLog, Ed25519Identity, JwsArtifactTyp, JwsHeader,
+    verify_detached_jws_with_typ, verify_dpop_proof,
+};
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_sha256_hex;
 use crate::policy::{
@@ -42,11 +49,14 @@ use crate::policy::{
 };
 use crate::reputation::{ReputationLedger, ReputationTrustPolicy};
 use crate::sales::{
-    Ap2CheckoutGateInput, CartMandate, HitlApprovalTicket, IdempotencyLedger, IntentMandate,
-    PaymentMandate, SalesGateOutcome, SalesGatePolicy, X402Challenge, X402PaymentProof,
-    X402ProtocolVersion, X402ReplayLedger, verify_ap2_checkout_gate_with_witness,
+    Ap2CheckoutGateInput, Ap2CheckoutSecurityContext, CartMandate, HitlApprovalTicket,
+    IdempotencyLedger, IntentMandate, PaymentMandate, SalesGateOutcome, SalesGatePolicy,
+    SdJwtDisclosure, X402Challenge, X402PaymentProof, X402ProtocolVersion, X402ReplayLedger,
+    verify_ap2_checkout_gate_extended,
 };
-use crate::types::{BoundedLruMap, CanonicalOrigin, CompanyId, PrincipalId};
+use crate::types::{
+    BoundedLruMap, CanonicalHex64, CanonicalOrigin, CompanyId, PrincipalId, ProvenanceRecord,
+};
 use crate::verified_kernel::{
     KernelA2aTaskLifecycle, KernelSafetyTier, KernelToolSourceKind,
     classify_tool_safety_tier_kernel, decide_a2a_completion,
@@ -232,6 +242,26 @@ pub struct AgentSkill {
     pub security: Vec<BTreeMap<String, Vec<String>>>,
 }
 
+/// Cryptographic Ed25519 detached-JWS signature entry attached to an [`AgentCard`] (`SOTA-09`).
+///
+/// Bound to `typ = "a2a-agent-card+jws"` ([`JwsArtifactTyp::A2aAgentCard`]) over the unsigned
+/// RFC 8785 JCS projection of [`AgentCard`] (`signatures` omitted / empty), preventing MITM skill
+/// downgrade, endpoint hijacking, or cross-protocol JWS replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentCardSignature {
+    #[serde(alias = "signer_kid")]
+    pub signer_kid: String,
+    #[serde(alias = "detached_jws")]
+    pub detached_jws: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<BTreeMap<String, Value>>,
+}
+
 /// Normative Google A2A Protocol v1.0 `AgentCard` (`/.well-known/agent-card.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -277,6 +307,8 @@ pub struct AgentCard {
     pub default_output_modes: Vec<String>,
     #[serde(default)]
     pub skills: Vec<AgentSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<AgentCardSignature>,
 }
 
 impl AgentCard {
@@ -361,6 +393,127 @@ impl AgentCard {
         }
         Ok(())
     }
+
+    /// Returns a canonical unsigned copy of this [`AgentCard`] (`signatures` cleared) for
+    /// RFC 8785 JCS detached-JWS signing and verification (`SOTA-09`).
+    #[must_use]
+    pub fn unsigned_projection(&self) -> Self {
+        let mut copy = self.clone();
+        copy.signatures.clear();
+        copy
+    }
+
+    /// Signs this [`AgentCard`] with `signer` using domain-separated
+    /// [`JwsArtifactTyp::A2aAgentCard`] (`"a2a-agent-card+jws"`) and attaches the resulting
+    /// [`AgentCardSignature`] (`SOTA-09`).
+    pub fn sign_with(
+        &mut self,
+        signer: &Ed25519Identity,
+    ) -> Result<AgentCardSignature, WebMcpGateError> {
+        sign_agent_card(self, signer)
+    }
+
+    /// Verifies that this [`AgentCard`] passes structural validation and carries a valid
+    /// [`JwsArtifactTyp::A2aAgentCard`] detached-JWS signature by `expected_vk_bytes` (`SOTA-09`).
+    pub fn verify_signature(
+        &self,
+        expected_vk_bytes: &[u8; 32],
+    ) -> Result<JwsHeader, WebMcpGateError> {
+        verify_agent_card_signature(self, expected_vk_bytes)
+    }
+}
+
+/// Signs a Google A2A v1.0 [`AgentCard`] over its RFC 8785 JCS unsigned projection using
+/// [`JwsArtifactTyp::A2aAgentCard`] (`typ = "a2a-agent-card+jws"`) (`SOTA-09`).
+pub fn sign_agent_card(
+    card: &mut AgentCard,
+    signer: &Ed25519Identity,
+) -> Result<AgentCardSignature, WebMcpGateError> {
+    card.validate()?;
+    let unsigned = card.unsigned_projection();
+    let detached_jws = signer.sign_detached_jws_typed(&unsigned, JwsArtifactTyp::A2aAgentCard)?;
+    let (protected_b64, sig_b64) = detached_jws.split_once("..").ok_or_else(|| {
+        WebMcpGateError::A2aProtocolError(
+            "expected RFC 7515 Appendix F detached JWS ('<protected>..<signature>')".to_string(),
+        )
+    })?;
+    let entry = AgentCardSignature {
+        signer_kid: signer.kid().to_string(),
+        detached_jws: detached_jws.clone(),
+        protected: Some(protected_b64.to_string()),
+        signature: Some(sig_b64.to_string()),
+        header: None,
+    };
+    card.signatures.retain(|s| s.signer_kid != entry.signer_kid);
+    card.signatures.push(entry.clone());
+    Ok(entry)
+}
+
+/// Verifies an [`AgentCard`]'s structural validity and detached-JWS [`AgentCardSignature`] against
+/// `expected_vk_bytes` under strict [`JwsArtifactTyp::A2aAgentCard`] domain separation (`SOTA-09`).
+pub fn verify_agent_card_signature(
+    card: &AgentCard,
+    expected_vk_bytes: &[u8; 32],
+) -> Result<JwsHeader, WebMcpGateError> {
+    card.validate()?;
+    if card.signatures.is_empty() {
+        return Err(WebMcpGateError::A2aProtocolError(
+            "AgentCard has no attached AgentCardSignature entries (SOTA-09)".to_string(),
+        ));
+    }
+    let unsigned = card.unsigned_projection();
+    let mut last_err: Option<WebMcpGateError> = None;
+    for sig_entry in &card.signatures {
+        if sig_entry.signer_kid.trim().is_empty() {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "AgentCardSignature signer_kid must not be empty".to_string(),
+            ));
+        }
+        let candidate_jws = match (&sig_entry.protected, &sig_entry.signature) {
+            (Some(p), Some(s)) => {
+                let reconstructed = format!("{p}..{s}");
+                if !sig_entry.detached_jws.is_empty() && sig_entry.detached_jws != reconstructed {
+                    return Err(WebMcpGateError::A2aProtocolError(
+                        "AgentCardSignature 'protected'/'signature' fields conflict with 'detachedJws'"
+                            .to_string(),
+                    ));
+                }
+                reconstructed
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(WebMcpGateError::A2aProtocolError(
+                    "AgentCardSignature must provide both 'protected' and 'signature' when split fields are used"
+                        .to_string(),
+                ));
+            }
+            (None, None) => sig_entry.detached_jws.clone(),
+        };
+
+        match verify_detached_jws_with_typ(
+            &candidate_jws,
+            &unsigned,
+            expected_vk_bytes,
+            JwsArtifactTyp::A2aAgentCard,
+        ) {
+            Ok(hdr) => {
+                if hdr.kid != sig_entry.signer_kid {
+                    return Err(WebMcpGateError::A2aProtocolError(format!(
+                        "AgentCardSignature JWS header kid '{}' != signerKid '{}'",
+                        hdr.kid, sig_entry.signer_kid
+                    )));
+                }
+                return Ok(hdr);
+            }
+            Err(e) => {
+                last_err = Some(WebMcpGateError::A2aProtocolError(format!(
+                    "AgentCardSignature verification failed: {e}"
+                )));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        WebMcpGateError::A2aProtocolError("AgentCardSignature verification failed".to_string())
+    }))
 }
 
 /// Validates that `url` is a strict external `https://` URL free of control characters, userinfo,
@@ -936,6 +1089,7 @@ pub fn build_seller_sales_agent_card(
         default_input_modes: default_modes.clone(),
         default_output_modes: default_modes,
         skills,
+        signatures: Vec::new(),
     }
 }
 
@@ -1304,26 +1458,187 @@ pub struct TaskStateTransition {
     pub reason: Option<String>,
 }
 
-/// Google A2A v1.0 stateful task object managed by [`A2aTaskStore`].
+/// Cryptographically pinned mid-chain workflow step failure taint ("Pizza Coupon Guard", `RT-21`).
+///
+/// Any non-empty failure taint recorded on an [`A2aTask`] or `context_id` permanently forbids
+/// autonomous Human-Not-Present (`HNP`) checkout settlement until a human countersigns a
+/// [`HitlApprovalTicket`] explicitly acknowledging every `failure_hash_sha256`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MidChainFailureTaint {
+    #[serde(alias = "failed_step")]
+    pub failed_step: String,
+    #[serde(alias = "failure_hash_sha256")]
+    pub failure_hash_sha256: String,
+}
+
+impl MidChainFailureTaint {
+    /// Constructs a validated [`MidChainFailureTaint`] with an explicit 64-hex SHA-256 failure digest.
+    pub fn new(
+        failed_step: impl Into<String>,
+        failure_hash_sha256: impl Into<String>,
+    ) -> Result<Self, WebMcpGateError> {
+        let taint = Self {
+            failed_step: failed_step.into(),
+            failure_hash_sha256: failure_hash_sha256.into(),
+        };
+        taint.validate()?;
+        Ok(taint)
+    }
+
+    /// Computes a canonical RFC 8785 JCS SHA-256 failure digest over `(failed_step, failure_detail)`
+    /// and seals a validated [`MidChainFailureTaint`] (`RT-21`).
+    pub fn seal(
+        failed_step: impl Into<String>,
+        failure_detail: &Value,
+    ) -> Result<Self, WebMcpGateError> {
+        let step_str = failed_step.into();
+        let trimmed = step_str.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "MidChainFailureTaint 'failed_step' must be 1..=256 non-control characters"
+                    .to_string(),
+            ));
+        }
+        let digest = jcs_sha256_hex(&json!({
+            "failedStep": trimmed,
+            "detail": failure_detail,
+        }))?;
+        Ok(Self {
+            failed_step: trimmed.to_string(),
+            failure_hash_sha256: digest,
+        })
+    }
+
+    /// Validates `failed_step` syntax and canonical 64-lowercase-hex `failure_hash_sha256`.
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        let trimmed = self.failed_step.trim();
+        if trimmed.is_empty()
+            || trimmed != self.failed_step
+            || trimmed.len() > 256
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "MidChainFailureTaint 'failed_step' must be 1..=256 trimmed non-control characters"
+                    .to_string(),
+            ));
+        }
+        let _ = CanonicalHex64::parse(&self.failure_hash_sha256).map_err(|e| {
+            WebMcpGateError::A2aProtocolError(format!(
+                "MidChainFailureTaint invalid failure_hash_sha256: {e}"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+/// Google A2A v1.0 stateful task object managed by [`A2aTaskStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A2aTask {
     pub id: String,
-    #[serde(alias = "context_id")]
     pub context_id: String,
     pub status: TaskStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<A2aArtifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<A2aMessage>,
-    #[serde(
-        default,
-        alias = "state_transitions",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub state_transitions: Vec<TaskStateTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Tenant company bound at task creation / initial authentication (`RT-16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_company_id: Option<CompanyId>,
+    /// Caller principal bound at task creation / initial authentication (`RT-16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_caller_id: Option<PrincipalId>,
+    /// Monotonic `UCP-E-000006` session security lock (`RT-17`).
+    #[serde(default)]
+    pub security_locked: bool,
+    /// Tracks whether AP2/UCP mandate mode has been activated on this task (`RT-17`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ap2_mandate_active: bool,
+    /// Unacknowledged mid-chain workflow failure taints ("Pizza Coupon Guard", `RT-21`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mid_chain_failure_taints: Vec<MidChainFailureTaint>,
+}
+
+impl<'de> Deserialize<'de> for A2aTask {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawA2aTask {
+            id: String,
+            #[serde(alias = "context_id")]
+            context_id: String,
+            status: TaskStatus,
+            #[serde(default)]
+            artifacts: Vec<A2aArtifact>,
+            #[serde(default)]
+            history: Vec<A2aMessage>,
+            #[serde(default, alias = "state_transitions")]
+            state_transitions: Vec<TaskStateTransition>,
+            #[serde(default)]
+            metadata: Option<Value>,
+            #[serde(default, alias = "owner_company_id")]
+            owner_company_id: Option<CompanyId>,
+            #[serde(default, alias = "owner_caller_id")]
+            owner_caller_id: Option<PrincipalId>,
+            #[serde(default, alias = "security_locked")]
+            security_locked: bool,
+            #[serde(default, alias = "ap2_mandate_active")]
+            ap2_mandate_active: bool,
+            #[serde(default, alias = "mid_chain_failure_taints")]
+            mid_chain_failure_taints: Vec<MidChainFailureTaint>,
+        }
+
+        let raw = RawA2aTask::deserialize(deserializer)?;
+        if raw.id.trim().is_empty() || raw.context_id.trim().is_empty() {
+            return Err(D::Error::custom(
+                "A2aTask 'id' and 'contextId' must be non-empty",
+            ));
+        }
+        if raw.owner_company_id.is_some() != raw.owner_caller_id.is_some() {
+            return Err(D::Error::custom(
+                "invalid A2aTask snapshot: ownerCompanyId and ownerCallerId must both be present or both absent (RT-16)",
+            ));
+        }
+        let has_ap2_artifact = raw.artifacts.iter().any(|art| {
+            art.extensions
+                .iter()
+                .any(|u| is_ap2_mandate_extension_uri(u))
+        });
+        if (raw.ap2_mandate_active || has_ap2_artifact) && !raw.security_locked {
+            return Err(D::Error::custom(
+                "invalid A2aTask snapshot: ap2MandateActive requires securityLocked=true (UCP-E-000006, RT-17)",
+            ));
+        }
+        if raw.history.len() > MAX_A2A_TASK_HISTORY {
+            return Err(D::Error::custom(format!(
+                "A2aTask history length {} exceeds limit {MAX_A2A_TASK_HISTORY}",
+                raw.history.len()
+            )));
+        }
+        for taint in &raw.mid_chain_failure_taints {
+            taint.validate().map_err(D::Error::custom)?;
+        }
+
+        Ok(Self {
+            id: raw.id,
+            context_id: raw.context_id,
+            status: raw.status,
+            artifacts: raw.artifacts,
+            history: raw.history,
+            state_transitions: raw.state_transitions,
+            metadata: raw.metadata,
+            owner_company_id: raw.owner_company_id,
+            owner_caller_id: raw.owner_caller_id,
+            security_locked: raw.security_locked,
+            ap2_mandate_active: raw.ap2_mandate_active || has_ap2_artifact,
+            mid_chain_failure_taints: raw.mid_chain_failure_taints,
+        })
+    }
 }
 
 impl A2aTask {
@@ -1342,7 +1657,90 @@ impl A2aTask {
             history: Vec::new(),
             state_transitions: Vec::new(),
             metadata: None,
+            owner_company_id: None,
+            owner_caller_id: None,
+            security_locked: false,
+            ap2_mandate_active: false,
+            mid_chain_failure_taints: Vec::new(),
         }
+    }
+
+    /// Creates a new task initialized in [`TaskState::Submitted`] and immediately bound to an
+    /// authenticated tenant `(company_id, caller_id)` (`RT-16`).
+    #[must_use]
+    pub fn new_submitted_for_owner(
+        id: impl Into<String>,
+        context_id: impl Into<String>,
+        company_id: CompanyId,
+        caller_id: PrincipalId,
+    ) -> Self {
+        let mut task = Self::new_submitted(id, context_id);
+        task.owner_company_id = Some(company_id);
+        task.owner_caller_id = Some(caller_id);
+        task
+    }
+
+    /// Binds `(company_id, caller_id)` onto an unowned task, rejecting cross-tenant rebinding
+    /// fail-closed (`RT-16`).
+    pub fn bind_owner(
+        &mut self,
+        company_id: CompanyId,
+        caller_id: PrincipalId,
+    ) -> Result<(), WebMcpGateError> {
+        match (&self.owner_company_id, &self.owner_caller_id) {
+            (Some(existing_co), Some(existing_id)) => {
+                if existing_co != &company_id || existing_id != &caller_id {
+                    return Err(WebMcpGateError::A2aProtocolError(format!(
+                        "A2aTask '{}' owner cannot be rebound across tenants/callers (RT-16)",
+                        self.id
+                    )));
+                }
+                Ok(())
+            }
+            (None, None) => {
+                self.owner_company_id = Some(company_id);
+                self.owner_caller_id = Some(caller_id);
+                Ok(())
+            }
+            _ => Err(WebMcpGateError::A2aProtocolError(
+                "corrupted partial A2aTask owner state".to_string(),
+            )),
+        }
+    }
+
+    /// Monotonically latches `security_locked = true` (and `ap2_mandate_active` when `ap2_active`
+    /// is `true`) (`UCP-E-000006`, `RT-17`).
+    pub fn latch_security_lock(&mut self, ap2_active: bool) {
+        self.security_locked = true;
+        if ap2_active {
+            self.ap2_mandate_active = true;
+        }
+    }
+
+    /// Appends a validated [`MidChainFailureTaint`] onto this task, deduplicating by
+    /// `failure_hash_sha256` ("Pizza Coupon Guard", `RT-21`).
+    pub fn record_mid_chain_failure(
+        &mut self,
+        taint: MidChainFailureTaint,
+    ) -> Result<(), WebMcpGateError> {
+        taint.validate()?;
+        if !self
+            .mid_chain_failure_taints
+            .iter()
+            .any(|t| t.failure_hash_sha256 == taint.failure_hash_sha256)
+        {
+            self.mid_chain_failure_taints.push(taint);
+        }
+        Ok(())
+    }
+
+    /// Returns all deduplicated unacknowledged 64-hex failure digests on this task (`RT-21`).
+    #[must_use]
+    pub fn unacknowledged_failure_hashes(&self) -> Vec<String> {
+        self.mid_chain_failure_taints
+            .iter()
+            .map(|t| t.failure_hash_sha256.clone())
+            .collect()
     }
 
     /// Transitions the task to `next_state`, rejecting illegal or post-terminal transitions
@@ -1425,6 +1823,60 @@ pub struct A2aExecutionContext<'a> {
     pub now_unix: u64,
 }
 
+impl A2aExecutionContext<'_> {
+    /// Verifies an RFC 9449 Ed25519 DPoP proof (`typ = "dpop+jwt"`) against the registered
+    /// `(company_id, caller_id, signer_kid)` Buyer key record and this context's [`AgentCard`]
+    /// endpoint URL (`htu`), enforcing bounded `jti` anti-replay in `store` and binding `self.caller`
+    /// to [`VerifiedA2aAuthProof::DpopBoundJwt`] (`SOTA-09`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate_dpop_caller(
+        &mut self,
+        store: &mut A2aTaskStore,
+        caller_id_str: &str,
+        company_id_str: &str,
+        signer_kid: &str,
+        dpop_jws: &str,
+        access_token: Option<&str>,
+        http_method: &str,
+    ) -> Result<AuthenticatedCaller, WebMcpGateError> {
+        let endpoint_url = self
+            .agent_card
+            .effective_interfaces()
+            .first()
+            .map(|i| i.url.clone())
+            .unwrap_or_else(|| "https://seller.example.com/a2a/v1/rpc".to_string());
+        let caller_id = PrincipalId::parse(caller_id_str)?;
+        let company_id = CompanyId::parse(company_id_str)?;
+        let key_rec =
+            self.sales_policy
+                .resolve_bound_buyer_key(signer_kid, &company_id, &caller_id)?;
+        let expected_jkt =
+            crate::attestation::compute_ed25519_jwk_thumbprint_rfc7638(&key_rec.verifying_key)?;
+        let verified_dpop = verify_dpop_proof(
+            dpop_jws,
+            http_method,
+            &endpoint_url,
+            access_token,
+            Some(&expected_jkt),
+            self.now_unix,
+            300,
+            &mut store.dpop_jti_cache,
+        )?;
+        let auth_caller = AuthenticatedCaller {
+            caller_id,
+            company_id,
+            auth_proof: VerifiedA2aAuthProof::DpopBoundJwt {
+                sub: caller_id_str.to_string(),
+                aud: endpoint_url,
+                jti: verified_dpop.claims.jti,
+                cnf_jkt: verified_dpop.jkt,
+            },
+        };
+        self.caller = Some(auth_caller.clone());
+        Ok(auth_caller)
+    }
+}
+
 fn mint_csprng_hex128(prefix: &str, fallback_seq: u64) -> String {
     let mut buf = [0_u8; 16];
     if getrandom::getrandom(&mut buf).is_ok() {
@@ -1442,13 +1894,14 @@ fn mint_csprng_hex128(prefix: &str, fallback_seq: u64) -> String {
 }
 
 /// Deterministic bounded in-memory task store backing [`handle_a2a_jsonrpc_with_context`] and
-/// [`handle_a2a_jsonrpc`] (`RT-01`, `RT-16`, `RT-17`, `RT-35`).
+/// [`handle_a2a_jsonrpc`] (`RT-01`, `RT-16`, `RT-17`, `RT-21`, `RT-35`).
 #[derive(Debug, Clone)]
 pub struct A2aTaskStore {
     tasks: BTreeMap<String, A2aTask>,
     task_owners: BTreeMap<String, (CompanyId, PrincipalId)>,
     task_security_locks: BTreeMap<String, bool>,
     context_security_locks: BoundedLruMap<String, bool>,
+    context_failure_taints: BoundedLruMap<String, Vec<MidChainFailureTaint>>,
     issued_x402_challenges: BoundedLruMap<String, X402Challenge>,
     dpop_jti_cache: BoundedLruMap<String, u64>,
     next_seq: u64,
@@ -1470,6 +1923,7 @@ impl A2aTaskStore {
             task_owners: BTreeMap::new(),
             task_security_locks: BTreeMap::new(),
             context_security_locks: BoundedLruMap::new(MAX_A2A_CONTEXT_LOCKS, A2A_STATE_TTL_SECS),
+            context_failure_taints: BoundedLruMap::new(MAX_A2A_CONTEXT_LOCKS, A2A_STATE_TTL_SECS),
             issued_x402_challenges: BoundedLruMap::new(MAX_A2A_X402_CHALLENGES, A2A_STATE_TTL_SECS),
             dpop_jti_cache: BoundedLruMap::new(MAX_A2A_DPOP_JTIS, A2A_STATE_TTL_SECS),
             next_seq: 0,
@@ -1478,7 +1932,8 @@ impl A2aTaskStore {
     }
 
     /// Configures whether all incoming `message/send` requests must present a verified auth proof
-    /// (otherwise pausing in [`TaskState::AuthRequired`]).
+    /// (otherwise pausing in [`TaskState::AuthRequired`]) and blocks unauthenticated `tasks/get`
+    /// and `tasks/cancel` calls fail-closed (`RT-16`).
     #[must_use]
     pub fn with_require_auth(mut self, require_auth: bool) -> Self {
         self.require_bearer_or_x402_auth = require_auth;
@@ -1508,6 +1963,117 @@ impl A2aTaskStore {
         self.tasks.get_mut(task_id)
     }
 
+    /// Returns `true` when `context_id` has been monotonically latched into `UCP-E-000006`
+    /// `security_locked` mode (`RT-17`).
+    #[must_use]
+    pub fn is_context_security_locked(&self, context_id: &str, now_unix: u64) -> bool {
+        let key = context_id.to_string();
+        self.context_security_locks.contains_key_at(&key, now_unix)
+            || self
+                .tasks
+                .values()
+                .any(|t| t.context_id == context_id && (t.security_locked || t.ap2_mandate_active))
+    }
+
+    /// Records a validated [`MidChainFailureTaint`] against `context_id` (and optional `task_id`),
+    /// forbidding autonomous HNP checkout until acknowledged by a human HITL ticket (`RT-21`).
+    pub fn record_context_mid_chain_failure(
+        &mut self,
+        context_id: &str,
+        task_id: Option<&str>,
+        taint: MidChainFailureTaint,
+        now_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        taint.validate()?;
+        let ctx_key = context_id.to_string();
+        let mut taints = self
+            .context_failure_taints
+            .get_at(&ctx_key, now_unix)
+            .cloned()
+            .unwrap_or_default();
+        if !taints
+            .iter()
+            .any(|t| t.failure_hash_sha256 == taint.failure_hash_sha256)
+        {
+            taints.push(taint.clone());
+        }
+        self.context_failure_taints
+            .insert(ctx_key, taints, now_unix);
+        if let Some(tid) = task_id
+            && let Some(task) = self.tasks.get_mut(tid)
+        {
+            task.record_mid_chain_failure(taint)?;
+        }
+        Ok(())
+    }
+
+    /// Collects all deduplicated unacknowledged mid-chain failure SHA-256 digests across
+    /// `context_id` and `task_id` (`RT-21`).
+    #[must_use]
+    pub fn context_unacknowledged_failure_hashes(
+        &mut self,
+        context_id: &str,
+        task_id: Option<&str>,
+        now_unix: u64,
+    ) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let ctx_key = context_id.to_string();
+        if let Some(list) = self.context_failure_taints.get_at(&ctx_key, now_unix) {
+            for t in list {
+                if seen.insert(t.failure_hash_sha256.clone()) {
+                    out.push(t.failure_hash_sha256.clone());
+                }
+            }
+        }
+        if let Some(tid) = task_id
+            && let Some(task) = self.tasks.get(tid)
+        {
+            for t in &task.mid_chain_failure_taints {
+                if seen.insert(t.failure_hash_sha256.clone()) {
+                    out.push(t.failure_hash_sha256.clone());
+                }
+            }
+        }
+        for task in self.tasks.values().filter(|t| t.context_id == context_id) {
+            for t in &task.mid_chain_failure_taints {
+                if seen.insert(t.failure_hash_sha256.clone()) {
+                    out.push(t.failure_hash_sha256.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn clear_acknowledged_context_failures(
+        &mut self,
+        context_id: &str,
+        acknowledged_hashes: &[String],
+        now_unix: u64,
+    ) {
+        if acknowledged_hashes.is_empty() {
+            return;
+        }
+        let ack_set: BTreeSet<&str> = acknowledged_hashes.iter().map(String::as_str).collect();
+        let ctx_key = context_id.to_string();
+        if let Some(existing) = self
+            .context_failure_taints
+            .get_at(&ctx_key, now_unix)
+            .cloned()
+        {
+            let remaining: Vec<MidChainFailureTaint> = existing
+                .into_iter()
+                .filter(|t| !ack_set.contains(t.failure_hash_sha256.as_str()))
+                .collect();
+            if remaining.is_empty() {
+                self.context_failure_taints.remove(&ctx_key);
+            } else {
+                self.context_failure_taints
+                    .insert(ctx_key, remaining, now_unix);
+            }
+        }
+    }
+
     /// Returns the most recently issued `x402` challenge for `task_id`, when active.
     #[must_use]
     pub fn get_issued_x402_challenge(
@@ -1519,13 +2085,38 @@ impl A2aTaskStore {
         self.issued_x402_challenges.get_at(&key, now_unix).cloned()
     }
 
-    /// Inserts a pre-constructed [`A2aTask`], enforcing bounded capacity and rejecting duplicate IDs.
+    /// Inserts a pre-constructed [`A2aTask`], enforcing bounded capacity, snapshot security-lock
+    /// invariants (`RT-17`), owner pairing (`RT-16`), and rejecting duplicate IDs.
     pub fn insert_task(&mut self, task: A2aTask) -> Result<(), WebMcpGateError> {
+        self.insert_task_at(task, 0)
+    }
+
+    fn insert_task_at(&mut self, task: A2aTask, now_unix: u64) -> Result<(), WebMcpGateError> {
         if self.tasks.contains_key(&task.id) {
             return Err(WebMcpGateError::A2aProtocolError(format!(
                 "duplicate A2A task id '{}'",
                 task.id
             )));
+        }
+        if task.owner_company_id.is_some() != task.owner_caller_id.is_some() {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aTask must bind both owner_company_id and owner_caller_id together (RT-16)"
+                    .to_string(),
+            ));
+        }
+        let has_ap2_artifact = task.artifacts.iter().any(|art| {
+            art.extensions
+                .iter()
+                .any(|u| is_ap2_mandate_extension_uri(u))
+        });
+        if (task.ap2_mandate_active || has_ap2_artifact) && !task.security_locked {
+            return Err(WebMcpGateError::A2aProtocolError(
+                "A2aTask with ap2_mandate_active requires security_locked=true (UCP-E-000006, RT-17)"
+                    .to_string(),
+            ));
+        }
+        for taint in &task.mid_chain_failure_taints {
+            taint.validate()?;
         }
         if self.tasks.len() >= MAX_A2A_STORE_TASKS {
             // Evict oldest terminal task if possible; otherwise reject fail-closed (`RT-35`).
@@ -1543,6 +2134,31 @@ impl A2aTaskStore {
                     container: "A2aTaskStore".to_string(),
                     limit: MAX_A2A_STORE_TASKS,
                 });
+            }
+        }
+        if let (Some(co), Some(caller)) = (&task.owner_company_id, &task.owner_caller_id) {
+            self.task_owners
+                .insert(task.id.clone(), (co.clone(), caller.clone()));
+        }
+        if task.security_locked {
+            self.task_security_locks.insert(task.id.clone(), true);
+            if now_unix > 0
+                || !self
+                    .context_security_locks
+                    .contains_key_at(&task.context_id, 0)
+            {
+                self.context_security_locks
+                    .insert(task.context_id.clone(), true, now_unix);
+            }
+        }
+        if !task.mid_chain_failure_taints.is_empty() && now_unix > 0 {
+            for t in &task.mid_chain_failure_taints {
+                let _ = self.record_context_mid_chain_failure(
+                    &task.context_id,
+                    None,
+                    t.clone(),
+                    now_unix,
+                );
             }
         }
         self.tasks.insert(task.id.clone(), task);
@@ -1564,29 +2180,54 @@ impl A2aTaskStore {
         Ok(task)
     }
 
-    fn verify_task_access(&self, task_id: &str, caller: Option<&AuthenticatedCaller>) -> bool {
-        let Some(task_owner) = self.task_owners.get(task_id) else {
-            return true;
-        };
-        let Some(auth) = caller else {
+    fn verify_task_access(
+        &self,
+        task_id: &str,
+        caller: Option<&AuthenticatedCaller>,
+        allow_unowned_auth_resume: bool,
+    ) -> bool {
+        let Some(task) = self.tasks.get(task_id) else {
             return false;
         };
-        auth.company_id == task_owner.0 && auth.caller_id == task_owner.1
+        let resolved_owner: Option<(&CompanyId, &PrincipalId)> =
+            match (&task.owner_company_id, &task.owner_caller_id) {
+                (Some(co), Some(id)) => Some((co, id)),
+                _ => self.task_owners.get(task_id).map(|(co, id)| (co, id)),
+            };
+        if let Some((owner_co, owner_id)) = resolved_owner {
+            let Some(auth) = caller else {
+                return false;
+            };
+            return &auth.company_id == owner_co && &auth.caller_id == owner_id;
+        }
+        if allow_unowned_auth_resume && task.status.state == TaskState::AuthRequired {
+            return true;
+        }
+        if caller.is_some() {
+            // An authenticated tenant caller must never read, mutate, or claim unowned tasks (`RT-16`).
+            return false;
+        }
+        !self.require_bearer_or_x402_auth
     }
 
     fn is_security_locked(&self, context_id: &str, task_id: Option<&str>, now_unix: u64) -> bool {
-        let key = context_id.to_string();
-        let ctx_locked = self.context_security_locks.contains_key_at(&key, now_unix);
-        let task_locked = task_id
+        let ctx_locked = self.is_context_security_locked(context_id, now_unix);
+        let task_map_locked = task_id
             .and_then(|id| self.task_security_locks.get(id).copied())
             .unwrap_or(false);
-        ctx_locked || task_locked
+        let task_field_locked = task_id
+            .and_then(|id| self.tasks.get(id))
+            .is_some_and(|t| t.security_locked || t.ap2_mandate_active);
+        ctx_locked || task_map_locked || task_field_locked
     }
 
     fn latch_security_lock(&mut self, context_id: &str, task_id: &str, now_unix: u64) {
         self.context_security_locks
             .insert(context_id.to_string(), true, now_unix);
         self.task_security_locks.insert(task_id.to_string(), true);
+        if let Some(task) = self.tasks.get_mut(task_id) {
+            task.security_locked = true;
+        }
     }
 
     fn allocate_ids(&mut self, preferred_context_id: Option<&str>) -> (String, String) {
@@ -1824,20 +2465,85 @@ fn issue_and_store_x402_challenge(
     challenge
 }
 
-fn verify_inline_or_context_caller_auth(
+fn try_resolve_inline_dpop_caller(
     store: &mut A2aTaskStore,
     ctx: &mut A2aExecutionContext<'_>,
-    task: &A2aTask,
     directives: &Value,
-    needs_x402: bool,
 ) -> Result<Option<AuthenticatedCaller>, WebMcpGateError> {
+    let Some(dpop_jws) = str_field(directives, &["dpopProof", "dpop_proof"]) else {
+        return Ok(None);
+    };
+    let caller_id_str = str_field(directives, &["callerId", "caller_id"]).ok_or_else(|| {
+        WebMcpGateError::DpopVerificationFailed(
+            "inline DPoP authentication requires 'callerId'".to_string(),
+        )
+    })?;
+    let company_id_str = str_field(
+        directives,
+        &[
+            "companyId",
+            "company_id",
+            "callerCompanyId",
+            "caller_company_id",
+        ],
+    )
+    .ok_or_else(|| {
+        WebMcpGateError::DpopVerificationFailed(
+            "inline DPoP authentication requires 'companyId'".to_string(),
+        )
+    })?;
+    let signer_kid = str_field(directives, &["callerKid", "caller_kid"]).ok_or_else(|| {
+        WebMcpGateError::DpopVerificationFailed(
+            "inline DPoP authentication requires 'callerKid'".to_string(),
+        )
+    })?;
     let endpoint_url = ctx
         .agent_card
         .effective_interfaces()
         .first()
         .map(|i| i.url.clone())
         .unwrap_or_else(|| "https://seller.example.com/a2a/v1/rpc".to_string());
+    let caller_id = PrincipalId::parse(caller_id_str)?;
+    let company_id = CompanyId::parse(company_id_str)?;
+    let key_rec = ctx
+        .sales_policy
+        .resolve_bound_buyer_key(signer_kid, &company_id, &caller_id)?;
+    let expected_jkt =
+        crate::attestation::compute_ed25519_jwk_thumbprint_rfc7638(&key_rec.verifying_key)?;
+    let access_tok = str_field(
+        directives,
+        &["authToken", "auth_token", "bearerToken", "bearer_token"],
+    );
+    let verified_dpop = verify_dpop_proof(
+        dpop_jws,
+        "POST",
+        &endpoint_url,
+        access_tok,
+        Some(&expected_jkt),
+        ctx.now_unix,
+        300,
+        &mut store.dpop_jti_cache,
+    )?;
+    Ok(Some(AuthenticatedCaller {
+        caller_id,
+        company_id,
+        auth_proof: VerifiedA2aAuthProof::DpopBoundJwt {
+            sub: caller_id_str.to_string(),
+            aud: endpoint_url,
+            jti: verified_dpop.claims.jti,
+            cnf_jkt: verified_dpop.jkt,
+        },
+    }))
+}
 
+fn verify_inline_or_context_caller_auth(
+    store: &mut A2aTaskStore,
+    ctx: &mut A2aExecutionContext<'_>,
+    task: &A2aTask,
+    directives: &Value,
+    needs_x402: bool,
+    pre_verified_dpop: Option<Result<Option<AuthenticatedCaller>, WebMcpGateError>>,
+) -> Result<Option<AuthenticatedCaller>, WebMcpGateError> {
     if needs_x402 {
         if let Some(ref existing_caller) = ctx.caller
             && matches!(
@@ -1932,62 +2638,17 @@ fn verify_inline_or_context_caller_auth(
         return Ok(Some(existing_caller.clone()));
     }
 
-    if let Some(dpop_jws) = str_field(directives, &["dpopProof", "dpop_proof"]) {
-        let caller_id_str = str_field(directives, &["callerId", "caller_id"]).ok_or_else(|| {
-            WebMcpGateError::DpopVerificationFailed(
-                "inline DPoP authentication requires 'callerId'".to_string(),
-            )
-        })?;
-        let company_id_str = str_field(
-            directives,
-            &[
-                "companyId",
-                "company_id",
-                "callerCompanyId",
-                "caller_company_id",
-            ],
-        )
-        .ok_or_else(|| {
-            WebMcpGateError::DpopVerificationFailed(
-                "inline DPoP authentication requires 'companyId'".to_string(),
-            )
-        })?;
-        let signer_kid = str_field(directives, &["callerKid", "caller_kid"]).ok_or_else(|| {
-            WebMcpGateError::DpopVerificationFailed(
-                "inline DPoP authentication requires 'callerKid'".to_string(),
-            )
-        })?;
-        let caller_id = PrincipalId::parse(caller_id_str)?;
-        let company_id = CompanyId::parse(company_id_str)?;
-        let key_rec =
-            ctx.sales_policy
-                .resolve_bound_buyer_key(signer_kid, &company_id, &caller_id)?;
-        let expected_jkt =
-            crate::attestation::compute_ed25519_jwk_thumbprint_rfc7638(&key_rec.verifying_key)?;
-        let access_tok = str_field(
-            directives,
-            &["authToken", "auth_token", "bearerToken", "bearer_token"],
-        );
-        let verified_dpop = verify_dpop_proof(
-            dpop_jws,
-            "POST",
-            &endpoint_url,
-            access_tok,
-            Some(&expected_jkt),
-            ctx.now_unix,
-            300,
-            &mut store.dpop_jti_cache,
-        )?;
-        return Ok(Some(AuthenticatedCaller {
-            caller_id,
-            company_id,
-            auth_proof: VerifiedA2aAuthProof::DpopBoundJwt {
-                sub: caller_id_str.to_string(),
-                aud: endpoint_url,
-                jti: verified_dpop.claims.jti,
-                cnf_jkt: verified_dpop.jkt,
-            },
-        }));
+    match pre_verified_dpop {
+        Some(res) => {
+            if let Some(caller) = res? {
+                return Ok(Some(caller));
+            }
+        }
+        None => {
+            if let Some(caller) = try_resolve_inline_dpop_caller(store, ctx, directives)? {
+                return Ok(Some(caller));
+            }
+        }
     }
 
     if has_any_present_key(
@@ -2011,6 +2672,62 @@ fn verify_inline_or_context_caller_auth(
     Ok(None)
 }
 
+fn ingest_directive_mid_chain_failures(
+    store: &mut A2aTaskStore,
+    task: &mut A2aTask,
+    directives: &Value,
+    now_unix: u64,
+) -> Result<(), WebMcpGateError> {
+    if let Some(single_val) = directives
+        .get("midChainFailureTaint")
+        .or_else(|| directives.get("mid_chain_failure_taint"))
+        .filter(|v| !v.is_null())
+    {
+        let taint: MidChainFailureTaint =
+            serde_json::from_value(single_val.clone()).map_err(|e| {
+                WebMcpGateError::A2aProtocolError(format!("invalid midChainFailureTaint: {e}"))
+            })?;
+        task.record_mid_chain_failure(taint.clone())?;
+        store.record_context_mid_chain_failure(&task.context_id, None, taint, now_unix)?;
+    }
+
+    if let Some(list_val) = directives
+        .get("midChainFailureTaints")
+        .or_else(|| directives.get("mid_chain_failure_taints"))
+        .filter(|v| !v.is_null())
+    {
+        let list: Vec<MidChainFailureTaint> =
+            serde_json::from_value(list_val.clone()).map_err(|e| {
+                WebMcpGateError::A2aProtocolError(format!("invalid midChainFailureTaints: {e}"))
+            })?;
+        for taint in list {
+            task.record_mid_chain_failure(taint.clone())?;
+            store.record_context_mid_chain_failure(&task.context_id, None, taint, now_unix)?;
+        }
+    }
+
+    if let Some(raw_hashes_val) = directives
+        .get("unacknowledgedFailureHashes")
+        .or_else(|| directives.get("unacknowledged_failure_hashes"))
+        .filter(|v| !v.is_null())
+    {
+        let raw_hashes: Vec<String> =
+            serde_json::from_value(raw_hashes_val.clone()).map_err(|e| {
+                WebMcpGateError::A2aProtocolError(format!(
+                    "invalid unacknowledgedFailureHashes: {e}"
+                ))
+            })?;
+        for h in raw_hashes {
+            let taint = MidChainFailureTaint::new("mid_chain_workflow_step", h)?;
+            task.record_mid_chain_failure(taint.clone())?;
+            store.record_context_mid_chain_failure(&task.context_id, None, taint, now_unix)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_working_step_with_context(
     store: &mut A2aTaskStore,
     ctx: &mut A2aExecutionContext<'_>,
@@ -2019,6 +2736,7 @@ fn apply_working_step_with_context(
     separated: &SeparatedMessagePayload,
     was_resuming_input_required: bool,
     was_resuming_auth_required: bool,
+    pre_verified_dpop: Option<Result<Option<AuthenticatedCaller>, WebMcpGateError>>,
 ) -> Result<(), WebMcpGateError> {
     if separated.control_override_conflict {
         return task.transition_to(
@@ -2099,23 +2817,37 @@ fn apply_working_step_with_context(
         || was_resuming_auth_required
         || bool_field(directives, &["requireAuth", "require_auth", "authRequired"]) == Some(true);
 
-    let verified_caller =
-        match verify_inline_or_context_caller_auth(store, ctx, task, directives, needs_x402) {
-            Ok(c) => c,
-            Err(err) => {
-                return task.transition_to(
-                    TaskState::Rejected,
-                    None,
-                    Some(format!("authentication proof verification failed: {err}")),
-                );
-            }
-        };
+    let verified_caller = match verify_inline_or_context_caller_auth(
+        store,
+        ctx,
+        task,
+        directives,
+        needs_x402,
+        pre_verified_dpop,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return task.transition_to(
+                TaskState::Rejected,
+                None,
+                Some(format!("authentication proof verification failed: {err}")),
+            );
+        }
+    };
 
     if let Some(ref c) = verified_caller {
+        if let Err(owner_err) = task.bind_owner(c.company_id.clone(), c.caller_id.clone()) {
+            return task.transition_to(TaskState::Rejected, None, Some(owner_err.to_string()));
+        }
         store
             .task_owners
-            .entry(task.id.clone())
-            .or_insert_with(|| (c.company_id.clone(), c.caller_id.clone()));
+            .insert(task.id.clone(), (c.company_id.clone(), c.caller_id.clone()));
+    }
+
+    if let Err(taint_err) =
+        ingest_directive_mid_chain_failures(store, task, directives, ctx.now_unix)
+    {
+        return task.transition_to(TaskState::Rejected, None, Some(taint_err.to_string()));
     }
 
     if needs_auth && verified_caller.is_none() {
@@ -2171,10 +2903,13 @@ fn apply_working_step_with_context(
         );
     }
 
-    // 3. Consequential AP2 Mandate + HITL Approval Gate (`RT-01`, `RT-02`)
-    let prior_locked = store.is_security_locked(&task.context_id, Some(&task.id), ctx.now_unix);
+    // 3. Consequential AP2 Mandate + HITL Approval Gate (`RT-01`, `RT-02`, `RT-17`)
+    let prior_locked = store.is_security_locked(&task.context_id, Some(&task.id), ctx.now_unix)
+        || task.security_locked
+        || task.ap2_mandate_active;
     let effective_security_locked = prior_locked || negotiated.security_locked;
     if effective_security_locked {
+        task.latch_security_lock(negotiated.ap2_mandate_active || task.ap2_mandate_active);
         store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
     }
 
@@ -2221,6 +2956,8 @@ fn apply_working_step_with_context(
                 action_name,
                 "Signed AP2 Intent/Cart/Payment mandates and Trusted-Surface HitlApprovalTicket required",
             );
+            task.latch_security_lock(true);
+            store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
             task.artifacts.push(challenge_art);
             return task.transition_to(
                 TaskState::InputRequired,
@@ -2304,7 +3041,59 @@ fn apply_working_step_with_context(
             .or_else(|| directives.get("extra_arguments"));
         let prev_worm = ctx.worm_log.head_worm_chain_hash();
 
-        let gate_res = verify_ap2_checkout_gate_with_witness(
+        let required_quote_provenance: Option<ProvenanceRecord> = match directives
+            .get("requiredQuoteProvenance")
+            .or_else(|| directives.get("required_quote_provenance"))
+            .or_else(|| directives.get("provenanceQuote"))
+            .or_else(|| directives.get("provenance_quote"))
+            .filter(|v| !v.is_null())
+        {
+            Some(pv) => match serde_json::from_value(pv.clone()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return task.transition_to(
+                        TaskState::Rejected,
+                        None,
+                        Some(format!("invalid requiredQuoteProvenance: {e}")),
+                    );
+                }
+            },
+            None => None,
+        };
+
+        let sd_disclosures: Vec<SdJwtDisclosure> = match directives
+            .get("sdDisclosures")
+            .or_else(|| directives.get("sd_disclosures"))
+            .filter(|v| !v.is_null())
+        {
+            Some(sv) => match serde_json::from_value(sv.clone()) {
+                Ok(d) => d,
+                Err(e) => {
+                    return task.transition_to(
+                        TaskState::Rejected,
+                        None,
+                        Some(format!("invalid sdDisclosures: {e}")),
+                    );
+                }
+            },
+            None => Vec::new(),
+        };
+
+        let mut active_failure_hashes =
+            store.context_unacknowledged_failure_hashes(&task.context_id, None, ctx.now_unix);
+        for th in task.unacknowledged_failure_hashes() {
+            if !active_failure_hashes.contains(&th) {
+                active_failure_hashes.push(th);
+            }
+        }
+
+        let sec_ctx = Ap2CheckoutSecurityContext {
+            unacknowledged_failure_hashes: &active_failure_hashes,
+            required_quote_provenance: required_quote_provenance.as_ref(),
+            sd_disclosures: &sd_disclosures,
+        };
+
+        let gate_res = verify_ap2_checkout_gate_extended(
             &Ap2CheckoutGateInput {
                 caller_id: caller.caller_id.as_str(),
                 caller_company_id: caller.company_id.as_str(),
@@ -2319,6 +3108,7 @@ fn apply_working_step_with_context(
                 now_unix: ctx.now_unix,
                 previous_receipt_hash: prev_worm,
             },
+            &sec_ctx,
             ctx.webmcp_policy,
             ctx.sales_policy,
             ctx.idempotency_ledger,
@@ -2343,6 +3133,8 @@ fn apply_working_step_with_context(
                         ),
                     );
                 }
+                task.latch_security_lock(true);
+                store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
                 task.artifacts.push(challenge_artifact);
                 return task.transition_to(
                     TaskState::InputRequired,
@@ -2373,6 +3165,20 @@ fn apply_working_step_with_context(
                         );
                     }
                 };
+
+                if !active_failure_hashes.is_empty() {
+                    store.clear_acknowledged_context_failures(
+                        &task.context_id,
+                        &active_failure_hashes,
+                        ctx.now_unix,
+                    );
+                    let ack_set: BTreeSet<&str> =
+                        active_failure_hashes.iter().map(String::as_str).collect();
+                    task.mid_chain_failure_taints
+                        .retain(|t| !ack_set.contains(t.failure_hash_sha256.as_str()));
+                }
+                task.latch_security_lock(true);
+                store.latch_security_lock(&task.context_id, &task.id, ctx.now_unix);
 
                 let art_id = format!("{}-result-{}", task.id, task.artifacts.len() + 1);
                 let hitl_verified = settlement_receipt.hitl_ticket_hash_sha256.is_some();
@@ -2654,6 +3460,7 @@ fn apply_working_step_without_context(
             action_name,
             "Explicit HITL approval ticket and AP2 PaymentMandate required for consequential sales action",
         );
+        task.latch_security_lock(true);
         task.artifacts.push(challenge_art);
         return task.transition_to(
             TaskState::InputRequired,
@@ -2746,7 +3553,26 @@ pub fn handle_a2a_jsonrpc_with_context(
             let separated = separate_message_directives(&message, params.get("metadata"));
 
             if let Some(existing_id) = target_task_id {
-                if !store.verify_task_access(&existing_id, ctx.caller.as_ref()) {
+                let needs_x402_resume = bool_field(
+                    &separated.effective,
+                    &["requireX402", "require_x402", "x402Required"],
+                ) == Some(true);
+                let pre_dpop = if ctx.caller.is_none() && !needs_x402_resume {
+                    Some(try_resolve_inline_dpop_caller(
+                        store,
+                        ctx,
+                        &separated.effective,
+                    ))
+                } else {
+                    None
+                };
+                let inline_caller_opt = match &pre_dpop {
+                    Some(Ok(Some(c))) => Some(c),
+                    _ => None,
+                };
+                let effective_caller = ctx.caller.as_ref().or(inline_caller_opt);
+
+                if !store.verify_task_access(&existing_id, effective_caller, true) {
                     return jsonrpc_err(
                         id,
                         A2A_ERR_TASK_NOT_FOUND,
@@ -2833,7 +3659,10 @@ pub fn handle_a2a_jsonrpc_with_context(
                         );
                     }
                 };
-                if negotiated.security_locked {
+                if negotiated.security_locked || previously_locked {
+                    task_owned.latch_security_lock(
+                        negotiated.ap2_mandate_active || task_owned.ap2_mandate_active,
+                    );
                     store.latch_security_lock(&task_ctx_cl, &task_id_cl, ctx.now_unix);
                 }
                 let step_res = apply_working_step_with_context(
@@ -2844,6 +3673,7 @@ pub fn handle_a2a_jsonrpc_with_context(
                     &separated,
                     was_input_required,
                     was_auth_required,
+                    pre_dpop,
                 );
                 let snapshot = task_owned.clone();
                 store.tasks.insert(task_id_cl, task_owned);
@@ -2857,20 +3687,30 @@ pub fn handle_a2a_jsonrpc_with_context(
                 if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
                     return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
                 }
-                if negotiated.security_locked {
+                if negotiated.security_locked || previously_locked {
                     store.latch_security_lock(&context_id, &task_id, ctx.now_unix);
-                }
-                if let Some(ref caller) = ctx.caller {
-                    store.task_owners.insert(
-                        task_id.clone(),
-                        (caller.company_id.clone(), caller.caller_id.clone()),
-                    );
                 }
 
                 message.task_id = Some(task_id.clone());
                 message.context_id = Some(context_id.clone());
 
-                let mut task = A2aTask::new_submitted(task_id, context_id);
+                let mut task = if let Some(ref caller) = ctx.caller {
+                    store.task_owners.insert(
+                        task_id.clone(),
+                        (caller.company_id.clone(), caller.caller_id.clone()),
+                    );
+                    A2aTask::new_submitted_for_owner(
+                        task_id,
+                        context_id,
+                        caller.company_id.clone(),
+                        caller.caller_id.clone(),
+                    )
+                } else {
+                    A2aTask::new_submitted(task_id, context_id)
+                };
+                if negotiated.security_locked || previously_locked {
+                    task.latch_security_lock(negotiated.ap2_mandate_active);
+                }
                 if let Err(e) = append_bounded_history(&mut task, message) {
                     return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
                 }
@@ -2889,11 +3729,12 @@ pub fn handle_a2a_jsonrpc_with_context(
                     &separated,
                     false,
                     false,
+                    None,
                 ) {
                     return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
                 }
                 let snapshot = task.clone();
-                if let Err(e) = store.insert_task(task) {
+                if let Err(e) = store.insert_task_at(task, ctx.now_unix) {
                     return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
                 }
                 jsonrpc_ok(id, &snapshot)
@@ -2912,12 +3753,46 @@ pub fn handle_a2a_jsonrpc_with_context(
                     "tasks/get requires string 'params.id' (or 'params.taskId')",
                 );
             };
-            if !store.verify_task_access(task_id, ctx.caller.as_ref()) {
+            let inline_caller = if ctx.caller.is_none() {
+                match params
+                    .get("metadata")
+                    .map(|m| try_resolve_inline_dpop_caller(store, ctx, m))
+                {
+                    Some(Ok(c)) => c,
+                    Some(Err(_)) => {
+                        return jsonrpc_err(
+                            id,
+                            A2A_ERR_TASK_NOT_FOUND,
+                            &format!("A2A task '{task_id}' not found"),
+                        );
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let effective_caller = ctx.caller.as_ref().or(inline_caller.as_ref());
+            if !store.verify_task_access(task_id, effective_caller, false) {
                 return jsonrpc_err(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
                     &format!("A2A task '{task_id}' not found"),
                 );
+            }
+            let Some(found_ctx_id) = store.get_task(task_id).map(|t| t.context_id.clone()) else {
+                return jsonrpc_err(
+                    id,
+                    A2A_ERR_TASK_NOT_FOUND,
+                    &format!("A2A task '{task_id}' not found"),
+                );
+            };
+            let previously_locked =
+                store.is_security_locked(&found_ctx_id, Some(task_id), ctx.now_unix);
+            if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
+                return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+            }
+            if negotiated.security_locked {
+                store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
             }
             let Some(found) = store.get_task(task_id) else {
                 return jsonrpc_err(
@@ -2954,14 +3829,46 @@ pub fn handle_a2a_jsonrpc_with_context(
                     "tasks/cancel requires string 'params.id' (or 'params.taskId')",
                 );
             };
-            if !store.verify_task_access(task_id, ctx.caller.as_ref())
-                || store.get_task(task_id).is_none()
-            {
+            let inline_caller = if ctx.caller.is_none() {
+                match params
+                    .get("metadata")
+                    .map(|m| try_resolve_inline_dpop_caller(store, ctx, m))
+                {
+                    Some(Ok(c)) => c,
+                    Some(Err(_)) => {
+                        return jsonrpc_err(
+                            id,
+                            A2A_ERR_TASK_NOT_FOUND,
+                            &format!("A2A task '{task_id}' not found"),
+                        );
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let effective_caller = ctx.caller.as_ref().or(inline_caller.as_ref());
+            if !store.verify_task_access(task_id, effective_caller, false) {
                 return jsonrpc_err(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
                     &format!("A2A task '{task_id}' not found"),
                 );
+            }
+            let Some(found_ctx_id) = store.get_task(task_id).map(|t| t.context_id.clone()) else {
+                return jsonrpc_err(
+                    id,
+                    A2A_ERR_TASK_NOT_FOUND,
+                    &format!("A2A task '{task_id}' not found"),
+                );
+            };
+            let previously_locked =
+                store.is_security_locked(&found_ctx_id, Some(task_id), ctx.now_unix);
+            if let Err(e) = negotiated.verify_no_downgrade(previously_locked) {
+                return jsonrpc_err(id, A2A_ERR_ILLEGAL_STATE, &e.to_string());
+            }
+            if negotiated.security_locked {
+                store.latch_security_lock(&found_ctx_id, task_id, ctx.now_unix);
             }
             match store.cancel_task(task_id) {
                 Ok(canceled) => {
@@ -3037,7 +3944,7 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
             let store_requires_auth = store.require_bearer_or_x402_auth;
 
             if let Some(existing_id) = target_task_id {
-                if !store.verify_task_access(&existing_id, None) {
+                if !store.verify_task_access(&existing_id, None, true) {
                     return jsonrpc_err(
                         id,
                         A2A_ERR_TASK_NOT_FOUND,
@@ -3156,7 +4063,7 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                     "tasks/get requires string 'params.id' (or 'params.taskId')",
                 );
             };
-            if !store.verify_task_access(task_id, None) {
+            if !store.verify_task_access(task_id, None, false) {
                 return jsonrpc_err(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
@@ -3199,7 +4106,8 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
                 );
             };
 
-            if !store.verify_task_access(task_id, None) || store.get_task(task_id).is_none() {
+            if !store.verify_task_access(task_id, None, false) || store.get_task(task_id).is_none()
+            {
                 return jsonrpc_err(
                     id,
                     A2A_ERR_TASK_NOT_FOUND,
@@ -3873,7 +4781,7 @@ mod tests {
 
     #[test]
     fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task() {
-        let mut store = A2aTaskStore::new().with_require_auth(true);
+        let mut strict_auth_store = A2aTaskStore::new().with_require_auth(true);
 
         let send_req = json!({
             "jsonrpc": "2.0",
@@ -3897,22 +4805,45 @@ mod tests {
                 }
             }
         });
-        let resp = handle_a2a_jsonrpc(&send_req, &mut store);
-        assert_eq!(resp["result"]["status"]["state"], "auth-required");
-        assert_eq!(resp["result"]["artifacts"][0]["name"], "a2a.auth_challenge");
-        let task_id = resp["result"]["id"].as_str().unwrap_or("").to_string();
+        let strict_resp = handle_a2a_jsonrpc(&send_req, &mut strict_auth_store);
+        assert_eq!(strict_resp["result"]["status"]["state"], "auth-required");
+        assert_eq!(
+            strict_resp["result"]["artifacts"][0]["name"],
+            "a2a.auth_challenge"
+        );
+        let strict_task_id = strict_resp["result"]["id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
 
-        // Canceling a paused (`auth-required`) task transitions cleanly to `canceled`, and subsequent cancel fails closed.
-        let cancel_req = json!({
+        // On an auth-required store (`with_require_auth(true)`), unauthenticated `CancelTask` & `GetTask`
+        // MUST fail closed with uniform `-32001` (`RT-16`)!
+        let strict_cancel_req = json!({
             "jsonrpc": "2.0",
             "id": 11,
             "method": "CancelTask",
+            "params": { "taskId": strict_task_id }
+        });
+        let strict_cancel_resp = handle_a2a_jsonrpc(&strict_cancel_req, &mut strict_auth_store);
+        assert_eq!(strict_cancel_resp["error"]["code"], A2A_ERR_TASK_NOT_FOUND);
+
+        // On a public discovery store where a specific message requested `x402`, canceling the unowned
+        // paused (`auth-required`) task transitions to `canceled`, and subsequent cancel fails closed.
+        let mut public_store = A2aTaskStore::new();
+        let resp = handle_a2a_jsonrpc(&send_req, &mut public_store);
+        assert_eq!(resp["result"]["status"]["state"], "auth-required");
+        let task_id = resp["result"]["id"].as_str().unwrap_or("").to_string();
+
+        let cancel_req = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "CancelTask",
             "params": { "taskId": task_id }
         });
-        let cancel_resp = handle_a2a_jsonrpc(&cancel_req, &mut store);
+        let cancel_resp = handle_a2a_jsonrpc(&cancel_req, &mut public_store);
         assert_eq!(cancel_resp["result"]["status"]["state"], "canceled");
 
-        let second_cancel = handle_a2a_jsonrpc(&cancel_req, &mut store);
+        let second_cancel = handle_a2a_jsonrpc(&cancel_req, &mut public_store);
         assert_eq!(second_cancel["error"]["code"], A2A_ERR_ILLEGAL_STATE);
     }
 
@@ -4073,6 +5004,906 @@ mod tests {
             &mut store,
         );
         assert_eq!(fail_resp["result"]["status"]["state"], "failed");
+        Ok(())
+    }
+
+    #[test]
+    fn rt16_enforces_tenant_principal_ownership_uniform_32001_and_context_id_resume()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x61_u8; 32];
+        let buyer_a = Ed25519Identity::derive_scoped("webmcp-gate.rt16", "buyer-a", &seed);
+        let buyer_a2 = Ed25519Identity::derive_scoped("webmcp-gate.rt16", "buyer-a2", &seed);
+        let buyer_b = Ed25519Identity::derive_scoped("webmcp-gate.rt16", "buyer-b", &seed);
+        let gate_signer = Ed25519Identity::derive_scoped("webmcp-gate.rt16", "gate", &seed);
+
+        let card = build_seller_sales_agent_card(
+            "Acme Seller",
+            "https://seller.example.com",
+            "https://seller.example.com/a2a/v1",
+            false,
+            false,
+            &[],
+        );
+        let webmcp_policy = WebMcpGatePolicy {
+            cdp_endpoint_url: "ws://127.0.0.1:9222/devtools/page/rt16".to_string(),
+            allowed_https_domains: BTreeSet::from(["seller.example.com".to_string()]),
+            read_only_only_mvp: false,
+            enable_ap2_gated_sales: true,
+            ..WebMcpGatePolicy::default()
+        };
+        let mut sales_policy = SalesGatePolicy {
+            enable_ap2_gated_sales: true,
+            ..SalesGatePolicy::default()
+        };
+        let co_acme = CompanyId::parse("tenant_acme_corp")?;
+        let co_globex = CompanyId::parse("tenant_globex_inc")?;
+        let ag_a = PrincipalId::parse("buyer_agent_alpha")?;
+        let ag_a2 = PrincipalId::parse("buyer_agent_beta")?;
+        let ag_b = PrincipalId::parse("globex_buyer_agent")?;
+        sales_policy.bind_buyer_identity(&buyer_a, co_acme.clone(), BTreeSet::from([ag_a.clone()]));
+        sales_policy.bind_buyer_identity(
+            &buyer_a2,
+            co_acme.clone(),
+            BTreeSet::from([ag_a2.clone()]),
+        );
+        sales_policy.bind_buyer_identity(
+            &buyer_b,
+            co_globex.clone(),
+            BTreeSet::from([ag_b.clone()]),
+        );
+
+        let mut idem = IdempotencyLedger::new();
+        let mut x402 = X402ReplayLedger::new();
+        let rep = ReputationLedger::new();
+        let rep_pol = ReputationTrustPolicy::default();
+        let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com/worm");
+        let projected = BTreeMap::new();
+        let mut store = A2aTaskStore::new().with_require_auth(true);
+
+        let caller_a = AuthenticatedCaller {
+            caller_id: ag_a.clone(),
+            company_id: co_acme.clone(),
+            auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+                signer_kid: buyer_a.kid().to_string(),
+            },
+        };
+        let caller_same_co_other_agent = AuthenticatedCaller {
+            caller_id: ag_a2,
+            company_id: co_acme.clone(),
+            auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+                signer_kid: buyer_a2.kid().to_string(),
+            },
+        };
+        let caller_cross_tenant = AuthenticatedCaller {
+            caller_id: ag_b,
+            company_id: co_globex,
+            auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+                signer_kid: buyer_b.kid().to_string(),
+            },
+        };
+
+        // 1. Tenant A creates a paused `input-required` consequential task.
+        let create_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": "m-rt16-1",
+                    "role": "user",
+                    "parts": [{ "kind": "data", "data": { "action": "sales.checkout.complete" } }]
+                }
+            }
+        });
+        let (task_id, context_id) = {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+                caller: Some(caller_a.clone()),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_100,
+            };
+            let r = handle_a2a_jsonrpc_with_context(&create_req, &mut store, &mut ctx);
+            assert_eq!(r["result"]["status"]["state"], "input-required");
+            let tid = r["result"]["id"].as_str().unwrap_or("").to_string();
+            let cid = r["result"]["contextId"].as_str().unwrap_or("").to_string();
+            (tid, cid)
+        };
+
+        // Verify 128-bit CSPRNG hex ID format (`task-<32hex>`, `ctx-<32hex>`) and persisted owner fields.
+        assert_eq!(task_id.len(), 37);
+        assert_eq!(context_id.len(), 36);
+        let stored_task = store
+            .get_task(&task_id)
+            .ok_or_else(|| WebMcpGateError::A2aProtocolError("missing created task".to_string()))?;
+        assert_eq!(stored_task.owner_company_id.as_ref(), Some(&co_acme));
+        assert_eq!(stored_task.owner_caller_id.as_ref(), Some(&ag_a));
+
+        // 2. Cross-tenant caller AND same-tenant-different-agent caller AND unauthenticated caller
+        // MUST all receive uniform `-32001` (`A2A_ERR_TASK_NOT_FOUND`) across `tasks/get`,
+        // `tasks/cancel`, and `message/send` resume (even with a bogus `contextId`, proving no oracle!).
+        for unauthorized in [
+            Some(caller_cross_tenant.clone()),
+            Some(caller_same_co_other_agent),
+            None,
+        ] {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+                caller: unauthorized,
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_110,
+            };
+            let g = handle_a2a_jsonrpc_with_context(
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"id": task_id}}),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(g["error"]["code"], A2A_ERR_TASK_NOT_FOUND);
+
+            let c = handle_a2a_jsonrpc_with_context(
+                &json!({"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": {"id": task_id}}),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(c["error"]["code"], A2A_ERR_TASK_NOT_FOUND);
+
+            let s = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "taskId": task_id,
+                            "contextId": "ctx-probe-guess",
+                            "parts": [{ "text": "hijack" }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(s["error"]["code"], A2A_ERR_TASK_NOT_FOUND);
+        }
+
+        // 3. Authenticated caller probing an unowned task also receives `-32001`.
+        store.insert_task(A2aTask::new_submitted("task-unowned-01", "ctx-unowned-01"))?;
+        {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: None,
+                caller: Some(caller_cross_tenant),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_115,
+            };
+            let probe = handle_a2a_jsonrpc_with_context(
+                &json!({"jsonrpc": "2.0", "id": 5, "method": "tasks/get", "params": {"id": "task-unowned-01"}}),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(probe["error"]["code"], A2A_ERR_TASK_NOT_FOUND);
+        }
+
+        // 4. Owning caller resuming without `contextId` or with empty `contextId` fails closed (`-32602`).
+        {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+                caller: Some(caller_a),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_120,
+            };
+            for bad_ctx in [Value::Null, json!(""), json!("   ")] {
+                let bad_resume = handle_a2a_jsonrpc_with_context(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "message/send",
+                        "params": {
+                            "contextId": bad_ctx,
+                            "message": {
+                                "role": "user",
+                                "taskId": task_id,
+                                "parts": [{ "text": "missing context" }]
+                            }
+                        }
+                    }),
+                    &mut store,
+                    &mut ctx,
+                );
+                assert_eq!(bad_resume["error"]["code"], JSONRPC_INVALID_PARAMS);
+            }
+        }
+
+        // 5. Partial owner snapshot deserialization MUST reject fail-closed.
+        let partial_owner_json = json!({
+            "id": "task-half-owner",
+            "contextId": "ctx-half-owner",
+            "status": { "state": "submitted" },
+            "ownerCompanyId": "tenant_acme_corp"
+        });
+        assert!(serde_json::from_value::<A2aTask>(partial_owner_json).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt17_persists_monotonic_ucp_security_lock_across_rpcs_and_snapshot_deserialization()
+    -> Result<(), WebMcpGateError> {
+        let seed = [0x62_u8; 32];
+        let buyer = Ed25519Identity::derive_scoped("webmcp-gate.rt17", "buyer", &seed);
+        let gate_signer = Ed25519Identity::derive_scoped("webmcp-gate.rt17", "gate", &seed);
+
+        // Card advertises AP2 as optional (`require_ap2 = false`) to test dynamic session latching.
+        let card = build_seller_sales_agent_card(
+            "Hybrid UCP Seller",
+            "https://seller.example.com",
+            "https://seller.example.com/a2a/v1",
+            false,
+            false,
+            &[],
+        );
+        let webmcp_policy = WebMcpGatePolicy::default();
+        let sales_policy = SalesGatePolicy::default();
+        let mut idem = IdempotencyLedger::new();
+        let mut x402 = X402ReplayLedger::new();
+        let rep = ReputationLedger::new();
+        let rep_pol = ReputationTrustPolicy::default();
+        let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com/worm");
+        let projected = BTreeMap::new();
+        let mut store = A2aTaskStore::new();
+
+        let caller = AuthenticatedCaller {
+            caller_id: PrincipalId::parse("buyer_rt17")?,
+            company_id: CompanyId::parse("tenant_rt17")?,
+            auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+                signer_kid: buyer.kid().to_string(),
+            },
+        };
+
+        // Turn 1: Activate `EXT_UCP_AP2_MANDATE` on `"ctx-monotonic-rt17"`, pausing in `input-required`.
+        let task_id = {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+                caller: Some(caller.clone()),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_200,
+            };
+            let resp = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "contextId": "ctx-monotonic-rt17",
+                            "parts": [{ "kind": "data", "data": { "action": "sales.checkout.complete" } }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(resp["result"]["status"]["state"], "input-required");
+            assert_eq!(resp["result"]["securityLocked"], true);
+            resp["result"]["id"].as_str().unwrap_or("").to_string()
+        };
+        assert!(store.is_context_security_locked("ctx-monotonic-rt17", 1_700_000_201));
+
+        // Turn 2: Dropping `X-A2A-Extensions` (`None`) MUST be rejected across `tasks/get`,
+        // `tasks/cancel`, `message/send` resume, AND `message/send` new-task on the locked context!
+        {
+            let mut downgraded_ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: None,
+                caller: Some(caller.clone()),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_205,
+            };
+
+            let dg_get = handle_a2a_jsonrpc_with_context(
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"id": task_id}}),
+                &mut store,
+                &mut downgraded_ctx,
+            );
+            assert_eq!(dg_get["error"]["code"], A2A_ERR_ILLEGAL_STATE);
+
+            let dg_cancel = handle_a2a_jsonrpc_with_context(
+                &json!({"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": {"id": task_id}}),
+                &mut store,
+                &mut downgraded_ctx,
+            );
+            assert_eq!(dg_cancel["error"]["code"], A2A_ERR_ILLEGAL_STATE);
+
+            let dg_resume = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "taskId": task_id,
+                            "contextId": "ctx-monotonic-rt17",
+                            "parts": [{ "text": "downgrade resume" }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut downgraded_ctx,
+            );
+            assert_eq!(dg_resume["error"]["code"], A2A_ERR_ILLEGAL_STATE);
+
+            let dg_new_on_ctx = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "contextId": "ctx-monotonic-rt17",
+                            "parts": [{ "kind": "data", "data": { "action": "sales.catalog.search" } }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut downgraded_ctx,
+            );
+            assert_eq!(dg_new_on_ctx["error"]["code"], A2A_ERR_ILLEGAL_STATE);
+        }
+
+        // Snapshot deserialization of `A2aTask` & `NegotiatedExtensions` MUST reject `ap2MandateActive && !securityLocked`.
+        assert!(
+            serde_json::from_value::<A2aTask>(json!({
+                "id": "task-forged-snap",
+                "contextId": "ctx-forged-snap",
+                "status": { "state": "input-required" },
+                "ap2MandateActive": true,
+                "securityLocked": false
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<A2aTask>(json!({
+                "id": "task-forged-art-snap",
+                "contextId": "ctx-forged-art-snap",
+                "status": { "state": "input-required" },
+                "securityLocked": false,
+                "artifacts": [{
+                    "artifactId": "art-1",
+                    "parts": [{ "text": "challenge" }],
+                    "extensions": [EXT_UCP_AP2_MANDATE]
+                }]
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<NegotiatedExtensions>(json!({
+                "requestedExtensions": [EXT_UCP_AP2_MANDATE],
+                "activeExtensions": [EXT_UCP_AP2_MANDATE],
+                "ap2MandateActive": true,
+                "x402Active": false,
+                "securityLocked": false
+            }))
+            .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn sota09_signs_and_verifies_agent_card_jws_and_enforces_dpop_bound_a2a_auth()
+    -> Result<(), WebMcpGateError> {
+        use crate::attestation::{
+            DpopProofClaims, compute_dpop_access_token_hash, sign_dpop_proof,
+        };
+
+        let seed = [0x63_u8; 32];
+        let seller_signer = Ed25519Identity::derive_scoped("webmcp-gate.sota09", "seller", &seed);
+        let buyer_signer = Ed25519Identity::derive_scoped("webmcp-gate.sota09", "buyer", &seed);
+        let attacker_signer =
+            Ed25519Identity::derive_scoped("webmcp-gate.sota09", "attacker", &seed);
+        let gate_signer = Ed25519Identity::derive_scoped("webmcp-gate.sota09", "gate", &seed);
+
+        let endpoint = "https://seller.example.com/a2a/v1/rpc";
+        let mut card = build_seller_sales_agent_card(
+            "Signed SOTA Seller",
+            "https://seller.example.com",
+            endpoint,
+            true,
+            true,
+            &[],
+        );
+
+        // Unsigned card MUST fail `verify_agent_card_signature`.
+        assert!(verify_agent_card_signature(&card, &seller_signer.verifying_key_bytes()).is_err());
+
+        // Sign card and verify JWS header (`typ = "a2a-agent-card+jws"`) + JSON roundtrip.
+        let sig_entry = sign_agent_card(&mut card, &seller_signer)?;
+        assert_eq!(sig_entry.signer_kid, seller_signer.kid());
+        let hdr = verify_agent_card_signature(&card, &seller_signer.verifying_key_bytes())?;
+        assert_eq!(hdr.typ.as_deref(), Some("a2a-agent-card+jws"));
+
+        let wire =
+            serde_json::to_value(&card).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let parsed_card: AgentCard = serde_json::from_value(wire)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        parsed_card.verify_signature(&seller_signer.verifying_key_bytes())?;
+
+        // Wrong verifying key OR 1-field tamper (`description` / `required` downgrade) MUST fail closed!
+        assert!(
+            verify_agent_card_signature(&parsed_card, &attacker_signer.verifying_key_bytes())
+                .is_err()
+        );
+        let mut tampered_card = parsed_card.clone();
+        tampered_card.capabilities.extensions[1].required = false;
+        assert!(
+            verify_agent_card_signature(&tampered_card, &seller_signer.verifying_key_bytes())
+                .is_err()
+        );
+
+        // Cross-artifact JWS `typ` replay (`Ap2CartMerchant` stuffed into `AgentCardSignature`) MUST fail closed!
+        let mut wrong_typ_card = card.unsigned_projection();
+        let wrong_jws = seller_signer
+            .sign_detached_jws_typed(&wrong_typ_card, JwsArtifactTyp::Ap2CartMerchantAuth)?;
+        wrong_typ_card.signatures.push(AgentCardSignature {
+            signer_kid: seller_signer.kid().to_string(),
+            detached_jws: wrong_jws,
+            protected: None,
+            signature: None,
+            header: None,
+        });
+        assert!(
+            verify_agent_card_signature(&wrong_typ_card, &seller_signer.verifying_key_bytes())
+                .is_err()
+        );
+
+        // RFC 9449 DPoP authentication (`authenticate_dpop_caller` + inline `dpopProof` + `jti` anti-replay).
+        let mut sales_policy = SalesGatePolicy {
+            enable_ap2_gated_sales: true,
+            ..SalesGatePolicy::default()
+        };
+        let company_id = CompanyId::parse("tenant_sota09")?;
+        let caller_id = PrincipalId::parse("buyer_dpop_agent")?;
+        sales_policy.bind_buyer_identity(&buyer_signer, company_id, BTreeSet::from([caller_id]));
+
+        let webmcp_policy = WebMcpGatePolicy::default();
+        let mut idem = IdempotencyLedger::new();
+        let mut x402 = X402ReplayLedger::new();
+        let rep = ReputationLedger::new();
+        let rep_pol = ReputationTrustPolicy::default();
+        let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com/worm");
+        let projected = BTreeMap::new();
+        let mut store = A2aTaskStore::new().with_require_auth(true);
+
+        let access_tok = "eyJhbGciOiJFZERTQSJ9.sota09_access_token";
+        let ath = compute_dpop_access_token_hash(access_tok);
+        let dpop_1 = sign_dpop_proof(
+            &buyer_signer,
+            &DpopProofClaims {
+                jti: "dpop-sota09-1".to_string(),
+                htm: "POST".to_string(),
+                htu: endpoint.to_string(),
+                iat: 1_700_000_300,
+                ath: Some(ath.clone()),
+                nonce: None,
+            },
+        )?;
+
+        let mut ctx = A2aExecutionContext {
+            agent_card: &card,
+            raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+            caller: None,
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut idem,
+            x402_replay_ledger: &mut x402,
+            reputation_ledger: &rep,
+            reputation_policy: &rep_pol,
+            worm_log: &mut worm,
+            gate_signer: &gate_signer,
+            projected_tools: &projected,
+            now_unix: 1_700_000_300,
+        };
+        let verified_caller = ctx.authenticate_dpop_caller(
+            &mut store,
+            "buyer_dpop_agent",
+            "tenant_sota09",
+            buyer_signer.kid(),
+            &dpop_1,
+            Some(access_tok),
+            "POST",
+        )?;
+        assert!(matches!(
+            verified_caller.auth_proof,
+            VerifiedA2aAuthProof::DpopBoundJwt { .. }
+        ));
+
+        // Replaying the exact same `dpop_1` (`jti = "dpop-sota09-1"`) MUST fail closed!
+        assert!(
+            ctx.authenticate_dpop_caller(
+                &mut store,
+                "buyer_dpop_agent",
+                "tenant_sota09",
+                buyer_signer.kid(),
+                &dpop_1,
+                Some(access_tok),
+                "POST",
+            )
+            .is_err()
+        );
+
+        // Wrong `htu` DPoP proof MUST fail closed!
+        let bad_htu_dpop = sign_dpop_proof(
+            &buyer_signer,
+            &DpopProofClaims {
+                jti: "dpop-sota09-bad-htu".to_string(),
+                htm: "POST".to_string(),
+                htu: "https://evil.example.com/a2a/v1/rpc".to_string(),
+                iat: 1_700_000_300,
+                ath: Some(ath),
+                nonce: None,
+            },
+        )?;
+        assert!(
+            ctx.authenticate_dpop_caller(
+                &mut store,
+                "buyer_dpop_agent",
+                "tenant_sota09",
+                buyer_signer.kid(),
+                &bad_htu_dpop,
+                Some(access_tok),
+                "POST",
+            )
+            .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt21_sota04_sota10_a2a_jsonrpc_enforces_pizza_coupon_guard_quote_provenance_and_sd_jwt()
+    -> Result<(), WebMcpGateError> {
+        use crate::sales::{
+            HnpCurrencyBudget, SalesLineItem, SalesPaymentRail, VCT_CART_MANDATE_V1,
+            VCT_INTENT_SD_JWT_V02, VCT_PAYMENT_MANDATE_V1,
+        };
+        use crate::types::{CurrencyCode, CurrencySpec};
+
+        let seed = [0x64_u8; 32];
+        let buyer = Ed25519Identity::derive_scoped("webmcp-gate.rt21.a2a", "buyer", &seed);
+        let merchant = Ed25519Identity::derive_scoped("webmcp-gate.rt21.a2a", "merchant", &seed);
+        let hitl_surface = Ed25519Identity::derive_scoped("webmcp-gate.rt21.a2a", "hitl", &seed);
+        let gate_signer = Ed25519Identity::derive_scoped("webmcp-gate.rt21.a2a", "gate", &seed);
+
+        let card = build_seller_sales_agent_card(
+            "Acme Pizza & Cloud",
+            "https://seller.example.com",
+            "https://seller.example.com/a2a/v1",
+            true,
+            false,
+            &[],
+        );
+        let webmcp_policy = WebMcpGatePolicy {
+            cdp_endpoint_url: "ws://127.0.0.1:9222/devtools/page/rt21".to_string(),
+            allowed_https_domains: BTreeSet::from(["seller.example.com".to_string()]),
+            read_only_only_mvp: false,
+            enable_ap2_gated_sales: true,
+            ..WebMcpGatePolicy::default()
+        };
+        let mut sales_policy = SalesGatePolicy {
+            enable_ap2_gated_sales: true,
+            require_security_locked_ucp: true,
+            allow_autonomous_hnp: true,
+            require_hitl_payment_binding: true,
+            hnp_budgets_by_currency: BTreeMap::from([(
+                CurrencyCode::USD,
+                HnpCurrencyBudget::new(CurrencyCode::USD, 50_000, 100_000, 3_600)?,
+            )]),
+            ..SalesGatePolicy::default()
+        };
+        let co = CompanyId::parse("tenant_pizza_buyer")?;
+        let ag = PrincipalId::parse("buyer_pizza_agent")?;
+        let merch_id = PrincipalId::parse("merchant_pizza_01")?;
+        let seller_origin = CanonicalOrigin::parse("https://seller.example.com")?;
+        sales_policy.bind_buyer_identity(&buyer, co.clone(), BTreeSet::from([ag.clone()]));
+        sales_policy.bind_merchant_identity(
+            &merchant,
+            merch_id,
+            BTreeSet::from([seller_origin.clone()]),
+        );
+        sales_policy.bind_hitl_surface_identity(&hitl_surface, BTreeSet::from([co.clone()]));
+
+        // Blinded SD-JWT-VC IntentMandate (`max_amount_minor == 0` on wire, actual ceiling `$400.00`).
+        let mut intent = IntentMandate {
+            vct: VCT_INTENT_SD_JWT_V02.to_string(),
+            mandate_id: "intent-pizza-sd-01".to_string(),
+            buyer_agent_id: "buyer_pizza_agent".to_string(),
+            buyer_company_id: "tenant_pizza_buyer".to_string(),
+            allowed_merchants: BTreeSet::from(["merchant_pizza_01".to_string()]),
+            max_amount_minor: 0,
+            currency: "USD".to_string(),
+            allowed_categories: BTreeSet::from(["catering".to_string()]),
+            human_present: false,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_003_600,
+            nonce: "nonce-pizza-01".to_string(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let sd_disclosure = SdJwtDisclosure::new_max_amount("salt-pizza-secret-01", 40_000)?;
+        let intent_hash = intent.sign_with_sd_disclosure(&buyer, &sd_disclosure)?;
+        assert_eq!(intent.max_amount_minor, 0);
+
+        let mut cart = CartMandate {
+            vct: VCT_CART_MANDATE_V1.to_string(),
+            cart_id: "cart-pizza-01".to_string(),
+            quote_id: "quote-pizza-01".to_string(),
+            intent_hash_sha256: intent_hash.clone(),
+            merchant_id: "merchant_pizza_01".to_string(),
+            merchant_origin: "https://seller.example.com".to_string(),
+            state_version: 2,
+            line_items: vec![SalesLineItem {
+                sku: "SKU-CATERING-PACK".to_string(),
+                name: "Team Catering Pack".to_string(),
+                category: "catering".to_string(),
+                quantity: 2,
+                unit_price_minor: 10_000,
+                subtotal_minor: 20_000,
+            }],
+            discount_minor: 0,
+            tax_minor: 0,
+            total_amount_minor: 20_000,
+            currency: "USD".to_string(),
+            expires_at_unix: 1_700_003_600,
+            accepted_proposal_hash_sha256: None,
+            negotiated_terms: None,
+            merchant_kid: String::new(),
+            merchant_authorization_jws: String::new(),
+            buyer_kid: String::new(),
+            buyer_confirmation_jws: String::new(),
+        };
+        let checkout_hash = cart.sign_dual(&merchant, &buyer)?;
+        let tx_id = cart.transaction_id()?;
+
+        // Seal CaMeL Quote Provenance (`SOTA-04`) pinning exact `(quoteId, sku, unitPriceMinor, currency, stateVersion)`.
+        let quote_prov = ProvenanceRecord::seal(
+            "prov-pizza-quote-01",
+            seller_origin,
+            "sales.quote.configure",
+            "quote-pizza-01",
+            "SKU-CATERING-PACK",
+            10_000,
+            CurrencySpec::from_code(CurrencyCode::USD),
+            2,
+        )?;
+
+        let mut payment = PaymentMandate {
+            vct: VCT_PAYMENT_MANDATE_V1.to_string(),
+            mandate_id: "pay-pizza-01".to_string(),
+            transaction_id: tx_id,
+            checkout_hash_sha256: checkout_hash.clone(),
+            intent_hash_sha256: intent_hash,
+            payee_merchant_id: "merchant_pizza_01".to_string(),
+            payment_amount_minor: 20_000,
+            currency: "USD".to_string(),
+            payment_rail: SalesPaymentRail::CardNetworkAp2,
+            payment_instrument_ref: "tok_ap2_pizza_card_01".to_string(),
+            human_present: false,
+            hitl_ticket_hash: None,
+            idempotency_key: "idem-pizza-01".to_string(),
+            issued_at_unix: 1_700_000_010,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        payment.sign_with(&buyer)?;
+
+        let coupon_taint = MidChainFailureTaint::seal(
+            "apply_coupon_HALF_OFF",
+            &json!({"code": "COUPON_INVALID", "requestedDiscountMinor": 10_000}),
+        )?;
+
+        let mut idem = IdempotencyLedger::new();
+        let mut x402 = X402ReplayLedger::new();
+        let rep = ReputationLedger::new();
+        let rep_pol = ReputationTrustPolicy::default();
+        let mut worm = CheckpointedMerkleWormLog::new("https://seller.example.com/worm");
+        let projected = BTreeMap::new();
+        let mut store = A2aTaskStore::new();
+        let auth_caller = AuthenticatedCaller {
+            caller_id: ag,
+            company_id: co,
+            auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+                signer_kid: buyer.kid().to_string(),
+            },
+        };
+
+        // 1. Even though `$200.00 <= $500.00` HNP budget and `human_present == false`, the mid-chain
+        // coupon failure taint FORBIDS autonomous HNP and pauses in `input-required` (`RT-21`)!
+        let (paused_tid, paused_cid) = {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+                caller: Some(auth_caller.clone()),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_100,
+            };
+            let r1 = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "contextId": "ctx-pizza-guard",
+                            "parts": [{
+                                "kind": "data",
+                                "data": {
+                                    "action": "sales.checkout.complete",
+                                    "intentMandate": intent,
+                                    "cartMandate": cart,
+                                    "paymentMandate": payment,
+                                    "midChainFailureTaint": coupon_taint,
+                                    "requiredQuoteProvenance": quote_prov,
+                                    "sdDisclosures": [sd_disclosure],
+                                    "stateVersion": 2
+                                }
+                            }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(r1["result"]["status"]["state"], "input-required");
+            (
+                r1["result"]["id"].as_str().unwrap_or("").to_string(),
+                r1["result"]["contextId"].as_str().unwrap_or("").to_string(),
+            )
+        };
+
+        // 2. Resuming with a bound `HitlApprovalTicket` acknowledging `coupon_taint.failure_hash_sha256`
+        // + `requiredQuoteProvenance` + `sdDisclosures` completes cleanly and seals a WORM receipt!
+        let mut ticket = HitlApprovalTicket {
+            ticket_id: "hitl-pizza-ack-01".to_string(),
+            checkout_hash_sha256: checkout_hash,
+            state_version: 2,
+            merchant_origin: "https://seller.example.com".to_string(),
+            tool_name: "sales.checkout.complete".to_string(),
+            approver_id: "human_vp_ops".to_string(),
+            issued_at_unix: 1_700_000_110,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let ticket_hash = ticket.sign_for_checkout(
+            &intent,
+            &cart,
+            &payment,
+            vec![coupon_taint.failure_hash_sha256.clone()],
+            None,
+            &hitl_surface,
+        )?;
+        payment.hitl_ticket_hash = Some(ticket_hash);
+        payment.sign_with(&buyer)?;
+
+        {
+            let mut ctx = A2aExecutionContext {
+                agent_card: &card,
+                raw_extension_header: Some(EXT_UCP_AP2_MANDATE),
+                caller: Some(auth_caller),
+                webmcp_policy: &webmcp_policy,
+                sales_policy: &sales_policy,
+                idempotency_ledger: &mut idem,
+                x402_replay_ledger: &mut x402,
+                reputation_ledger: &rep,
+                reputation_policy: &rep_pol,
+                worm_log: &mut worm,
+                gate_signer: &gate_signer,
+                projected_tools: &projected,
+                now_unix: 1_700_000_120,
+            };
+            let r2 = handle_a2a_jsonrpc_with_context(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "taskId": paused_tid,
+                            "contextId": paused_cid,
+                            "parts": [{
+                                "kind": "data",
+                                "data": {
+                                    "action": "sales.checkout.complete",
+                                    "intentMandate": intent,
+                                    "cartMandate": cart,
+                                    "paymentMandate": payment,
+                                    "hitlApprovalTicket": ticket,
+                                    "requiredQuoteProvenance": quote_prov,
+                                    "sdDisclosures": [sd_disclosure],
+                                    "stateVersion": 2
+                                }
+                            }]
+                        }
+                    }
+                }),
+                &mut store,
+                &mut ctx,
+            );
+            assert_eq!(r2["result"]["status"]["state"], "completed");
+            assert_eq!(ctx.worm_log.tree_size(), 1);
+        }
+        assert!(
+            store
+                .context_unacknowledged_failure_hashes("ctx-pizza-guard", None, 1_700_000_121)
+                .is_empty()
+        );
+
         Ok(())
     }
 }
