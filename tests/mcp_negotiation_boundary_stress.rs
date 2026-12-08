@@ -42,14 +42,26 @@ struct McpChild {
 
 impl McpChild {
     fn spawn_authenticated() -> Result<Self, Box<dyn std::error::Error>> {
-        let mut child = Command::new(bin_path())
-            .arg("mcp")
+        Self::spawn_with_env(Some("operator_agent"))
+    }
+
+    fn spawn_multi_caller() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::spawn_with_env(None)
+    }
+
+    fn spawn_with_env(
+        authenticated_caller: Option<&str>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("mcp")
             .env("WEBMCP_GATE_FORBIDDEN_CALLERS", "rogue_bot,untrusted_llm")
-            .env("WEBMCP_GATE_AUTHENTICATED_CALLER", "operator_agent")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        if let Some(caller) = authenticated_caller {
+            cmd.env("WEBMCP_GATE_AUTHENTICATED_CALLER", caller);
+        }
+        let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or("missing child stdin")?;
         let stdout = child.stdout.take().ok_or("missing child stdout")?;
         let mut inst = Self {
@@ -258,13 +270,16 @@ fn stress_mcp_server_sealed_custody_and_caller_enforcement()
 
 #[test]
 fn stress_mcp_live_retry_lockout_and_burst_sessions() -> Result<(), Box<dyn std::error::Error>> {
-    let mut mcp = McpChild::spawn_authenticated()?;
+    let mut mcp = McpChild::spawn_multi_caller()?;
     let t0 = Instant::now();
 
-    // 1. 100 rapid sequential brief + validate_move JSON-RPC calls across 50 sessions
+    // 1. 100 rapid sequential brief + validate_move JSON-RPC calls across 50 sessions,
+    //    rotating distinct caller principals (20 calls per caller) to respect the
+    //    production OWASP-01/LLM06 per-caller rate limit (60 calls / 60s) without weakening it.
     let mut rpc_ok = 0u32;
     for i in 0..50u32 {
         let neg_id = format!("mcp-burst-{i}");
+        let burst_caller = format!("operator_agent_{}", i / 10);
         let brief = mcp.send_json(&json!({
             "jsonrpc": "2.0",
             "id": 1000 + i * 2,
@@ -272,7 +287,7 @@ fn stress_mcp_live_retry_lockout_and_burst_sessions() -> Result<(), Box<dyn std:
             "params": {
                 "name": "webmcp_negotiate_brief",
                 "arguments": {
-                    "caller_id": "operator_agent",
+                    "caller_id": burst_caller,
                     "negotiation_id": neg_id,
                     "policy_profile_id": "default-seller-usd",
                     "counterparty_rationale": "Requesting 4-unit quote at Net-15."
@@ -293,7 +308,7 @@ fn stress_mcp_live_retry_lockout_and_burst_sessions() -> Result<(), Box<dyn std:
             "params": {
                 "name": "webmcp_negotiate_validate_move",
                 "arguments": {
-                    "caller_id": "operator_agent",
+                    "caller_id": burst_caller,
                     "negotiation_id": neg_id,
                     "policy_profile_id": "default-seller-usd",
                     "advisor_move": {
