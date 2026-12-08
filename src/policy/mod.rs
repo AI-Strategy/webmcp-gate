@@ -42,8 +42,8 @@ mod tool_model;
 mod tests;
 
 pub use self::registry::{
-    PinnedToolRegistry, PinnedToolSummary, ToolSearchDetailLevel, ToolSurfaceDiff,
-    WebMcpCapabilityToken,
+    DeclarativeFormAttestation, FrameTreePin, MAX_RUGGED_TOMBSTONES, PinnedToolRegistry,
+    PinnedToolSummary, ToolSearchDetailLevel, ToolSurfaceDiff, WebMcpCapabilityToken,
 };
 use self::tool_model::to_kernel_source_kind;
 pub use self::tool_model::{
@@ -438,6 +438,14 @@ impl WebMcpGatePolicy {
     #[must_use]
     pub fn classify_sales_tool_tier(&self, tool: &ProjectedWebMcpTool) -> SalesToolSafetyTier {
         classify_tool_safety_tier(tool)
+    }
+
+    /// Returns the effective per-origin tool cap enforced across discovery, sanitization, and
+    /// pinning (`max_tools_per_origin.clamp(1, MAX_PINNED_TOOLS_PER_ORIGIN)`, `RT2-43`).
+    #[must_use]
+    pub fn effective_max_tools_per_origin(&self) -> usize {
+        self.max_tools_per_origin
+            .clamp(1, MAX_PINNED_TOOLS_PER_ORIGIN)
     }
 
     /// Evaluates whether `tool` should be visible during discovery under the active policy

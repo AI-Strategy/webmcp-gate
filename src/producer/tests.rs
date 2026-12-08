@@ -375,11 +375,17 @@ fn neutralizes_inline_script_close_tags_and_rejects_unsafe_actions_and_duplicate
         "Quote helper mentioning </script><script>evil()</script> literal".to_string();
     let js = render_seller_imperative_sales_bundle_js(
         std::slice::from_ref(&breakout_tool),
-        &["https://[::1]:8443".to_string()],
+        &["https://partner.seller.example:8443".to_string()],
     )?;
     assert!(!js.contains("</script>"));
     assert!(js.contains(r#"<\/script>"#));
-    assert!(js.contains(r#"https://[::1]:8443"#));
+    assert!(js.contains(r#"https://partner.seller.example:8443"#));
+    // RT2-22: Loopback IPv6 SSRF origin `https://[::1]:8443` must fail closed.
+    assert!(render_seller_imperative_sales_bundle_js(
+        std::slice::from_ref(&breakout_tool),
+        &["https://[::1]:8443".to_string()],
+    )
+    .is_err());
 
     // Duplicate tool names in imperative batch must fail closed.
     let dup = sample_imperative_quote_tool();
@@ -683,9 +689,11 @@ fn p1_2_declarative_respond_with_wires_toolcancel_abort_and_429_retry_normalizat
     );
     let html = render_seller_declarative_sales_form_html(&form)?;
 
-    // Preserve all RT-43 invariants.
+    // Preserve all RT-43 & RT2-22 invariants.
     assert!(html.contains("const payload = Object.create(null);"));
-    assert!(html.contains("if (key !== '__proto__')"));
+    assert!(
+        html.contains("if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype')")
+    );
     assert!(html.contains("Element.prototype.getAttribute.call(form, 'action')"));
     assert!(html.contains("rawAction.includes('\\\\')"));
     assert!(html.contains("resolvedActionUrl.origin !== window.location.origin"));
@@ -927,6 +935,116 @@ fn sec4_2_webmcp_types_jsdoc_and_polyfill_helper() -> Result<(), WebMcpGateError
     assert!(polyfill_snippet.contains("document.modelContext"));
     assert!(polyfill_snippet.contains("NOT covered by @w3c/webmcp-polyfill"));
     assert!(polyfill_snippet.contains("declarativeSupported: false"));
+
+    Ok(())
+}
+
+#[test]
+fn rt2_22_producer_ssrf_leading_zero_ports_lying_annotations_csp_nonce_and_ot_parity()
+-> Result<(), WebMcpGateError> {
+    // 1. SSRF targets (loopback, private, link-local/metadata, forbidden ports, leading-zero ports).
+    for ssrf_origin in [
+        "https://127.0.0.1",
+        "https://127.0.0.1:8443",
+        "https://localhost",
+        "https://localhost:3000",
+        "https://[::1]:8443",
+        "https://10.0.0.1",
+        "https://192.168.1.10",
+        "https://169.254.169.254",
+        "https://seller.example.com:8080",
+        "https://seller.example.com:3000",
+        "https://seller.example.com:0443",
+        "https://seller.example.com:08443",
+    ] {
+        assert!(
+            validate_strict_https_origin(ssrf_origin).is_err(),
+            "expected SSRF/invalid origin '{ssrf_origin}' to be rejected"
+        );
+    }
+
+    // `:443` normalization prevents host == provider bypass in cross-origin delegation kit.
+    assert!(matches!(
+        render_cross_origin_delegation_kit(
+            "https://shop.example.com",
+            "https://shop.example.com:443",
+            "https://shop.example.com/embed",
+            "Same origin alias",
+            None,
+        ),
+        Err(WebMcpGateError::OriginNotAllowed { .. })
+    ));
+
+    // 2. Lying imperative annotations (`readOnlyHint: true` on mutating verb) must fail closed.
+    let mut lying = sample_imperative_quote_tool();
+    lying.name = "delete_customer_order".to_string();
+    lying.annotations.read_only_hint = true;
+    assert!(matches!(
+        render_seller_imperative_sales_bundle_js(&[lying], &[]),
+        Err(WebMcpGateError::MutatingToolBlockedInReadOnlyMvp { .. })
+    ));
+
+    // 3. CSP nonce support, full prototype key guards, and 512-char response.text() cap.
+    let form = SellerDeclarativeFormSpec::new(
+        "search_catalog",
+        "Searches seller catalog.",
+        "/api/search",
+        false,
+        false,
+        vec![SellerFormFieldSpec::new(
+            "q",
+            "Query",
+            "Search query",
+            true,
+            SellerFieldInputKind::Text,
+        )],
+    );
+    let html = render_seller_declarative_sales_form_html_with_nonce(&form, Some("nonceAbc123+/="))?;
+    assert!(html.contains(r#"<style nonce="nonceAbc123+/=">"#));
+    assert!(html.contains(r#"<script nonce="nonceAbc123+/=">"#));
+    assert!(html.contains("key !== '__proto__' && key !== 'constructor' && key !== 'prototype'"));
+    assert!(html.contains(".slice(0, 512)"));
+    assert!(render_seller_declarative_sales_form_html_with_nonce(&form, Some("bad\"nonce")).is_err());
+
+    // 4. Origin Trial token 4,096-byte cap and decoded `isThirdParty` parity check.
+    let oversized_ot = "A".repeat(MAX_ORIGIN_TRIAL_TOKEN_BYTES + 1);
+    assert!(render_third_party_origin_trial_loader_js(&oversized_ot).is_err());
+
+    let build_ot_token = |is_third_party: bool| -> String {
+        let payload = format!(
+            r#"{{"origin":"https://widget.example.com","feature":"WebMCP","expiry":2000000000,"isThirdParty":{is_third_party}}}"#
+        );
+        let mut raw = Vec::with_capacity(69 + payload.len());
+        raw.push(3_u8); // v3 OT envelope
+        raw.extend_from_slice(&[0xAB_u8; 64]); // 64-byte signature placeholder
+        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        raw.extend_from_slice(payload.as_bytes());
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw)
+    };
+    let tok_1p = build_ot_token(false);
+    let tok_3p = build_ot_token(true);
+    // 1P token accepted in FirstPartyOrigin, rejected in 3P loader.
+    assert!(
+        build_seller_webmcp_http_headers(
+            Some(&OriginTrialDeliveryMode::FirstPartyOrigin {
+                tokens: vec![tok_1p.clone()]
+            }),
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(render_third_party_origin_trial_loader_js(&tok_1p).is_err());
+    // 3P token accepted in 3P loader, rejected in FirstPartyOrigin.
+    assert!(render_third_party_origin_trial_loader_js(&tok_3p).is_ok());
+    assert!(
+        build_seller_webmcp_http_headers(
+            Some(&OriginTrialDeliveryMode::FirstPartyOrigin {
+                tokens: vec![tok_3p]
+            }),
+            &[]
+        )
+        .is_err()
+    );
 
     Ok(())
 }

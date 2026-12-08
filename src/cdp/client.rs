@@ -1,15 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::error::WebMcpGateError;
-use crate::policy::ValidatedLoopbackCdpEndpoint;
+use crate::policy::{DeclarativeFormAttestation, FrameTreePin, ValidatedLoopbackCdpEndpoint};
 
 use super::discovery::{
-    parse_loopback_socket_addr, read_exact_stream_until, remaining_timeout,
+    parse_loopback_socket_addr, read_exact_stream_until_counting, remaining_timeout,
 };
 use super::error_channel::{
     format_cdp_exception_details, parse_webmcp_lifecycle_event, sanitize_webpage_error_text,
@@ -19,9 +19,9 @@ use super::ws_frame::{
     encode_client_ws_text_frame, parse_and_validate_ws_frame_header, validate_ws_upgrade_handshake,
 };
 use super::{
-    MAX_BUFFERED_CDP_EVENTS, MAX_BUFFERED_CDP_EVENT_BYTES, MAX_WS_FRAME_BYTES,
-    MAX_WS_HANDSHAKE_HEADER_BYTES, PRIMORDIAL_FREEZE_BOOTSTRAP_JS, WEBMCP_ISOLATED_WORLD_NAME,
-    WebMcpLifecycleEvent,
+    MAX_BUFFERED_CDP_EVENTS, MAX_BUFFERED_CDP_EVENT_BYTES, MAX_INVALIDATED_TOMBSTONES,
+    MAX_WS_FRAGMENTS, MAX_WS_FRAME_BYTES, MAX_WS_HANDSHAKE_HEADER_BYTES,
+    PRIMORDIAL_FREEZE_BOOTSTRAP_JS, WEBMCP_ISOLATED_WORLD_NAME, WebMcpLifecycleEvent,
 };
 
 /// Minimal loopback-only Chrome DevTools Protocol client supporting native `WebMCP` CDP commands,
@@ -40,6 +40,11 @@ pub struct LoopbackCdpClient {
     pub(super) primordial_freeze_installed: bool,
     pub(super) pending_events: VecDeque<(usize, Value)>,
     pub(super) pending_event_bytes: usize,
+    pub(super) stream_poisoned: bool,
+    pub(super) invalidated_tool_tombstones: BTreeSet<(Option<String>, String)>,
+    pub(super) last_frame_pin: Option<FrameTreePin>,
+    pub(super) observed_frame_navigation: bool,
+    pub(super) pinned_form_attestations: BTreeMap<(String, String), DeclarativeFormAttestation>,
 }
 
 impl LoopbackCdpClient {
@@ -150,7 +155,90 @@ impl LoopbackCdpClient {
             primordial_freeze_installed: false,
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
+            stream_poisoned: false,
+            invalidated_tool_tombstones: BTreeSet::new(),
+            last_frame_pin: None,
+            observed_frame_navigation: false,
+            pinned_form_attestations: BTreeMap::new(),
         })
+    }
+
+    /// Returns `true` if the underlying WebSocket stream has been poisoned due to mid-frame
+    /// timeout, malformed/oversized frame, or protocol desynchronization (`RT2-19`).
+    #[must_use]
+    pub const fn is_stream_poisoned(&self) -> bool {
+        self.stream_poisoned
+    }
+
+    /// Latches `stream_poisoned = true`, clears buffered bytes, and closes the TCP socket so no
+    /// subsequent CDP command (e.g. `WebMCP.cancelInvocation`) can parse desynchronized bytes
+    /// (`RT2-19`).
+    pub(super) fn poison_stream(&mut self) {
+        self.stream_poisoned = true;
+        self.preread_buf.clear();
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Returns the last observed `Page.getFrameTree` root-frame identity pin, if any (`RT2-20`).
+    #[must_use]
+    pub fn last_frame_tree_pin(&self) -> Option<&FrameTreePin> {
+        self.last_frame_pin.as_ref()
+    }
+
+    /// Returns all browser-attested declarative `<form>` targets observed on this CDP session (`RT2-21`).
+    #[must_use]
+    pub fn declarative_form_attestations(
+        &self,
+    ) -> &BTreeMap<(String, String), DeclarativeFormAttestation> {
+        &self.pinned_form_attestations
+    }
+
+    /// Records the latest `Page.getFrameTree` root-frame `(id, loaderId, url)` pin, advancing
+    /// `self.nav_epoch` and invalidating `isolated_world_context_id` whenever `loaderId` or
+    /// `root_frame_id` changes (`RT2-20`).
+    pub(super) fn observe_frame_tree_pin(&mut self, tree: &Value) -> Option<FrameTreePin> {
+        let frame = tree.get("frame")?;
+        let root_frame_id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let loader_id = frame
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let document_url = frame
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if root_frame_id.is_empty() && loader_id.is_empty() {
+            return None;
+        }
+        let pin = FrameTreePin {
+            root_frame_id,
+            loader_id,
+            document_url,
+        };
+        if let Some(ref prev) = self.last_frame_pin {
+            let loader_changed = !prev.loader_id.is_empty()
+                && !pin.loader_id.is_empty()
+                && prev.loader_id != pin.loader_id;
+            let frame_changed = !prev.root_frame_id.is_empty()
+                && !pin.root_frame_id.is_empty()
+                && prev.root_frame_id != pin.root_frame_id;
+            if loader_changed || frame_changed {
+                self.nav_epoch = self.nav_epoch.saturating_add(1);
+                self.isolated_world_context_id = None;
+                self.observed_frame_navigation = true;
+            }
+        }
+        self.last_frame_pin = Some(pin.clone());
+        Some(pin)
     }
 
     /// Total bytes of buffered asynchronous CDP notification payloads currently retained (`RT-35`).
@@ -185,6 +273,17 @@ impl LoopbackCdpClient {
         live_frame_id: &str,
         live_tool_id: &str,
     ) -> Option<String> {
+        // RT2-19: Check sticky non-evicting tombstones FIRST so noisy event floods cannot evict
+        // `WebMCP.toolsRemoved` / `WebMCP.toolsUpdated` invalidations.
+        if self
+            .invalidated_tool_tombstones
+            .contains(&(Some(live_frame_id.to_string()), live_tool_id.to_string()))
+            || self
+                .invalidated_tool_tombstones
+                .contains(&(None, live_tool_id.to_string()))
+        {
+            return Some(format!("<lifecycle_tombstone:{live_tool_id}>"));
+        }
         for (_, ev) in &self.pending_events {
             match parse_webmcp_lifecycle_event(ev) {
                 Some(WebMcpLifecycleEvent::ToolsRemoved { frame_id, tool_ids })
@@ -225,6 +324,41 @@ impl LoopbackCdpClient {
         raw_byte_len: usize,
         event: Value,
     ) -> Result<(), WebMcpGateError> {
+        // RT2-19: Record sticky `(frame_id, tool_id)` invalidation tombstones BEFORE any FIFO
+        // event eviction can occur, failing closed if the tombstone set overflows.
+        if let Some(
+            WebMcpLifecycleEvent::ToolsRemoved { frame_id, tool_ids }
+            | WebMcpLifecycleEvent::ToolsUpdated { frame_id, tool_ids },
+        ) = parse_webmcp_lifecycle_event(&event)
+        {
+            for tid in tool_ids {
+                let key = (frame_id.clone(), tid);
+                if !self.invalidated_tool_tombstones.contains(&key) {
+                    if self.invalidated_tool_tombstones.len() >= MAX_INVALIDATED_TOMBSTONES {
+                        return Err(WebMcpGateError::CapacityExceeded {
+                            container: "LoopbackCdpClient::invalidated_tool_tombstones"
+                                .to_string(),
+                            limit: MAX_INVALIDATED_TOMBSTONES,
+                        });
+                    }
+                    self.invalidated_tool_tombstones.insert(key);
+                }
+            }
+        }
+
+        // RT2-20: Track authoritative CDP navigation events to advance `nav_epoch` and invalidate
+        // isolated worlds on SPA or top-level navigations.
+        if let Some(method) = event.get("method").and_then(Value::as_str)
+            && matches!(
+                method,
+                "Page.frameNavigated" | "Page.navigatedWithinDocument"
+            )
+        {
+            self.observed_frame_navigation = true;
+            self.nav_epoch = self.nav_epoch.saturating_add(1);
+            self.isolated_world_context_id = None;
+        }
+
         let event_bytes = raw_byte_len.max(1);
         if event_bytes > MAX_BUFFERED_CDP_EVENT_BYTES {
             return Err(WebMcpGateError::CapacityExceeded {
@@ -268,70 +402,110 @@ impl LoopbackCdpClient {
         deadline: Instant,
         max_payload_bytes: usize,
     ) -> Result<RawServerWsFrame, WebMcpGateError> {
+        if self.stream_poisoned {
+            return Err(WebMcpGateError::CdpTransport(
+                "CDP WebSocket stream is poisoned after prior framing/timeout desynchronization (fail-closed)"
+                    .to_string(),
+            ));
+        }
+
         let mut header = [0_u8; 2];
-        read_exact_stream_until(
+        if let Err((consumed, err)) = read_exact_stream_until_counting(
             &mut self.stream,
             &mut self.preread_buf,
             &mut header,
             deadline,
             "failed reading WS header",
-        )?;
-        let (fin, opcode, len_code) = parse_and_validate_ws_frame_header(header)?;
+        ) {
+            // RT2-19: If >= 1 byte was consumed before failure/timeout, the socket is mid-frame
+            // and desynchronized — latch `stream_poisoned` and close it permanently.
+            if consumed > 0 {
+                self.poison_stream();
+            }
+            return Err(err);
+        }
+        let (fin, opcode, len_code) = match parse_and_validate_ws_frame_header(header) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.poison_stream();
+                return Err(err);
+            }
+        };
 
         let payload_len: usize = match len_code {
             0..=125 => usize::from(len_code),
             126 => {
                 let mut ext = [0_u8; 2];
-                read_exact_stream_until(
+                if let Err((_, err)) = read_exact_stream_until_counting(
                     &mut self.stream,
                     &mut self.preread_buf,
                     &mut ext,
                     deadline,
                     "failed reading 16-bit WS frame length",
-                )?;
+                ) {
+                    self.poison_stream();
+                    return Err(err);
+                }
                 usize::from(u16::from_be_bytes(ext))
             }
             127 => {
                 let mut ext = [0_u8; 8];
-                read_exact_stream_until(
+                if let Err((_, err)) = read_exact_stream_until_counting(
                     &mut self.stream,
                     &mut self.preread_buf,
                     &mut ext,
                     deadline,
                     "failed reading 64-bit WS frame length",
-                )?;
+                ) {
+                    self.poison_stream();
+                    return Err(err);
+                }
                 let raw_u64 = u64::from_be_bytes(ext);
                 if (raw_u64 & 0x8000_0000_0000_0000) != 0 {
+                    self.poison_stream();
                     return Err(WebMcpGateError::CdpTransport(
                         "RFC 6455 §5.2 violation: 64-bit WebSocket payload length MSB must be 0"
                             .to_string(),
                     ));
                 }
-                usize::try_from(raw_u64).map_err(|_| {
-                    WebMcpGateError::CdpTransport("frame length overflows usize".to_string())
-                })?
+                match usize::try_from(raw_u64) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.poison_stream();
+                        return Err(WebMcpGateError::CdpTransport(
+                            "frame length overflows usize".to_string(),
+                        ));
+                    }
+                }
             }
             128..=255 => {
+                self.poison_stream();
                 return Err(WebMcpGateError::CdpTransport(
                     "RFC 6455 §5.2 violation: invalid 7-bit WebSocket payload length".to_string(),
                 ));
             }
         };
 
-        if payload_len > max_payload_bytes {
+        // RT2-19: Control frames (opcode >= 0x8) are already strictly bounded <= 125 bytes by
+        // `parse_and_validate_ws_frame_header`; apply `max_payload_bytes` to data frames only.
+        if opcode < 0x8 && payload_len > max_payload_bytes {
+            self.poison_stream();
             return Err(WebMcpGateError::CdpTransport(
                 "CDP WebSocket frame/message exceeds 16 MiB safety cap".to_string(),
             ));
         }
 
         let mut payload = vec![0_u8; payload_len];
-        read_exact_stream_until(
+        if let Err((_, err)) = read_exact_stream_until_counting(
             &mut self.stream,
             &mut self.preread_buf,
             &mut payload,
             deadline,
             "failed reading WS frame payload",
-        )?;
+        ) {
+            self.poison_stream();
+            return Err(err);
+        }
 
         Ok(RawServerWsFrame {
             fin,
@@ -343,50 +517,78 @@ impl LoopbackCdpClient {
     /// Reads one complete server-to-client WebSocket data message under `deadline`, servicing
     /// interleaved `0x9` `Ping` control frames (`0xA` `Pong`), failing immediately on `0x8`
     /// `Close`, and reassembling `FIN == 0` text/binary frames across `0x0` continuation frames up
-    /// to `MAX_WS_FRAME_BYTES` (`16 MiB`, `RT-35`, `RT-46`).
+    /// to `MAX_WS_FRAME_BYTES` (`16 MiB`) and `MAX_WS_FRAGMENTS` (`1,024`, `RT-35`, `RT-46`, `RT2-19`).
     pub(super) fn read_next_ws_message_until(
         &mut self,
         deadline: Instant,
     ) -> Result<(u8, Vec<u8>), WebMcpGateError> {
-        let mut active_fragment: Option<(u8, Vec<u8>)> = None;
+        if self.stream_poisoned {
+            return Err(WebMcpGateError::CdpTransport(
+                "CDP WebSocket stream is poisoned after prior framing/timeout desynchronization (fail-closed)"
+                    .to_string(),
+            ));
+        }
+        let mut active_fragment: Option<(u8, Vec<u8>, usize)> = None;
 
         loop {
-            let used_bytes = active_fragment.as_ref().map_or(0, |(_, buf)| buf.len());
+            let used_bytes = active_fragment.as_ref().map_or(0, |(_, buf, _)| buf.len());
             let remaining_cap = MAX_WS_FRAME_BYTES.checked_sub(used_bytes).ok_or_else(|| {
+                self.poison_stream();
                 WebMcpGateError::CdpTransport(
                     "reassembled CDP WebSocket message exceeds 16 MiB safety cap".to_string(),
                 )
             })?;
-            let frame = self.read_single_ws_frame_until(deadline, remaining_cap)?;
+            let frame = match self.read_single_ws_frame_until(deadline, remaining_cap) {
+                Ok(f) => f,
+                Err(err) => {
+                    if active_fragment.is_some() {
+                        self.poison_stream();
+                    }
+                    return Err(err);
+                }
+            };
 
             match frame.opcode {
                 0x8 => {
+                    self.poison_stream();
                     return Err(WebMcpGateError::CdpTransport(
                         "CDP WebSocket closed by peer".to_string(),
                     ));
                 }
                 0x9 => {
-                    self.handle_ping_frame_until(&frame.payload, deadline)?;
+                    if let Err(err) = self.handle_ping_frame_until(&frame.payload, deadline) {
+                        self.poison_stream();
+                        return Err(err);
+                    }
                     continue;
                 }
                 0xA => {
                     continue;
                 }
                 0x0 => {
-                    let Some((initial_opcode, mut acc)) = active_fragment.take() else {
+                    let Some((initial_opcode, mut acc, frag_count)) = active_fragment.take() else {
+                        self.poison_stream();
                         return Err(WebMcpGateError::CdpTransport(
                             "RFC 6455 §5.4 violation: unexpected continuation frame (opcode 0x0) without initial frame"
                                 .to_string(),
                         ));
                     };
+                    let next_count = frag_count.saturating_add(1);
+                    if next_count > MAX_WS_FRAGMENTS {
+                        self.poison_stream();
+                        return Err(WebMcpGateError::CdpTransport(format!(
+                            "CDP WebSocket fragmented message exceeded {MAX_WS_FRAGMENTS} fragment safety cap"
+                        )));
+                    }
                     acc.extend_from_slice(&frame.payload);
                     if frame.fin {
                         return Ok((initial_opcode, acc));
                     }
-                    active_fragment = Some((initial_opcode, acc));
+                    active_fragment = Some((initial_opcode, acc, next_count));
                 }
                 0x1 | 0x2 => {
                     if active_fragment.is_some() {
+                        self.poison_stream();
                         return Err(WebMcpGateError::CdpTransport(
                             "RFC 6455 §5.4 violation: new data frame received before fragmented message completed"
                                 .to_string(),
@@ -395,9 +597,10 @@ impl LoopbackCdpClient {
                     if frame.fin {
                         return Ok((frame.opcode, frame.payload));
                     }
-                    active_fragment = Some((frame.opcode, frame.payload));
+                    active_fragment = Some((frame.opcode, frame.payload, 1));
                 }
                 other => {
+                    self.poison_stream();
                     return Err(WebMcpGateError::CdpTransport(format!(
                         "RFC 6455 §5.2 violation: unsupported WebSocket opcode 0x{other:x}"
                     )));
@@ -424,6 +627,11 @@ impl LoopbackCdpClient {
         params: Value,
         command_timeout: Duration,
     ) -> Result<Value, WebMcpGateError> {
+        if self.stream_poisoned {
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "CDP {method} rejected: WebSocket stream is poisoned after prior framing/timeout desynchronization (fail-closed)"
+            )));
+        }
         let deadline = Instant::now() + command_timeout.max(Duration::from_millis(1));
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -614,7 +822,9 @@ impl LoopbackCdpClient {
                 }
             }
 
-            let frame_deadline = Instant::now() + self.timeout;
+            // RT2-19: Clamp per-frame deadline to the overall drain deadline so 1-byte trickles
+            // cannot extend the drain window by `self.timeout` (5s).
+            let frame_deadline = deadline.min(Instant::now() + self.timeout);
             match self.read_next_ws_message_until(frame_deadline) {
                 Ok((0x1, payload)) => {
                     let payload_len = payload.len();
@@ -673,6 +883,17 @@ impl LoopbackCdpClient {
                         .to_string(),
                 )
             })?;
+        // RT2-21: Immediately evaluate `PRIMORDIAL_FREEZE_BOOTSTRAP_JS` inside the newly created
+        // isolated world so primordials (`Object`, `Array`, `Set.prototype`, timers,
+        // `AbortController`) are frozen on already-loaded documents as well as future navigations.
+        let _ = self.send_cdp_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": PRIMORDIAL_FREEZE_BOOTSTRAP_JS,
+                "contextId": ctx_id,
+                "returnByValue": true,
+            }),
+        )?;
         self.isolated_world_context_id = Some(ctx_id);
         Ok(ctx_id)
     }

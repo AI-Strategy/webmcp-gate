@@ -2,7 +2,7 @@ use std::io::Read;
 
 use crate::error::WebMcpGateError;
 
-use super::{MAX_WS_FRAME_BYTES, RFC6455_WEBSOCKET_ACCEPT_GUID};
+use super::{MAX_WS_FRAGMENTS, MAX_WS_FRAME_BYTES, RFC6455_WEBSOCKET_ACCEPT_GUID};
 
 /// Encodes a masked client-to-server RFC 6455 frame with `FIN = 1` and the given `opcode`.
 #[must_use]
@@ -307,7 +307,9 @@ pub(super) fn read_single_server_ws_frame<R: Read>(
         }
     };
 
-    if payload_len > max_payload_bytes {
+    // RT2-19: Control frames (opcode >= 0x8) are already strictly bounded to <= 125 bytes in
+    // `parse_and_validate_ws_frame_header` and must not be rejected by data `remaining_cap`.
+    if opcode < 0x8 && payload_len > max_payload_bytes {
         return Err(WebMcpGateError::CdpTransport(
             "CDP WebSocket frame/message exceeds 16 MiB safety cap".to_string(),
         ));
@@ -343,6 +345,7 @@ pub fn read_server_ws_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), We
 
     let initial_opcode = first.opcode;
     let mut assembled = first.payload;
+    let mut fragment_count: usize = 1;
     loop {
         let remaining_cap = MAX_WS_FRAME_BYTES
             .checked_sub(assembled.len())
@@ -363,6 +366,12 @@ pub fn read_server_ws_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), We
                 "RFC 6455 §5.4 violation: new data frame received before fragmented message completed"
                     .to_string(),
             ));
+        }
+        fragment_count = fragment_count.saturating_add(1);
+        if fragment_count > MAX_WS_FRAGMENTS {
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "CDP WebSocket fragmented message exceeded {MAX_WS_FRAGMENTS} fragment safety cap"
+            )));
         }
         assembled.extend_from_slice(&next.payload);
         if next.fin {

@@ -65,6 +65,10 @@ pub const MAX_SKILL_PROMPT_ARG_CHARS: usize = 256;
 /// Maximum clock skew tolerated on `SignedSkillManifestProvenance` `issued_at_unix` (`30 seconds`).
 pub const MAX_SKILL_MANIFEST_CLOCK_SKEW_SECS: u64 = 30;
 
+/// Maximum permitted validity window (`expires_at_unix - issued_at_unix`) for a signed `SEP-2640`
+/// skill manifest provenance attestation (`24 hours`, `RT2-46`).
+pub const MAX_SKILL_MANIFEST_TTL_SECS: u64 = 86_400;
+
 /// Embedded `SKILL.md` playbook for Zero-Trust W3C WebMCP `document.modelContext` Progressive
 /// Discovery & RFC 8785 JCS + BLAKE3 Rug-Pull Pinning (`v0.4.0`).
 pub const WEBMCP_GATE_SKILL_MD: &str = concat!(
@@ -197,9 +201,77 @@ pub struct ValidatedSkillBundle {
     pub size: usize,
 }
 
+/// Strict `RT2-46` manifest validator for `SEP-2640` `SkillFrontmatter`:
+/// - Rejects `\r`/`\n` line breaks in single-line metadata fields (`name`, `description`, `license`,
+///   `compatibility`, `metadata` keys & values),
+/// - Rejects empty `allowed_tools` (zero ambient authority), wildcard `*`, whitespace-padded,
+///   newline-bearing, or duplicate `allowed_tools` entries, and
+/// - Enforces `skill://` URI scheme.
+pub fn validate_skill_manifest_strict(
+    uri: &str,
+    frontmatter: &SkillFrontmatter,
+) -> Result<(), WebMcpGateError> {
+    if !uri.starts_with("skill://") || uri.len() <= "skill://".len() || uri.contains(['\r', '\n']) {
+        return Err(WebMcpGateError::AttestationError(format!(
+            "invalid SEP-2640 skill URI '{uri}' (must start with 'skill://' without CR/LF)"
+        )));
+    }
+    let check_single_line = |field: &str, value: &str| -> Result<(), WebMcpGateError> {
+        if value.contains(['\r', '\n']) {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "SEP-2640 skill field '{field}' must not contain CR/LF newlines (RT2-46)"
+            )));
+        }
+        reject_schema_unicode_and_controls(field, value, true)?;
+        Ok(())
+    };
+    check_single_line("skill.frontmatter.name", &frontmatter.name)?;
+    check_single_line("skill.frontmatter.description", &frontmatter.description)?;
+    if let Some(ref lic) = frontmatter.license {
+        check_single_line("skill.frontmatter.license", lic)?;
+    }
+    if let Some(ref compat) = frontmatter.compatibility {
+        check_single_line("skill.frontmatter.compatibility", compat)?;
+    }
+    for (k, v) in &frontmatter.metadata {
+        check_single_line("skill.frontmatter.metadata.key", k)?;
+        check_single_line(&format!("skill.frontmatter.metadata.{k}"), v)?;
+    }
+    if frontmatter.allowed_tools.is_empty() {
+        return Err(WebMcpGateError::AttestationError(format!(
+            "SEP-2640 skill '{}' must declare at least one explicit non-wildcard allowed_tools entry (RT2-46)",
+            frontmatter.name
+        )));
+    }
+    let mut seen_tools = BTreeSet::new();
+    for entry in &frontmatter.allowed_tools {
+        if entry.is_empty()
+            || entry != entry.trim()
+            || entry.len() > 64
+            || entry.contains('*')
+            || entry.contains(['\r', '\n'])
+        {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "SEP-2640 skill '{}' contains invalid or wildcard allowed_tools entry '{entry}' (RT2-46)",
+                frontmatter.name
+            )));
+        }
+        reject_schema_unicode_and_controls("skill.frontmatter.allowed_tools", entry, true)?;
+        if !seen_tools.insert(entry.as_str()) {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "SEP-2640 skill '{}' contains duplicate allowed_tools entry '{entry}' (RT2-46)",
+                frontmatter.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ValidatedSkillBundle {
-    fn from_static(uri: &str, raw_md: &str) -> Result<Self, WebMcpGateError> {
+    /// Parses and strictly validates a raw `SEP-2640` `SKILL.md` document (`RT2-46`).
+    pub fn from_raw(uri: &str, raw_md: &str) -> Result<Self, WebMcpGateError> {
         let (frontmatter, body) = parse_safe_skill_markdown(raw_md)?;
+        validate_skill_manifest_strict(uri, &frontmatter)?;
         let digest = sha256_prefixed(raw_md.as_bytes());
         let size = raw_md.len();
         Ok(Self {
@@ -210,6 +282,10 @@ impl ValidatedSkillBundle {
             digest,
             size,
         })
+    }
+
+    fn from_static(uri: &str, raw_md: &str) -> Result<Self, WebMcpGateError> {
+        Self::from_raw(uri, raw_md)
     }
 
     /// Returns `true` iff `requested_tool_name` is explicitly permitted by this skill's
@@ -297,10 +373,16 @@ impl SignedSkillManifestProvenance {
         issued_at_unix: u64,
         expires_at_unix: u64,
     ) -> Result<Self, WebMcpGateError> {
+        validate_skill_manifest_strict(&bundle.uri, &bundle.frontmatter)?;
         if expires_at_unix <= issued_at_unix {
             return Err(WebMcpGateError::AttestationError(
                 "skill manifest provenance expires_at_unix must exceed issued_at_unix".to_string(),
             ));
+        }
+        if expires_at_unix.saturating_sub(issued_at_unix) > MAX_SKILL_MANIFEST_TTL_SECS {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "skill manifest provenance TTL exceeds {MAX_SKILL_MANIFEST_TTL_SECS}s safety cap"
+            )));
         }
         let _ = CanonicalHex64::parse_prefixed(&bundle.digest, "sha256:")?;
         if bundle.size != bundle.full_markdown.len() {
@@ -342,9 +424,32 @@ impl SignedSkillManifestProvenance {
         expected_vk_bytes: &[u8; 32],
         now_unix: u64,
     ) -> Result<JwsHeader, WebMcpGateError> {
+        validate_skill_manifest_strict(&bundle.uri, &bundle.frontmatter)?;
         if self.claims.expires_at_unix <= self.claims.issued_at_unix {
             return Err(WebMcpGateError::AttestationError(
                 "skill manifest provenance has invalid expiry window".to_string(),
+            ));
+        }
+        if self
+            .claims
+            .expires_at_unix
+            .saturating_sub(self.claims.issued_at_unix)
+            > MAX_SKILL_MANIFEST_TTL_SECS
+        {
+            return Err(WebMcpGateError::AttestationError(format!(
+                "skill manifest provenance TTL exceeds {MAX_SKILL_MANIFEST_TTL_SECS}s safety cap"
+            )));
+        }
+        if self.claims.allowed_tools.is_empty()
+            || self
+                .claims
+                .allowed_tools
+                .iter()
+                .any(|t| t.is_empty() || t.contains('*') || t.contains(['\r', '\n']))
+        {
+            return Err(WebMcpGateError::AttestationError(
+                "skill manifest provenance contains invalid or wildcard allowed_tools (RT2-46)"
+                    .to_string(),
             ));
         }
         if self.claims.issued_at_unix > now_unix.saturating_add(MAX_SKILL_MANIFEST_CLOCK_SKEW_SECS)
@@ -637,6 +742,132 @@ pub fn try_build_skills_list_from_raw(sources: &[(&str, &str)]) -> Result<Value,
         "ttlMs": SKILL_MANIFEST_TTL_MS,
         "cacheScope": "public"
     }))
+}
+
+/// Builds a gate-signed `SEP-2640` `skills/list` payload embedding detached-JWS
+/// [`SignedSkillManifestProvenance`] (`typ = "mcp-skill-manifest+jws"`) on every skill entry (`RT2-46`).
+pub fn try_build_signed_skills_list_from_raw(
+    sources: &[(&str, &str)],
+    signer: &Ed25519Identity,
+    now_unix: u64,
+) -> Result<Value, (i32, String)> {
+    let bundles = validate_skill_sources(sources)
+        .map_err(|e| (-32603, format!("Internal skill validation error: {e}")))?;
+    let ttl_secs = (SKILL_MANIFEST_TTL_MS / 1_000).max(1);
+    let expires_at_unix = now_unix.saturating_add(ttl_secs);
+    let mut skills = Vec::with_capacity(bundles.len());
+    for b in bundles {
+        let provenance =
+            SignedSkillManifestProvenance::sign_bundle(&b, signer, now_unix, expires_at_unix)
+                .map_err(|e| (-32603, format!("Failed signing skill provenance: {e}")))?;
+        skills.push(json!({
+            "name": b.frontmatter.name,
+            "description": b.frontmatter.description,
+            "uri": b.uri,
+            "frontmatter": b.frontmatter,
+            "provenance": provenance,
+            "resources": [
+                {
+                    "uri": b.uri,
+                    "mimeType": "text/markdown",
+                    "digest": b.digest,
+                    "size": b.size
+                }
+            ],
+            "resultType": "complete",
+            "ttlMs": SKILL_MANIFEST_TTL_MS,
+            "cacheScope": "public"
+        }));
+    }
+
+    Ok(json!({
+        "skills": skills,
+        "resultType": "complete",
+        "ttlMs": SKILL_MANIFEST_TTL_MS,
+        "cacheScope": "public"
+    }))
+}
+
+/// Fallible gate-signed `SEP-2640` `skills/list` handler (`RT2-46`).
+pub fn try_handle_signed_skills_list(
+    signer: &Ed25519Identity,
+    now_unix: u64,
+) -> Result<Value, (i32, String)> {
+    try_build_signed_skills_list_from_raw(BUILTIN_SKILL_SOURCES, signer, now_unix)
+}
+
+/// Handles gate-signed `SEP-2640` `skills/get`, attaching a verified
+/// [`SignedSkillManifestProvenance`] detached-JWS envelope (`RT2-46`).
+pub fn handle_signed_skills_get(
+    uri_or_name: &str,
+    signer: &Ed25519Identity,
+    now_unix: u64,
+) -> Result<Value, (i32, String)> {
+    let b = resolve_skill_bundle(uri_or_name)?;
+    let ttl_secs = (SKILL_MANIFEST_TTL_MS / 1_000).max(1);
+    let provenance = SignedSkillManifestProvenance::sign_bundle(
+        &b,
+        signer,
+        now_unix,
+        now_unix.saturating_add(ttl_secs),
+    )
+    .map_err(|e| (-32603, format!("Failed signing skill provenance: {e}")))?;
+    Ok(json!({
+        "name": b.frontmatter.name,
+        "description": b.frontmatter.description,
+        "uri": b.uri,
+        "frontmatter": b.frontmatter,
+        "provenance": provenance,
+        "resources": [
+            {
+                "uri": b.uri,
+                "mimeType": "text/markdown",
+                "digest": b.digest,
+                "size": b.size,
+                "text": b.full_markdown
+            }
+        ],
+        "resultType": "complete",
+        "ttlMs": SKILL_MANIFEST_TTL_MS,
+        "cacheScope": "public"
+    }))
+}
+
+/// Cryptographically verifies a signed `SEP-2640` `skills/get` response payload (re-parsing
+/// `resources[0].text` via [`ValidatedSkillBundle::from_raw`] and verifying the detached
+/// `mcp-skill-manifest+jws` signature, expiry, SHA-256 digest, and `allowed_tools` parity, `RT2-46`).
+pub fn verify_signed_skill_payload(
+    payload: &Value,
+    expected_vk_bytes: &[u8; 32],
+    now_unix: u64,
+) -> Result<(ValidatedSkillBundle, SignedSkillManifestProvenance), WebMcpGateError> {
+    let uri = payload
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| WebMcpGateError::AttestationError("signed skill payload missing 'uri'".to_string()))?;
+    let raw_md = payload
+        .pointer("/resources/0/text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            WebMcpGateError::AttestationError(
+                "signed skill payload missing 'resources[0].text'".to_string(),
+            )
+        })?;
+    let prov_val = payload.get("provenance").ok_or_else(|| {
+        WebMcpGateError::AttestationError(
+            "signed skill payload missing required 'provenance' JWS attestation (RT2-46)"
+                .to_string(),
+        )
+    })?;
+    let provenance: SignedSkillManifestProvenance = serde_json::from_value(prov_val.clone())
+        .map_err(|e| {
+            WebMcpGateError::AttestationError(format!(
+                "invalid SignedSkillManifestProvenance in skill payload: {e}"
+            ))
+        })?;
+    let bundle = ValidatedSkillBundle::from_raw(uri, raw_md)?;
+    let _ = provenance.verify_against_bundle(&bundle, expected_vk_bytes, now_unix)?;
+    Ok((bundle, provenance))
 }
 
 /// Fallible `SEP-2640` `skills/list` handler propagating `builtin_validated_skills()` failures as
@@ -1601,6 +1832,98 @@ mod tests {
             provenance
                 .verify_against_bundle(&tampered_bundle, &vk, now + 10)
                 .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt2_46_strict_manifest_validation_and_signed_skills_jws_verification()
+    -> Result<(), WebMcpGateError> {
+        // 1. Wildcard `*` in `allowed-tools` MUST fail closed in `ValidatedSkillBundle::from_raw`.
+        let wildcard_md = concat!(
+            "---\n",
+            "name: bad-wildcard\n",
+            "description: \"Attempts wildcard capability escalation.\"\n",
+            "allowed-tools:\n",
+            "  - \"*\"\n",
+            "---\n",
+            "# Bad Skill\n"
+        );
+        assert!(ValidatedSkillBundle::from_raw("skill://bad-wildcard/SKILL.md", wildcard_md).is_err());
+
+        // 2. Empty `allowed-tools` MUST fail closed.
+        let empty_tools_md = concat!(
+            "---\n",
+            "name: empty-tools\n",
+            "description: \"No tools declared.\"\n",
+            "allowed-tools: []\n",
+            "---\n",
+            "# Empty\n"
+        );
+        assert!(
+            ValidatedSkillBundle::from_raw("skill://empty-tools/SKILL.md", empty_tools_md).is_err()
+        );
+
+        // 3. Newline in single-line metadata value MUST fail closed.
+        let newline_meta_md = concat!(
+            "---\n",
+            "name: newline-meta\n",
+            "description: \"Safe description\"\n",
+            "allowed-tools:\n",
+            "  - webmcp_status\n",
+            "metadata:\n",
+            "  note: \"line1\\nline2\"\n",
+            "---\n",
+            "# Body\n"
+        );
+        assert!(
+            ValidatedSkillBundle::from_raw("skill://newline-meta/SKILL.md", newline_meta_md)
+                .is_err()
+        );
+
+        // 4. Signed `skills/list` and `skills/get` emit verifiable detached-JWS provenance.
+        let signer = Ed25519Identity::derive_scoped(
+            "webmcp-gate.skills.rt2-46.v1",
+            "gate-skill-kid-rt2-46",
+            b"webmcp-gate-rt2-46-skill-signer-seed-32bytes!",
+        );
+        let vk = signer.verifying_key_bytes();
+        let now = 1_790_000_000_u64;
+
+        let list_payload = try_handle_signed_skills_list(&signer, now)
+            .map_err(|(_, msg)| WebMcpGateError::AttestationError(msg))?;
+        let skills_arr = list_payload
+            .get("skills")
+            .and_then(Value::as_array)
+            .ok_or_else(|| WebMcpGateError::InvalidJson("missing skills array".to_string()))?;
+        assert_eq!(skills_arr.len(), 3);
+        for entry in skills_arr {
+            assert!(entry.get("provenance").is_some());
+        }
+
+        let get_payload = handle_signed_skills_get("webmcp-gate", &signer, now)
+            .map_err(|(_, msg)| WebMcpGateError::AttestationError(msg))?;
+        let (bundle, provenance) = verify_signed_skill_payload(&get_payload, &vk, now + 5)?;
+        assert_eq!(bundle.frontmatter.name, "webmcp-gate");
+        assert_eq!(provenance.signer_kid, signer.kid());
+
+        // Tampering with the signed payload's text fails JWS/SHA-256 verification!
+        let mut tampered_payload = get_payload.clone();
+        if let Some(text) = tampered_payload.pointer_mut("/resources/0/text") {
+            *text = Value::String(format!("{}<!-- tampered -->", bundle.full_markdown));
+        }
+        assert!(verify_signed_skill_payload(&tampered_payload, &vk, now + 5).is_err());
+
+        // Excessive TTL (> 86_400s) fails closed.
+        assert!(
+            SignedSkillManifestProvenance::sign_bundle(
+                &bundle,
+                &signer,
+                now,
+                now + MAX_SKILL_MANIFEST_TTL_SECS + 1
+            )
+            .is_err()
         );
 
         Ok(())

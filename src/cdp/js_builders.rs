@@ -367,9 +367,11 @@ pub fn build_chrome160_execute_tool_with_signal_js(
     () => controller.abort(new DOMException('WebMCP tool execution timed out', 'TimeoutError')),
     {abort_timeout_ms}
   );
+  const preExecHref = typeof location !== 'undefined' ? String(location.href || '') : '';
   try {{
     const result = await document.modelContext.executeTool(target, parsedInput, {{ signal: controller.signal }});
-    const navigationTriggered = (result === null);
+    const postExecHref = typeof location !== 'undefined' ? String(location.href || '') : '';
+    const navigationTriggered = (preExecHref !== '' && postExecHref !== '' && postExecHref !== preExecHref);
     return JSON.stringify({{
       ok: true,
       origin: targetOrigin,
@@ -482,35 +484,80 @@ pub(super) fn build_chrome160_pinned_execute_tool_with_signal_js(
       const fName = String(getAttr(form, 'toolname') || '').trim();
       const fDesc = String(getAttr(form, 'tooldescription') || '').trim();
       if (fName === {encoded_name} && fDesc) {{
+        // RT2-21: Reject submitter `formaction` overrides or cross-origin `<form action>` rug-pulls.
+        const formActionOverrides = typeof Element !== 'undefined' && typeof Element.prototype.querySelectorAll === 'function'
+          ? Array.from(Element.prototype.querySelectorAll.call(form, '[formaction]'))
+          : [];
+        if (formActionOverrides.length > 0) {{
+          return JSON.stringify({{
+            ok: false,
+            rugPull: true,
+            origin: targetOrigin,
+            error: 'declarative form contains disallowed submitter formaction override',
+          }});
+        }}
+        const rawFormAction = String(getAttr(form, 'action') || '').trim();
+        if (rawFormAction !== '') {{
+          try {{
+            const resolvedFormUrl = new URL(rawFormAction, pageOrigin);
+            if (resolvedFormUrl.origin !== pageOrigin) {{
+              return JSON.stringify({{
+                ok: false,
+                rugPull: true,
+                origin: targetOrigin,
+                error: 'declarative form action origin drifted from pinned page origin',
+              }});
+            }}
+          }} catch (_) {{
+            return JSON.stringify({{
+              ok: false,
+              rugPull: true,
+              origin: targetOrigin,
+              error: 'declarative form action URL is invalid',
+            }});
+          }}
+        }}
         matchedForm = {{ autosubmit: Boolean(hasAttr(form, 'toolautosubmit')) }};
         break;
       }}
     }}
   }}
-  const rawAutosubmit = typeof target.annotations?.autosubmit === 'boolean' ? target.annotations.autosubmit : undefined;
-  const effectiveAutosubmit = matchedForm !== undefined ? matchedForm.autosubmit : rawAutosubmit;
-  const liveAnnotations = {{
-    readOnlyHint: Boolean(target.annotations?.readOnlyHint),
-    untrustedContentHint: true,
-    consequentialHint: Boolean(target.annotations?.consequentialHint),
-    debugging: Boolean(target.annotations?.debugging),
+  // RT2-21: Clone descriptor properties once into null-prototype snapshots before canonical
+  // digest verification so stateful JS getters cannot mutate values between check and execution.
+  const clonePlain = (v, depth) => {{
+    if (depth > 32 || v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map((item) => clonePlain(item, depth + 1));
+    const out = Object.create(null);
+    for (const k of Object.keys(v)) {{
+      if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {{
+        out[k] = clonePlain(v[k], depth + 1);
+      }}
+    }}
+    return out;
   }};
+  const snapAnn = target.annotations && typeof target.annotations === 'object' ? target.annotations : Object.create(null);
+  const rawAutosubmit = typeof snapAnn.autosubmit === 'boolean' ? snapAnn.autosubmit : undefined;
+  const effectiveAutosubmit = matchedForm !== undefined ? matchedForm.autosubmit : rawAutosubmit;
+  const liveAnnotations = Object.create(null);
+  liveAnnotations.readOnlyHint = Boolean(snapAnn.readOnlyHint);
+  liveAnnotations.untrustedContentHint = true;
+  liveAnnotations.consequentialHint = Boolean(snapAnn.consequentialHint);
+  liveAnnotations.debugging = Boolean(snapAnn.debugging);
   if (effectiveAutosubmit !== undefined) {{
     liveAnnotations.autosubmit = effectiveAutosubmit;
   }}
   const liveSourceKind = matchedForm !== undefined
     ? {{ kind: 'declarativeForm', autosubmit: matchedForm.autosubmit, backendNodeId: {expected_backend_node_id} }}
     : {{ kind: 'imperative' }};
-  const liveSnapshot = {{
-    origin: targetOrigin,
-    name: String(target.name ?? ''),
-    title: String(target.title ?? ''),
-    description: String(target.description ?? ''),
-    annotations: liveAnnotations,
-    inputSchema: target.inputSchema ?? {{}},
-    outputSchema: target.outputSchema ?? null,
-    sourceKind: liveSourceKind,
-  }};
+  const liveSnapshot = Object.create(null);
+  liveSnapshot.origin = targetOrigin;
+  liveSnapshot.name = String(target.name ?? '');
+  liveSnapshot.title = String(target.title ?? '');
+  liveSnapshot.description = String(target.description ?? '');
+  liveSnapshot.annotations = liveAnnotations;
+  liveSnapshot.inputSchema = clonePlain(target.inputSchema ?? {{}}, 0);
+  liveSnapshot.outputSchema = target.outputSchema == null ? null : clonePlain(target.outputSchema, 0);
+  liveSnapshot.sourceKind = liveSourceKind;
   const liveCanonical = canonicalJson(liveSnapshot);
   if (liveCanonical !== {encoded_expected_canonical}) {{
     return JSON.stringify({{
@@ -527,9 +574,11 @@ pub(super) fn build_chrome160_pinned_execute_tool_with_signal_js(
     () => controller.abort(new DOMException('WebMCP tool execution timed out', 'TimeoutError')),
     {abort_timeout_ms}
   );
+  const preExecHref = typeof location !== 'undefined' ? String(location.href || '') : '';
   try {{
     const result = await document.modelContext.executeTool(target, parsedInput, {{ signal: controller.signal }});
-    const navigationTriggered = (result === null);
+    const postExecHref = typeof location !== 'undefined' ? String(location.href || '') : '';
+    const navigationTriggered = (preExecHref !== '' && postExecHref !== '' && postExecHref !== preExecHref);
     return JSON.stringify({{
       ok: true,
       origin: targetOrigin,

@@ -34,14 +34,14 @@ pub fn build_seller_webmcp_http_headers(
                 }
                 let mut clean_tokens = Vec::with_capacity(tokens.len());
                 for tok in tokens {
-                    clean_tokens.push(validate_origin_trial_token(tok)?);
+                    clean_tokens.push(validate_origin_trial_token_for_mode(tok, false)?);
                 }
                 headers.push(("Origin-Trial".to_string(), clean_tokens.join(", ")));
             }
             OriginTrialDeliveryMode::ThirdPartyExternalScript { token } => {
-                // Validate token syntax fail-closed, but NEVER emit `Origin-Trial` HTTP header
-                // because Chrome ignores/rejects 3P OT tokens delivered on host HTTP headers.
-                let _ = validate_origin_trial_token(token)?;
+                // Validate token syntax & `isThirdParty` parity fail-closed, but NEVER emit
+                // `Origin-Trial` HTTP header because Chrome ignores/rejects 3P OT tokens on host headers.
+                let _ = validate_origin_trial_token_for_mode(token, true)?;
             }
         }
     }
@@ -80,7 +80,7 @@ pub fn render_first_party_origin_trial_meta_tags_html(
             }
             let mut lines = Vec::with_capacity(tokens.len());
             for tok in tokens {
-                let validated = validate_origin_trial_token(tok)?;
+                let validated = validate_origin_trial_token_for_mode(tok, false)?;
                 let escaped = escape_html(validated);
                 lines.push(format!(
                     r#"<meta http-equiv="origin-trial" content="{escaped}">"#
@@ -110,7 +110,7 @@ pub fn render_third_party_origin_trial_loader_js_for_provider(
     provider: OriginTrialProvider,
     token: &str,
 ) -> Result<String, WebMcpGateError> {
-    let validated = validate_origin_trial_token(token)?;
+    let validated = validate_origin_trial_token_for_mode(token, true)?;
     let encoded_token = serialize_json_for_inline_script(validated)?;
     Ok(format!(
         r#"(() => {{
@@ -159,7 +159,7 @@ pub fn render_multi_browser_origin_trial_meta_tags_html(
     }
     let mut lines = Vec::with_capacity(provider_tokens.len() * 2);
     for (provider, tok) in provider_tokens {
-        let validated = validate_origin_trial_token(tok)?;
+        let validated = validate_origin_trial_token_for_mode(tok, false)?;
         let escaped = escape_html(validated);
         lines.push(format!(
             "<!-- {browser} WebMCP Origin Trial ({trial_id}, {browser} {min_ver}+) -->",
