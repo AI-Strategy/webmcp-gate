@@ -1144,6 +1144,16 @@ fn refill_preread_until(
                 return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "{context} timed out (wall-clock deadline exceeded: {e})"
+                )));
+            }
             Err(e) => {
                 return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
             }
@@ -1202,6 +1212,16 @@ fn read_exact_stream_until(
                 dst = &mut dst[n..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "{context} timed out (wall-clock deadline exceeded: {e})"
+                )));
+            }
             Err(e) => {
                 return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
             }
@@ -3036,6 +3056,7 @@ impl LoopbackCdpClient {
                 Err(WebMcpGateError::CdpTransport(ref msg))
                     if contains_ignore_ascii_case(msg, "timed out")
                         || contains_ignore_ascii_case(msg, "would block")
+                        || contains_ignore_ascii_case(msg, "resource temporarily unavailable")
                         || contains_ignore_ascii_case(msg, "wall-clock deadline")
                         || msg.contains("10060") =>
                 {
