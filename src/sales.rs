@@ -43,6 +43,24 @@
 //!   - `SOTA-04` & `SOTA-10`: CaMeL [`ProvenanceRecord`] quote pinning, FIDO AP2 v0.2 salted `_sd`
 //!     selective-disclosure [`SdJwtDisclosure`] (`max_amount_minor` privacy), and FIDO2/WebAuthn
 //!     `UP=1, UV=1` hardware [`WebAuthnHitlAssertion`] verification.
+//! - **Wave 3 Bounds, `x402` v1/v2 Resource/Header Parity, Tenant Idempotency & SSRF Guard (`v0.4.0` — `RT-35`–`RT-38`):**
+//!   - `RT-35`: Bounded deterministic `BTreeMap`-backed [`BoundedLruMap`] capacities on
+//!     [`IdempotencyLedger`] ([`MAX_IDEMPOTENCY_ENTRIES`] = `16,384`) and [`X402ReplayLedger`]
+//!     ([`MAX_X402_REPLAY_ENTRIES`] = `16,384`) prevent memory-exhaustion DoS without non-deterministic
+//!     hash iteration.
+//!   - `RT-36`: Strict HTTP header-to-[`X402ProtocolVersion`] parity (`PAYMENT-SIGNATURE` /
+//!     `PAYMENT-RESPONSE` / `PAYMENT-REQUIRED` <-> `V2`; `X-PAYMENT` / `X-PAYMENT-RESPONSE` /
+//!     `X-PAYMENT-REQUIRED` <-> `V1`), `resource_uri` cryptographic binding inside
+//!     [`X402PaymentProof`] JCS claims, [`MAX_X402_CLOCK_SKEW_SECS`] (`30s`) future-dating rejection,
+//!     `self.validate(...)` enforcement inside `encode_header`, [`CanonicalHex64`] digest validation,
+//!     and `(facilitator_or_network, challenge_id, nonce)` single-use tracking in [`X402ReplayLedger`].
+//!   - `RT-37`: [`IdempotencyLedger`] keys are tenant- and merchant-scoped by
+//!     `(CompanyId, PrincipalId, String)` over strict `1..=128` printable non-whitespace ASCII tokens,
+//!     redacting stored checkout hashes from [`WebMcpGateError::IdempotencyConflict`] to eliminate
+//!     cross-tenant probing oracles, and committing ledger mutations strictly *after*
+//!     [`SignedAuditReceipt`] sealing succeeds.
+//!   - `RT-38`: [`reject_confused_deputy_metadata`] enforces a `depth <= 16` recursion cap and runs
+//!     [`validate_external_https_url`] across all URL/URI fields and embedded URL tokens.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,8 +70,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub use crate::a2a::MidChainFailureTaint;
 use crate::a2a::{A2aArtifact, A2aPart, TaskState, build_hitl_challenge_artifact};
+pub use crate::a2a::{MidChainFailureTaint, validate_external_https_url};
 use crate::attestation::{
     Ed25519Identity, JwsArtifactTyp, SignedAuditReceipt, base64url_decode, base64url_encode,
     verify_detached_jws_with_typ,
@@ -94,11 +112,26 @@ pub const X402_HEADER_PAYMENT_SIGNATURE: &str = "PAYMENT-SIGNATURE";
 /// HTTP response header carrying an `x402` v2 [`X402SettlementReceipt`].
 pub const X402_HEADER_PAYMENT_RESPONSE: &str = "PAYMENT-RESPONSE";
 
+/// Legacy `x402/v1` HTTP 402 response header carrying an [`X402Challenge`] (`RT-36`).
+pub const X402_V1_HEADER_PAYMENT_REQUIRED: &str = "X-PAYMENT-REQUIRED";
+
 /// Legacy `x402/v1` HTTP request header carrying an [`X402PaymentProof`].
 pub const X402_V1_HEADER_PAYMENT: &str = "X-PAYMENT";
 
 /// Legacy `x402/v1` HTTP response header carrying an [`X402SettlementReceipt`].
 pub const X402_V1_HEADER_PAYMENT_RESPONSE: &str = "X-PAYMENT-RESPONSE";
+
+/// Maximum entries retained per [`IdempotencyLedger`] collection (`RT-35`).
+pub const MAX_IDEMPOTENCY_ENTRIES: usize = 16_384;
+
+/// Maximum spent proof entries retained in [`X402ReplayLedger`] (`RT-35`).
+pub const MAX_X402_REPLAY_ENTRIES: usize = 16_384;
+
+/// Maximum tolerated forward clock skew (`30` seconds) on `issued_at_unix` claims (`RT-36`).
+pub const MAX_X402_CLOCK_SKEW_SECS: u64 = 30;
+
+/// Maximum byte length of a printable non-whitespace ASCII idempotency/nonce token (`RT-37`).
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 
 const CASE_INSENSITIVE_SECRET_PREFIXES: &[&str] = &[
     "sk_live_",
@@ -144,6 +177,14 @@ const CONFUSED_DEPUTY_FORBIDDEN_COLLAPSED_KEYS: &[&str] = &[
     "callbackuri",
     "postbackurl",
     "replytourl",
+    "notifyurl",
+    "notifyuri",
+    "redirecturl",
+    "redirecturi",
+    "returnurl",
+    "returnuri",
+    "pingbackurl",
+    "statuscallback",
     "internalmcp",
     "mcpendpoint",
     "cdpendpoint",
@@ -159,10 +200,32 @@ const CONFUSED_DEPUTY_FORBIDDEN_VALUE_PATTERNS: &[&str] = &[
     "wss://[::1]",
     "http://[::1]",
     "ws://localhost",
+    "wss://localhost",
     "http://localhost",
     "internal_mcp",
     "mcp://",
+    "stdio://",
     "169.254.169.254",
+    "169.254.170.2",
+    "metadata.google.internal",
+];
+
+const CONFUSED_DEPUTY_FORBIDDEN_SCHEME_PREFIXES: &[&str] = &[
+    "http://",
+    "ws://",
+    "wss://",
+    "file:",
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "gopher://",
+    "dict://",
+    "ftp://",
+    "ldap://",
+    "ldaps://",
+    "mcp://",
+    "stdio://",
+    "telnet://",
 ];
 
 fn default_vct_intent() -> String {
@@ -633,9 +696,84 @@ pub fn validate_tokenized_instrument_ref(instrument_ref: &str) -> Result<(), Web
     Ok(())
 }
 
+/// Validates that `raw` is a `1..=128` byte printable ASCII token containing zero leading,
+/// trailing, or interior whitespace and zero control characters (`RT-36`, `RT-37`).
+pub fn validate_idempotency_token(field_label: &str, raw: &str) -> Result<(), WebMcpGateError> {
+    if raw.is_empty() || raw.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "{field_label} length must be within 1..={MAX_IDEMPOTENCY_KEY_BYTES} printable ASCII bytes"
+        )));
+    }
+    if !raw.is_ascii() || raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "{field_label} must contain only printable non-whitespace ASCII tokens (0x21..=0x7E)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_metadata_string_urls(s: &str, require_direct_url: bool) -> Result<(), WebMcpGateError> {
+    let lower = s.to_ascii_lowercase();
+    for pat in CONFUSED_DEPUTY_FORBIDDEN_VALUE_PATTERNS {
+        if lower.contains(pat) {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "Confused-Deputy guard blocked forbidden loopback/internal-MCP pattern '{pat}' in checkout arguments"
+            )));
+        }
+    }
+    let trimmed_lower = lower.trim_start();
+    for scheme in CONFUSED_DEPUTY_FORBIDDEN_SCHEME_PREFIXES {
+        if trimmed_lower.starts_with(scheme) {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "Confused-Deputy guard blocked disallowed URI scheme '{scheme}' in checkout metadata"
+            )));
+        }
+    }
+    if require_direct_url {
+        validate_external_https_url(s).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "Confused-Deputy SSRF guard rejected URL field value '{s}': {e}"
+            ))
+        })?;
+        return Ok(());
+    }
+    if s.contains("://") {
+        if !s.chars().any(|c| c.is_ascii_whitespace()) {
+            validate_external_https_url(s).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "Confused-Deputy SSRF guard rejected metadata URL '{s}': {e}"
+                ))
+            })?;
+        } else {
+            for raw_tok in s.split_ascii_whitespace() {
+                let tok = raw_tok
+                    .trim_start_matches(['"', '\'', '<', '('])
+                    .trim_end_matches(['"', '\'', '>', ')', ',', ';']);
+                let tok_lower = tok.to_ascii_lowercase();
+                for scheme in CONFUSED_DEPUTY_FORBIDDEN_SCHEME_PREFIXES {
+                    if tok_lower.starts_with(scheme) {
+                        return Err(WebMcpGateError::SalesMandateError(format!(
+                            "Confused-Deputy guard blocked embedded non-HTTPS URI '{tok}' in checkout metadata"
+                        )));
+                    }
+                }
+                if tok.contains("://") {
+                    validate_external_https_url(tok).map_err(|e| {
+                        WebMcpGateError::SalesMandateError(format!(
+                            "Confused-Deputy SSRF guard rejected embedded metadata URL '{tok}': {e}"
+                        ))
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recursively inspects arbitrary metadata or extra tool arguments (capped at depth `<= 16`, `RT-38`)
-/// and blocks Confused-Deputy transitive internal-MCP endpoints, loopback WebSockets, and outbound
-/// webhook callback URLs.
+/// and blocks Confused-Deputy transitive internal-MCP endpoints, loopback WebSockets, outbound
+/// webhook/redirect callback fields, and SSRF URLs targeting private, loopback, link-local, CGNAT,
+/// single-label, or non-HTTPS hosts.
 pub fn reject_confused_deputy_metadata(value: &Value) -> Result<(), WebMcpGateError> {
     reject_confused_deputy_metadata_inner(value, 0)
 }
@@ -651,17 +789,7 @@ fn reject_confused_deputy_metadata_inner(
     }
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
-        Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            for pat in CONFUSED_DEPUTY_FORBIDDEN_VALUE_PATTERNS {
-                if lower.contains(pat) {
-                    return Err(WebMcpGateError::SalesMandateError(format!(
-                        "Confused-Deputy guard blocked forbidden loopback/internal-MCP pattern '{pat}' in checkout arguments"
-                    )));
-                }
-            }
-            Ok(())
-        }
+        Value::String(s) => validate_metadata_string_urls(s, false),
         Value::Array(items) => {
             for item in items {
                 reject_confused_deputy_metadata_inner(item, depth + 1)?;
@@ -681,6 +809,17 @@ fn reject_confused_deputy_metadata_inner(
                             "Confused-Deputy guard blocked transitive webhook/MCP field '{key}'"
                         )));
                     }
+                }
+                let key_is_url_typed =
+                    collapsed_key.ends_with("url") || collapsed_key.ends_with("uri");
+                if key_is_url_typed && let Value::String(s) = val {
+                    if depth + 1 > MAX_METADATA_SCAN_DEPTH {
+                        return Err(WebMcpGateError::SalesMandateError(format!(
+                            "Confused-Deputy guard rejected metadata exceeding maximum recursion depth {MAX_METADATA_SCAN_DEPTH}"
+                        )));
+                    }
+                    validate_metadata_string_urls(s, true)?;
+                    continue;
                 }
                 reject_confused_deputy_metadata_inner(val, depth + 1)?;
             }
@@ -1036,6 +1175,7 @@ impl IntentMandate {
     pub fn sign_with(&mut self, signer: &Ed25519Identity) -> Result<String, WebMcpGateError> {
         let _ = PrincipalId::parse(&self.buyer_agent_id)?;
         let _ = CompanyId::parse(&self.buyer_company_id)?;
+        validate_idempotency_token("IntentMandate.nonce", &self.nonce)?;
         validate_currency_code(&self.currency)?;
         self.signer_kid = signer.kid().to_string();
         let jws = signer.sign_detached_jws_typed(
@@ -1056,6 +1196,7 @@ impl IntentMandate {
     ) -> Result<String, WebMcpGateError> {
         let _ = PrincipalId::parse(&self.buyer_agent_id)?;
         let _ = CompanyId::parse(&self.buyer_company_id)?;
+        validate_idempotency_token("IntentMandate.nonce", &self.nonce)?;
         validate_currency_code(&self.currency)?;
         let commitment = disclosure.compute_commitment_sha256()?;
         if self.vct == VCT_INTENT_MANDATE_V1 {
@@ -1106,6 +1247,7 @@ impl IntentMandate {
         }
         let _ = PrincipalId::parse(&self.buyer_agent_id)?;
         let _ = CompanyId::parse(&self.buyer_company_id)?;
+        validate_idempotency_token("IntentMandate.nonce", &self.nonce)?;
         if self.allowed_merchants.is_empty() {
             return Err(WebMcpGateError::SalesMandateError(
                 "IntentMandate allowed_merchants must not be empty".to_string(),
@@ -1148,6 +1290,12 @@ impl IntentMandate {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "IntentMandate '{}' expired at {} (now = {now_unix})",
                 self.mandate_id, self.expires_at_unix
+            )));
+        }
+        if self.issued_at_unix > now_unix.saturating_add(MAX_X402_CLOCK_SKEW_SECS) {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "IntentMandate '{}' issued_at_unix ({}) is future-dated beyond allowed clock skew ({now_unix} + {MAX_X402_CLOCK_SKEW_SECS}s)",
+                self.mandate_id, self.issued_at_unix
             )));
         }
 
@@ -1672,8 +1820,26 @@ impl PaymentMandate {
     /// `signer` using [`JwsArtifactTyp::Ap2PaymentMandate`], and returns `payment_hash_sha256`.
     pub fn sign_with(&mut self, signer: &Ed25519Identity) -> Result<String, WebMcpGateError> {
         validate_tokenized_instrument_ref(&self.payment_instrument_ref)?;
+        validate_idempotency_token("PaymentMandate.idempotency_key", &self.idempotency_key)?;
         let _ = PrincipalId::parse(&self.payee_merchant_id)?;
         let _ = validate_currency_code(&self.currency)?;
+        let _ = CanonicalHex64::parse(&self.intent_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "PaymentMandate invalid intent_hash_sha256: {e}"
+            ))
+        })?;
+        let _ = CanonicalHex64::parse(&self.checkout_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "PaymentMandate invalid checkout_hash_sha256: {e}"
+            ))
+        })?;
+        if let Some(ref th) = self.hitl_ticket_hash {
+            let _ = CanonicalHex64::parse(th).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "PaymentMandate invalid hitl_ticket_hash: {e}"
+                ))
+            })?;
+        }
         self.signer_kid = signer.kid().to_string();
         self.detached_jws = signer
             .sign_detached_jws_typed(&self.unsigned_claims(), JwsArtifactTyp::Ap2PaymentMandate)?;
@@ -1707,11 +1873,32 @@ impl PaymentMandate {
 
         let _ = PrincipalId::parse(&self.payee_merchant_id)?;
         validate_tokenized_instrument_ref(&self.payment_instrument_ref)?;
+        validate_idempotency_token("PaymentMandate.idempotency_key", &self.idempotency_key)?;
         let _ = validate_currency_code(&self.currency)?;
+        let _ = CanonicalHex64::parse(&self.intent_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "PaymentMandate invalid intent_hash_sha256: {e}"
+            ))
+        })?;
+        let _ = CanonicalHex64::parse(&self.checkout_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "PaymentMandate invalid checkout_hash_sha256: {e}"
+            ))
+        })?;
+        if let Some(ref th) = self.hitl_ticket_hash {
+            let _ = CanonicalHex64::parse(th).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "PaymentMandate invalid hitl_ticket_hash: {e}"
+                ))
+            })?;
+        }
 
-        if self.expires_at_unix <= self.issued_at_unix || now_unix >= self.expires_at_unix {
+        if self.expires_at_unix <= self.issued_at_unix
+            || now_unix >= self.expires_at_unix
+            || self.issued_at_unix > now_unix.saturating_add(MAX_X402_CLOCK_SKEW_SECS)
+        {
             return Err(WebMcpGateError::SalesMandateError(format!(
-                "PaymentMandate '{}' is expired or has invalid validity window",
+                "PaymentMandate '{}' is expired, future-dated, or has invalid validity window",
                 self.mandate_id
             )));
         }
@@ -2516,12 +2703,20 @@ impl HitlApprovalTicket {
                 "HitlApprovalTicket missing ticket_id, approver_id, or signer_kid".to_string(),
             ));
         }
-        if self.expires_at_unix <= self.issued_at_unix || now_unix >= self.expires_at_unix {
+        if self.expires_at_unix <= self.issued_at_unix
+            || now_unix >= self.expires_at_unix
+            || self.issued_at_unix > now_unix.saturating_add(MAX_X402_CLOCK_SKEW_SECS)
+        {
             return Err(WebMcpGateError::SalesMandateError(format!(
-                "HitlApprovalTicket '{}' expired at {} (now = {now_unix})",
+                "HitlApprovalTicket '{}' expired or future-dated at {} (now = {now_unix})",
                 self.ticket_id, self.expires_at_unix
             )));
         }
+        let _ = CanonicalHex64::parse(&self.checkout_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "HitlApprovalTicket invalid checkout_hash_sha256: {e}"
+            ))
+        })?;
         if self.checkout_hash_sha256 != expected_checkout_hash {
             return Err(WebMcpGateError::SalesMandateError(
                 "HitlApprovalTicket checkout_hash_sha256 mismatch (cart mutated after approval)"
@@ -3169,24 +3364,65 @@ impl SalesGatePolicy {
 
 const MAX_HNP_WINDOW_EVENTS_PER_BUCKET: usize = 4_096;
 
-/// Replay and mutated-retry prevention ledger tracking `(idempotency_key -> checkout_hash_sha256)`,
-/// spent [`IntentMandate`] nonces, spent [`HitlApprovalTicket`] IDs, single-spend accepted
-/// negotiation proposal hashes, and per-`(CompanyId, PrincipalId, CurrencyCode)` rolling cumulative
-/// HNP spend (`RT-04`, `RT-18`, `RT-19`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+fn default_unscoped_tenant_id() -> CompanyId {
+    CompanyId::parse("default_unscoped_tenant")
+        .unwrap_or_else(|_| unreachable!("static canonical CompanyId"))
+}
+
+fn default_unscoped_merchant_id() -> PrincipalId {
+    PrincipalId::parse("default_unscoped_merchant")
+        .unwrap_or_else(|_| unreachable!("static canonical PrincipalId"))
+}
+
+/// Bounded, tenant-scoped replay and mutated-retry prevention ledger tracking
+/// `((buyer_company_id, merchant_id, idempotency_key) -> checkout_hash_sha256)`, tenant-scoped
+/// spent [`IntentMandate`] nonces, tenant-scoped spent [`HitlApprovalTicket`] IDs, single-spend
+/// accepted negotiation proposal hashes, and per-`(CompanyId, PrincipalId, CurrencyCode)` rolling
+/// cumulative HNP spend (`RT-04`, `RT-18`, `RT-19`, `RT-35`, `RT-37`).
+#[derive(Debug, Clone)]
 pub struct IdempotencyLedger {
-    by_idempotency_key: BTreeMap<String, String>,
-    spent_intent_nonces: BTreeSet<String>,
-    spent_accepted_proposals: BTreeSet<String>,
-    spent_hitl_tickets: BTreeSet<String>,
-    rolling_hnp_spend: BTreeMap<(CompanyId, PrincipalId, CurrencyCode), Vec<(u64, u64)>>,
+    max_entries: usize,
+    by_idempotency_key: BoundedLruMap<(CompanyId, PrincipalId, String), String>,
+    spent_intent_nonces: BoundedLruMap<(CompanyId, PrincipalId, String), ()>,
+    spent_accepted_proposals: BoundedLruMap<String, ()>,
+    spent_hitl_tickets: BoundedLruMap<(CompanyId, String), ()>,
+    rolling_hnp_spend: BoundedLruMap<(CompanyId, PrincipalId, CurrencyCode), Vec<(u64, u64)>>,
+}
+
+impl Default for IdempotencyLedger {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IdempotencyLedger {
-    /// Creates an empty [`IdempotencyLedger`].
+    /// Default deterministic capacity ceiling per internal collection (`RT-35`).
+    pub const MAX_ENTRIES: usize = MAX_IDEMPOTENCY_ENTRIES;
+
+    /// Creates an empty [`IdempotencyLedger`] bounded to [`MAX_IDEMPOTENCY_ENTRIES`] (`16,384`).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_entries(Self::MAX_ENTRIES)
+    }
+
+    /// Creates an empty [`IdempotencyLedger`] with an explicit deterministic LRU capacity ceiling (`RT-35`).
+    #[must_use]
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            max_entries: cap,
+            by_idempotency_key: BoundedLruMap::without_ttl(cap),
+            spent_intent_nonces: BoundedLruMap::without_ttl(cap),
+            spent_accepted_proposals: BoundedLruMap::without_ttl(cap),
+            spent_hitl_tickets: BoundedLruMap::without_ttl(cap),
+            rolling_hnp_spend: BoundedLruMap::without_ttl(cap),
+        }
+    }
+
+    /// Configured maximum entries per bounded ledger map (`RT-35`).
+    #[must_use]
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     /// Number of settled idempotency keys recorded.
@@ -3201,28 +3437,144 @@ impl IdempotencyLedger {
         self.by_idempotency_key.is_empty()
     }
 
-    /// Returns the previously committed `checkout_hash_sha256` for `idempotency_key`, if any.
+    /// Tenant-scoped lookup of the previously committed `checkout_hash_sha256` for
+    /// `(buyer_company_id, merchant_id, idempotency_key)` (`RT-37`).
+    #[must_use]
+    pub fn lookup_checkout_hash_scoped(
+        &self,
+        buyer_company_id: &CompanyId,
+        merchant_id: &PrincipalId,
+        idempotency_key: &str,
+    ) -> Option<&str> {
+        let key = (
+            buyer_company_id.clone(),
+            merchant_id.clone(),
+            idempotency_key.to_string(),
+        );
+        self.by_idempotency_key.get_at(&key, 0).map(String::as_str)
+    }
+
+    /// Legacy unscoped lookup delegating to the default unscoped sentinel tenant/merchant pair.
     #[must_use]
     pub fn lookup_checkout_hash(&self, idempotency_key: &str) -> Option<&str> {
-        self.by_idempotency_key
-            .get(idempotency_key)
-            .map(String::as_str)
+        self.lookup_checkout_hash_scoped(
+            &default_unscoped_tenant_id(),
+            &default_unscoped_merchant_id(),
+            idempotency_key,
+        )
     }
 
     /// Returns `true` if `accepted_proposal_hash_sha256` has already settled (`RT-04`).
     #[must_use]
     pub fn is_accepted_proposal_spent(&self, accepted_proposal_hash_sha256: &str) -> bool {
         self.spent_accepted_proposals
-            .contains(accepted_proposal_hash_sha256)
+            .contains_key_at(&accepted_proposal_hash_sha256.to_string(), 0)
     }
 
-    /// Returns `true` if `ticket_id` has already settled (`RT-18`).
+    /// Returns `true` if `ticket_id` has already settled for `buyer_company_id` (`RT-18`, `RT-37`).
+    #[must_use]
+    pub fn is_hitl_ticket_spent_scoped(
+        &self,
+        buyer_company_id: &CompanyId,
+        ticket_id: &str,
+    ) -> bool {
+        self.spent_hitl_tickets
+            .contains_key_at(&(buyer_company_id.clone(), ticket_id.to_string()), 0)
+    }
+
+    /// Returns `true` if `ticket_id` has already settled in the default unscoped tenant bucket (`RT-18`).
     #[must_use]
     pub fn is_hitl_ticket_spent(&self, ticket_id: &str) -> bool {
-        self.spent_hitl_tickets.contains(ticket_id)
+        self.is_hitl_ticket_spent_scoped(&default_unscoped_tenant_id(), ticket_id)
     }
 
-    /// Verifies that neither `idempotency_key` nor `intent_nonce` has already been committed.
+    /// Read-only tenant-scoped conflict and freshness check (`RT-37`).
+    ///
+    /// Enforces `1..=128` printable non-whitespace ASCII token hygiene on `idempotency_key` and
+    /// `intent_nonce`, scopes collisions strictly to `(buyer_company_id, merchant_id, key)` so
+    /// Tenant A can never DoS or probe Tenant B, and **redacts** `existing_hash` from all
+    /// [`WebMcpGateError::IdempotencyConflict`] error strings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_fresh_scoped(
+        &self,
+        buyer_company_id: &CompanyId,
+        merchant_id: &PrincipalId,
+        idempotency_key: &str,
+        checkout_hash_sha256: &str,
+        intent_nonce: &str,
+        accepted_proposal_hash_sha256: Option<&str>,
+        hitl_ticket_id: Option<&str>,
+    ) -> Result<(), WebMcpGateError> {
+        validate_idempotency_token("idempotency_key", idempotency_key)?;
+        validate_idempotency_token("intent_nonce", intent_nonce)?;
+        if let Some(tid) = hitl_ticket_id {
+            validate_idempotency_token("hitl_ticket_id", tid)?;
+        }
+
+        let scoped_idem_key = (
+            buyer_company_id.clone(),
+            merchant_id.clone(),
+            idempotency_key.to_string(),
+        );
+        if let Some(existing_hash) = self.by_idempotency_key.get_at(&scoped_idem_key, 0) {
+            // RT-37 Zero Hash-Oracle: NEVER echo `existing_hash` or `checkout_hash_sha256` in errors!
+            let reason = if existing_hash == checkout_hash_sha256 {
+                "duplicate replay of already-settled idempotency_key (stored digest redacted)"
+                    .to_string()
+            } else {
+                "mutated checkout payload on retry for already-settled idempotency_key (stored digest redacted)"
+                    .to_string()
+            };
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: idempotency_key.to_string(),
+                reason,
+            });
+        }
+
+        let scoped_nonce_key = (
+            buyer_company_id.clone(),
+            merchant_id.clone(),
+            intent_nonce.to_string(),
+        );
+        if self
+            .spent_intent_nonces
+            .contains_key_at(&scoped_nonce_key, 0)
+        {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: idempotency_key.to_string(),
+                reason: "IntentMandate nonce has already been spent for this tenant/merchant scope"
+                    .to_string(),
+            });
+        }
+
+        if let Some(prop_hash) = accepted_proposal_hash_sha256 {
+            let _ = CanonicalHex64::parse(prop_hash)?;
+            if self
+                .spent_accepted_proposals
+                .contains_key_at(&prop_hash.to_string(), 0)
+            {
+                return Err(WebMcpGateError::IdempotencyConflict {
+                    idempotency_key: idempotency_key.to_string(),
+                    reason: "accepted negotiation proposal has already settled".to_string(),
+                });
+            }
+        }
+
+        if let Some(tid) = hitl_ticket_id
+            && self
+                .spent_hitl_tickets
+                .contains_key_at(&(buyer_company_id.clone(), tid.to_string()), 0)
+        {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: idempotency_key.to_string(),
+                reason: "HitlApprovalTicket has already been spent".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Legacy unscoped freshness check delegating to the default unscoped sentinel tenant/merchant pair.
     pub fn verify_fresh(
         &self,
         idempotency_key: &str,
@@ -3238,8 +3590,7 @@ impl IdempotencyLedger {
         )
     }
 
-    /// Verifies freshness across `idempotency_key`, `intent_nonce`, optional
-    /// `accepted_proposal_hash_sha256` (`RT-04`), and optional `hitl_ticket_id` (`RT-18`).
+    /// Legacy unscoped extended freshness check delegating to [`Self::verify_fresh_scoped`].
     pub fn verify_fresh_extended(
         &self,
         idempotency_key: &str,
@@ -3248,51 +3599,73 @@ impl IdempotencyLedger {
         accepted_proposal_hash_sha256: Option<&str>,
         hitl_ticket_id: Option<&str>,
     ) -> Result<(), WebMcpGateError> {
-        if idempotency_key.trim().is_empty() || idempotency_key != idempotency_key.trim() {
-            return Err(WebMcpGateError::SalesMandateError(
-                "idempotency_key must be non-empty without surrounding whitespace".to_string(),
-            ));
-        }
-        if let Some(existing_hash) = self.by_idempotency_key.get(idempotency_key) {
-            let reason = if existing_hash == checkout_hash_sha256 {
-                "duplicate replay of already-settled idempotency_key".to_string()
-            } else {
-                "mutated checkout payload on retry for already-settled idempotency_key".to_string()
-            };
-            return Err(WebMcpGateError::IdempotencyConflict {
-                idempotency_key: idempotency_key.to_string(),
-                reason,
-            });
-        }
-        if self.spent_intent_nonces.contains(intent_nonce) {
-            return Err(WebMcpGateError::IdempotencyConflict {
-                idempotency_key: idempotency_key.to_string(),
-                reason: format!("IntentMandate nonce '{intent_nonce}' has already been spent"),
-            });
-        }
+        self.verify_fresh_scoped(
+            &default_unscoped_tenant_id(),
+            &default_unscoped_merchant_id(),
+            idempotency_key,
+            checkout_hash_sha256,
+            intent_nonce,
+            accepted_proposal_hash_sha256,
+            hitl_ticket_id,
+        )
+    }
+
+    /// Atomically commits tenant-scoped `(buyer_company_id, merchant_id, idempotency_key)` and
+    /// spent nonces/proposals/tickets at `now_unix` (`RT-37`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_settlement_scoped(
+        &mut self,
+        buyer_company_id: &CompanyId,
+        merchant_id: &PrincipalId,
+        idempotency_key: &str,
+        checkout_hash_sha256: &str,
+        intent_nonce: &str,
+        accepted_proposal_hash_sha256: Option<&str>,
+        hitl_ticket_id: Option<&str>,
+        now_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        self.verify_fresh_scoped(
+            buyer_company_id,
+            merchant_id,
+            idempotency_key,
+            checkout_hash_sha256,
+            intent_nonce,
+            accepted_proposal_hash_sha256,
+            hitl_ticket_id,
+        )?;
+        self.by_idempotency_key.insert(
+            (
+                buyer_company_id.clone(),
+                merchant_id.clone(),
+                idempotency_key.to_string(),
+            ),
+            checkout_hash_sha256.to_string(),
+            now_unix,
+        );
+        self.spent_intent_nonces.insert(
+            (
+                buyer_company_id.clone(),
+                merchant_id.clone(),
+                intent_nonce.to_string(),
+            ),
+            (),
+            now_unix,
+        );
         if let Some(prop_hash) = accepted_proposal_hash_sha256 {
-            let _ = CanonicalHex64::parse(prop_hash)?;
-            if self.spent_accepted_proposals.contains(prop_hash) {
-                return Err(WebMcpGateError::IdempotencyConflict {
-                    idempotency_key: idempotency_key.to_string(),
-                    reason: format!(
-                        "accepted negotiation proposal '{prop_hash}' has already settled"
-                    ),
-                });
-            }
+            self.spent_accepted_proposals
+                .insert(prop_hash.to_string(), (), now_unix);
         }
-        if let Some(tid) = hitl_ticket_id
-            && self.spent_hitl_tickets.contains(tid)
-        {
-            return Err(WebMcpGateError::IdempotencyConflict {
-                idempotency_key: idempotency_key.to_string(),
-                reason: format!("HitlApprovalTicket '{tid}' has already been spent"),
-            });
+        if let Some(tid) = hitl_ticket_id {
+            self.spent_hitl_tickets.insert(
+                (buyer_company_id.clone(), tid.to_string()),
+                (),
+                now_unix,
+            );
         }
         Ok(())
     }
 
-    /// Atomically records `(idempotency_key -> checkout_hash_sha256)` and `intent_nonce` as spent.
+    /// Legacy unscoped settlement recorder delegating to [`Self::record_settlement_scoped`].
     pub fn record_settlement(
         &mut self,
         idempotency_key: &str,
@@ -3308,8 +3681,7 @@ impl IdempotencyLedger {
         )
     }
 
-    /// Atomically records `idempotency_key`, `intent_nonce`, optional
-    /// `accepted_proposal_hash_sha256`, and optional `hitl_ticket_id` as spent.
+    /// Legacy unscoped extended settlement recorder delegating to [`Self::record_settlement_scoped`].
     pub fn record_settlement_extended(
         &mut self,
         idempotency_key: &str,
@@ -3318,25 +3690,16 @@ impl IdempotencyLedger {
         accepted_proposal_hash_sha256: Option<&str>,
         hitl_ticket_id: Option<&str>,
     ) -> Result<(), WebMcpGateError> {
-        self.verify_fresh_extended(
+        self.record_settlement_scoped(
+            &default_unscoped_tenant_id(),
+            &default_unscoped_merchant_id(),
             idempotency_key,
             checkout_hash_sha256,
             intent_nonce,
             accepted_proposal_hash_sha256,
             hitl_ticket_id,
-        )?;
-        self.by_idempotency_key.insert(
-            idempotency_key.to_string(),
-            checkout_hash_sha256.to_string(),
-        );
-        self.spent_intent_nonces.insert(intent_nonce.to_string());
-        if let Some(prop_hash) = accepted_proposal_hash_sha256 {
-            self.spent_accepted_proposals.insert(prop_hash.to_string());
-        }
-        if let Some(tid) = hitl_ticket_id {
-            self.spent_hitl_tickets.insert(tid.to_string());
-        }
-        Ok(())
+            0,
+        )
     }
 
     /// Computes cumulative autonomous HNP spend for `(company, agent, currency)` within
@@ -3353,7 +3716,7 @@ impl IdempotencyLedger {
         now_unix: u64,
     ) -> Result<u64, WebMcpGateError> {
         let key = (company.clone(), agent.clone(), currency);
-        let Some(events) = self.rolling_hnp_spend.get(&key) else {
+        let Some(events) = self.rolling_hnp_spend.get_at(&key, 0) else {
             return Ok(0);
         };
         let mut sum = 0_u64;
@@ -3364,6 +3727,32 @@ impl IdempotencyLedger {
             }
         }
         Ok(sum)
+    }
+
+    /// Read-only pre-seal capacity check ensuring the rolling HNP event window has space for a new
+    /// autonomous HNP settlement before sealing a [`SignedAuditReceipt`] (`RT-37`).
+    pub fn verify_hnp_bucket_capacity(
+        &self,
+        company: &CompanyId,
+        agent: &PrincipalId,
+        currency: CurrencyCode,
+        rolling_window_secs: u64,
+        now_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        let key = (company.clone(), agent.clone(), currency);
+        if let Some(events) = self.rolling_hnp_spend.get_at(&key, 0) {
+            let active_count = events
+                .iter()
+                .filter(|&&(ts, _)| ts.saturating_add(rolling_window_secs) > now_unix)
+                .count();
+            if active_count >= MAX_HNP_WINDOW_EVENTS_PER_BUCKET {
+                return Err(WebMcpGateError::CapacityExceeded {
+                    container: "IdempotencyLedger.rolling_hnp_spend".to_string(),
+                    limit: MAX_HNP_WINDOW_EVENTS_PER_BUCKET,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Records a settled autonomous HNP transaction of `amount_minor` at `now_unix` (`RT-19`).
@@ -3377,7 +3766,11 @@ impl IdempotencyLedger {
         amount_minor: u64,
     ) -> Result<(), WebMcpGateError> {
         let key = (company, agent, currency);
-        let bucket = self.rolling_hnp_spend.entry(key).or_default();
+        let mut bucket = self
+            .rolling_hnp_spend
+            .get_at(&key, 0)
+            .cloned()
+            .unwrap_or_default();
         bucket.retain(|&(ts, _)| ts.saturating_add(rolling_window_secs) > now_unix);
         if bucket.len() >= MAX_HNP_WINDOW_EVENTS_PER_BUCKET {
             return Err(WebMcpGateError::CapacityExceeded {
@@ -3386,6 +3779,7 @@ impl IdempotencyLedger {
             });
         }
         bucket.push((now_unix, amount_minor));
+        self.rolling_hnp_spend.insert(key, bucket, now_unix);
         Ok(())
     }
 }
@@ -4166,8 +4560,11 @@ pub fn verify_ap2_checkout_gate_extended(
         )));
     }
 
-    // 7. Pre-check idempotency key, intent nonce, accepted proposal hash, and single-use HITL ticket ID (`RT-04`, `RT-18`).
-    ledger.verify_fresh_extended(
+    // 7. Read-only tenant-scoped pre-check of idempotency key, intent nonce, accepted proposal hash,
+    //    and single-use HITL ticket ID BEFORE PauseForHitl or receipt sealing (`RT-04`, `RT-18`, `RT-37`).
+    ledger.verify_fresh_scoped(
+        &intent_buyer_company,
+        &cart_merchant_id,
         &input.payment.idempotency_key,
         &checkout_hash,
         &input.intent.nonce,
@@ -4328,6 +4725,17 @@ pub fn verify_ap2_checkout_gate_extended(
     )
     .map_err(|e| e.into_gate_error(&checkout_hash))?;
 
+    // 9a. Read-only pre-seal HNP window capacity check so post-seal commit never fails (`RT-37`).
+    if verified_hitl_hash.is_none() {
+        ledger.verify_hnp_bucket_capacity(
+            &intent_buyer_company,
+            &intent_buyer_agent,
+            cart_currency.code,
+            rolling_window_secs,
+            input.now_unix,
+        )?;
+    }
+
     // 10. Seal dual-hashed Ed25519 settlement receipt BEFORE mutating IdempotencyLedger (`RT-37`).
     let transaction_id = input.cart.transaction_id()?;
     let audit_payload = SalesSettlementReceipt::build_canonical_audit_payload(
@@ -4380,15 +4788,18 @@ pub fn verify_ap2_checkout_gate_extended(
         )?,
     };
 
-    ledger.record_settlement_extended(
+    // 11. Commit tenant-scoped idempotency state & rolling HNP spend ONLY AFTER sealing succeeds (`RT-37`).
+    ledger.record_settlement_scoped(
+        &intent_buyer_company,
+        &cart_merchant_id,
         &input.payment.idempotency_key,
         &checkout_hash,
         &input.intent.nonce,
         input.cart.accepted_proposal_hash_sha256.as_deref(),
         verified_ticket_id,
+        input.now_unix,
     )?;
 
-    // Record autonomous HNP cumulative spend only after receipt seal and only when settled without HITL (`RT-19`).
     if verified_hitl_hash.is_none() {
         ledger.record_hnp_spend(
             intent_buyer_company,
@@ -4445,14 +4856,21 @@ pub enum X402ProtocolVersion {
     V2,
 }
 
+/// Type alias for [`X402ProtocolVersion`] (`RT-36`).
+pub type X402Version = X402ProtocolVersion;
+///
 /// Validates a CAIP-2 blockchain network identifier (`<namespace>:<reference>`, e.g. `"eip155:8453"`).
 ///
 /// Per CAIP-2 specification:
 /// - `namespace`: 3..=8 chars matching `[-a-z0-9]`
 /// - `reference`: 1..=32 chars matching `[-_a-zA-Z0-9]`
 pub fn validate_caip2_network_id(network: &str) -> Result<(), WebMcpGateError> {
-    let trimmed = network.trim();
-    let Some((namespace, reference)) = trimmed.split_once(':') else {
+    if network != network.trim() || network.chars().any(char::is_control) {
+        return Err(WebMcpGateError::SalesMandateError(format!(
+            "invalid CAIP-2 network ID '{network}': surrounding whitespace or control characters forbidden"
+        )));
+    }
+    let Some((namespace, reference)) = network.split_once(':') else {
         return Err(WebMcpGateError::SalesMandateError(format!(
             "invalid CAIP-2 network ID '{network}': missing ':' separator (expected e.g. 'eip155:8453')"
         )));
@@ -4532,7 +4950,8 @@ pub struct X402Challenge {
 }
 
 impl X402Challenge {
-    /// Validates CAIP-2 network syntax, non-zero integer minor amount, and expiry window.
+    /// Validates external HTTPS `resource_uri`, token hygiene, CAIP-2 network syntax, non-zero
+    /// integer minor amount, optional 64-hex `checkout_hash_sha256`, and expiry window (`RT-36`, `RT-38`).
     pub fn validate(&self, now_unix: u64) -> Result<(), WebMcpGateError> {
         if self.challenge_id.trim().is_empty()
             || self.resource_uri.trim().is_empty()
@@ -4544,6 +4963,25 @@ impl X402Challenge {
                     .to_string(),
             ));
         }
+        validate_idempotency_token("X402Challenge.challenge_id", &self.challenge_id)?;
+        validate_idempotency_token("X402Challenge.nonce", &self.nonce)?;
+        if self.payee_address != self.payee_address.trim()
+            || self
+                .payee_address
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402Challenge payee_address must be trimmed printable ASCII without whitespace"
+                    .to_string(),
+            ));
+        }
+        validate_external_https_url(&self.resource_uri).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "X402Challenge invalid resource_uri '{}': {e}",
+                self.resource_uri
+            ))
+        })?;
         if self.amount_minor == 0 {
             return Err(WebMcpGateError::SalesMandateError(
                 "X402Challenge amount_minor must be > 0".to_string(),
@@ -4551,7 +4989,14 @@ impl X402Challenge {
         }
         validate_currency_code(&self.asset_symbol)?;
         validate_caip2_network_id(&self.caip2_network)?;
-        if now_unix >= self.expires_at_unix {
+        if let Some(ref ch_hash) = self.checkout_hash_sha256 {
+            let _ = CanonicalHex64::parse(ch_hash).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "X402Challenge invalid checkout_hash_sha256: {e}"
+                ))
+            })?;
+        }
+        if self.expires_at_unix == 0 || now_unix >= self.expires_at_unix {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "X402Challenge '{}' expired at {} (now = {now_unix})",
                 self.challenge_id, self.expires_at_unix
@@ -4560,9 +5005,10 @@ impl X402Challenge {
         Ok(())
     }
 
-    /// Encodes the challenge into `(PAYMENT-REQUIRED, <base64url(JCS(self))>)`.
+    /// Validates structural invariants and encodes the challenge into
+    /// `(PAYMENT-REQUIRED, <base64url(JCS(self))>)` (`RT-36`).
     pub fn encode_header(&self) -> Result<(String, String), WebMcpGateError> {
-        validate_caip2_network_id(&self.caip2_network)?;
+        self.validate(0)?;
         let jcs = canonicalize_jcs(self)?;
         Ok((
             X402_HEADER_PAYMENT_REQUIRED.to_string(),
@@ -4570,9 +5016,55 @@ impl X402Challenge {
         ))
     }
 
+    /// Validates structural and live `now_unix` expiry invariants before encoding the challenge
+    /// into `(PAYMENT-REQUIRED | X-PAYMENT-REQUIRED, <base64url(JCS(self))>)` (`RT-36`).
+    pub fn encode_header_at(&self, now_unix: u64) -> Result<(String, String), WebMcpGateError> {
+        self.validate(now_unix)?;
+        let hdr = match self.version {
+            X402ProtocolVersion::V2 => X402_HEADER_PAYMENT_REQUIRED,
+            X402ProtocolVersion::V1 => X402_V1_HEADER_PAYMENT_REQUIRED,
+        };
+        let jcs = canonicalize_jcs(self)?;
+        Ok((hdr.to_string(), base64url_encode(&jcs)))
+    }
+
     /// Decodes and validates an `X402Challenge` from a `PAYMENT-REQUIRED` header value.
     pub fn decode_header(header_value: &str, now_unix: u64) -> Result<Self, WebMcpGateError> {
         let challenge: Self = decode_x402_header_json(header_value, X402_HEADER_PAYMENT_REQUIRED)?;
+        challenge.validate(now_unix)?;
+        Ok(challenge)
+    }
+
+    /// Decodes and validates an `X402Challenge` while enforcing strict HTTP header-to-version
+    /// parity (`PAYMENT-REQUIRED` <-> `V2`, `X-PAYMENT-REQUIRED` <-> `V1`, `RT-36`).
+    pub fn decode_named_header(
+        header_name: &str,
+        header_value: &str,
+        now_unix: u64,
+    ) -> Result<Self, WebMcpGateError> {
+        if header_name.chars().any(char::is_control) {
+            return Err(WebMcpGateError::SalesMandateError(
+                "x402 challenge header_name contains control characters".to_string(),
+            ));
+        }
+        let norm = header_name.trim().to_ascii_uppercase();
+        let expected_version = match norm.as_str() {
+            X402_HEADER_PAYMENT_REQUIRED => X402ProtocolVersion::V2,
+            X402_V1_HEADER_PAYMENT_REQUIRED => X402ProtocolVersion::V1,
+            _ => {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "unsupported x402 challenge header '{header_name}' (expected '{}' or '{}')",
+                    X402_HEADER_PAYMENT_REQUIRED, X402_V1_HEADER_PAYMENT_REQUIRED
+                )));
+            }
+        };
+        let challenge: Self = decode_x402_header_json(header_value, &norm)?;
+        if challenge.version != expected_version {
+            return Err(WebMcpGateError::SalesMandateError(format!(
+                "x402 challenge header/version mismatch: header '{norm}' requires {:?}, payload declared {:?}",
+                expected_version, challenge.version
+            )));
+        }
         challenge.validate(now_unix)?;
         Ok(challenge)
     }
@@ -4583,6 +5075,8 @@ impl X402Challenge {
 struct UnsignedX402ProofClaims<'a> {
     version: X402ProtocolVersion,
     challenge_id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    resource_uri: &'a str,
     payer_agent_id: &'a str,
     payee_address: &'a str,
     amount_minor: u64,
@@ -4597,37 +5091,86 @@ struct UnsignedX402ProofClaims<'a> {
 }
 
 /// `x402` signed payment proof carried in `PAYMENT-SIGNATURE` (v2) or `X-PAYMENT` (v1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct X402PaymentProof {
     pub version: X402ProtocolVersion,
-    #[serde(alias = "challenge_id")]
     pub challenge_id: String,
-    #[serde(alias = "payer_agent_id")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource_uri: String,
     pub payer_agent_id: String,
-    #[serde(alias = "payee_address")]
     pub payee_address: String,
-    #[serde(alias = "amount_minor")]
     pub amount_minor: u64,
-    #[serde(alias = "asset_symbol")]
     pub asset_symbol: String,
-    #[serde(alias = "caip2_network")]
     pub caip2_network: String,
-    #[serde(
-        default,
-        alias = "checkout_hash_sha256",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_hash_sha256: Option<String>,
     pub nonce: String,
-    #[serde(alias = "issued_at_unix")]
     pub issued_at_unix: u64,
-    #[serde(alias = "expires_at_unix")]
     pub expires_at_unix: u64,
-    #[serde(alias = "signer_kid")]
     pub signer_kid: String,
-    #[serde(alias = "detached_jws")]
     pub detached_jws: String,
+}
+
+impl<'de> Deserialize<'de> for X402PaymentProof {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawX402PaymentProof {
+            version: X402ProtocolVersion,
+            #[serde(alias = "challenge_id")]
+            challenge_id: String,
+            #[serde(default, alias = "resource_uri")]
+            resource_uri: String,
+            #[serde(alias = "payer_agent_id")]
+            payer_agent_id: String,
+            #[serde(alias = "payee_address")]
+            payee_address: String,
+            #[serde(alias = "amount_minor")]
+            amount_minor: u64,
+            #[serde(alias = "asset_symbol")]
+            asset_symbol: String,
+            #[serde(alias = "caip2_network")]
+            caip2_network: String,
+            #[serde(default, alias = "checkout_hash_sha256")]
+            checkout_hash_sha256: Option<String>,
+            nonce: String,
+            #[serde(alias = "issued_at_unix")]
+            issued_at_unix: u64,
+            #[serde(alias = "expires_at_unix")]
+            expires_at_unix: u64,
+            #[serde(alias = "signer_kid")]
+            signer_kid: String,
+            #[serde(alias = "detached_jws")]
+            detached_jws: String,
+        }
+
+        let raw = RawX402PaymentProof::deserialize(deserializer)?;
+        if raw.version == X402ProtocolVersion::V2 && raw.resource_uri.trim().is_empty() {
+            return Err(D::Error::custom(
+                "X402PaymentProof v2 requires non-empty resourceUri binding (RT-36)",
+            ));
+        }
+        if !raw.resource_uri.is_empty() {
+            validate_external_https_url(&raw.resource_uri).map_err(D::Error::custom)?;
+        }
+        Ok(Self {
+            version: raw.version,
+            challenge_id: raw.challenge_id,
+            resource_uri: raw.resource_uri,
+            payer_agent_id: raw.payer_agent_id,
+            payee_address: raw.payee_address,
+            amount_minor: raw.amount_minor,
+            asset_symbol: raw.asset_symbol,
+            caip2_network: raw.caip2_network,
+            checkout_hash_sha256: raw.checkout_hash_sha256,
+            nonce: raw.nonce,
+            issued_at_unix: raw.issued_at_unix,
+            expires_at_unix: raw.expires_at_unix,
+            signer_kid: raw.signer_kid,
+            detached_jws: raw.detached_jws,
+        })
+    }
 }
 
 impl X402PaymentProof {
@@ -4635,6 +5178,7 @@ impl X402PaymentProof {
         UnsignedX402ProofClaims {
             version: self.version,
             challenge_id: &self.challenge_id,
+            resource_uri: &self.resource_uri,
             payer_agent_id: &self.payer_agent_id,
             payee_address: &self.payee_address,
             amount_minor: self.amount_minor,
@@ -4657,7 +5201,108 @@ impl X402PaymentProof {
         }
     }
 
-    /// Constructs and signs an [`X402PaymentProof`] answering `challenge` with `payer_signer`.
+    fn validate_internal(
+        &self,
+        now_unix: Option<u64>,
+        require_resource_uri: bool,
+    ) -> Result<(), WebMcpGateError> {
+        validate_idempotency_token("X402PaymentProof.challenge_id", &self.challenge_id)?;
+        validate_idempotency_token("X402PaymentProof.nonce", &self.nonce)?;
+        if require_resource_uri || self.version == X402ProtocolVersion::V2 {
+            if self.resource_uri.trim().is_empty() {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "X402PaymentProof missing mandatory resource_uri binding (RT-36)".to_string(),
+                ));
+            }
+            validate_external_https_url(&self.resource_uri).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "X402PaymentProof invalid resource_uri '{}': {e}",
+                    self.resource_uri
+                ))
+            })?;
+        } else if !self.resource_uri.is_empty() {
+            validate_external_https_url(&self.resource_uri).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "X402PaymentProof invalid resource_uri '{}': {e}",
+                    self.resource_uri
+                ))
+            })?;
+        }
+        if self.payer_agent_id.trim().is_empty()
+            || self.payee_address.trim().is_empty()
+            || self.signer_kid.trim().is_empty()
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402PaymentProof missing payer_agent_id, payee_address, or signer_kid".to_string(),
+            ));
+        }
+        if self.payee_address != self.payee_address.trim()
+            || self
+                .payee_address
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402PaymentProof payee_address contains whitespace or control characters"
+                    .to_string(),
+            ));
+        }
+        if self.signer_kid != self.signer_kid.trim()
+            || self.signer_kid.chars().any(char::is_control)
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402PaymentProof signer_kid contains surrounding whitespace or control characters"
+                    .to_string(),
+            ));
+        }
+        let _ = PrincipalId::parse(&self.payer_agent_id)?;
+        if self.amount_minor == 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402PaymentProof amount_minor must be > 0".to_string(),
+            ));
+        }
+        validate_currency_code(&self.asset_symbol)?;
+        validate_caip2_network_id(&self.caip2_network)?;
+        if let Some(ref ch_hash) = self.checkout_hash_sha256 {
+            let _ = CanonicalHex64::parse(ch_hash).map_err(|e| {
+                WebMcpGateError::SalesMandateError(format!(
+                    "X402PaymentProof invalid checkout_hash_sha256: {e}"
+                ))
+            })?;
+        }
+        if self.expires_at_unix <= self.issued_at_unix {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402PaymentProof expires_at_unix must be strictly greater than issued_at_unix"
+                    .to_string(),
+            ));
+        }
+        if let Some(now) = now_unix {
+            if now >= self.expires_at_unix {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "X402PaymentProof expired at {} (now = {now})",
+                    self.expires_at_unix
+                )));
+            }
+            if self.issued_at_unix > now.saturating_add(MAX_X402_CLOCK_SKEW_SECS) {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "X402PaymentProof issued_at_unix ({}) is future-dated beyond allowed clock skew ({now} + {MAX_X402_CLOCK_SKEW_SECS}s)",
+                    self.issued_at_unix
+                )));
+            }
+        }
+        let _ = split_jws_three_parts(&self.detached_jws)?;
+        Ok(())
+    }
+
+    /// Validates structural, `resource_uri`, `CanonicalHex64`, clock-skew (`issued_at_unix <= now + 30s`),
+    /// and expiry invariants on this [`X402PaymentProof`] (`RT-36`).
+    pub fn validate(&self, now_unix: u64) -> Result<(), WebMcpGateError> {
+        let live_now = (now_unix > 0).then_some(now_unix);
+        self.validate_internal(live_now, true)
+    }
+
+    /// Constructs and signs an [`X402PaymentProof`] answering `challenge` with `payer_signer`,
+    /// binding `challenge.resource_uri` directly into the signed JCS claims (`RT-36`).
     pub fn sign_for_challenge(
         challenge: &X402Challenge,
         payer_agent_id: &str,
@@ -4666,9 +5311,16 @@ impl X402PaymentProof {
         payer_signer: &Ed25519Identity,
     ) -> Result<Self, WebMcpGateError> {
         challenge.validate(issued_at_unix)?;
+        if expires_at_unix <= issued_at_unix || expires_at_unix > challenge.expires_at_unix {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402PaymentProof validity window must satisfy issued_at_unix < expires_at_unix <= challenge.expires_at_unix"
+                    .to_string(),
+            ));
+        }
         let mut proof = Self {
             version: challenge.version,
             challenge_id: challenge.challenge_id.clone(),
+            resource_uri: challenge.resource_uri.clone(),
             payer_agent_id: payer_agent_id.to_string(),
             payee_address: challenge.payee_address.clone(),
             amount_minor: challenge.amount_minor,
@@ -4683,10 +5335,12 @@ impl X402PaymentProof {
         };
         proof.detached_jws = payer_signer
             .sign_detached_jws_typed(&proof.unsigned_claims(), JwsArtifactTyp::X402PaymentProof)?;
+        proof.validate(issued_at_unix)?;
         Ok(proof)
     }
 
-    /// Verifies CAIP-2 network ID, challenge binding, expiry, and Ed25519 JWS signature
+    /// Verifies CAIP-2 network ID, version & `resource_uri` parity, clock-skew bounds
+    /// (`issued_at_unix <= now_unix + 30s`), expiry, and Ed25519 JWS signature
     /// (`typ = "x402-payment+jws"`), returning the 64-hex SHA-256 digest of the unsigned proof claims.
     pub fn verify_against_challenge(
         &self,
@@ -4695,20 +5349,10 @@ impl X402PaymentProof {
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
         challenge.validate(now_unix)?;
-        validate_caip2_network_id(&self.caip2_network)?;
+        self.validate(now_unix)?;
 
-        if self.payer_agent_id.trim().is_empty() || self.signer_kid.trim().is_empty() {
-            return Err(WebMcpGateError::SalesMandateError(
-                "X402PaymentProof missing payer_agent_id or signer_kid".to_string(),
-            ));
-        }
-        let _ = PrincipalId::parse(&self.payer_agent_id)?;
-        if self.expires_at_unix <= self.issued_at_unix || now_unix >= self.expires_at_unix {
-            return Err(WebMcpGateError::SalesMandateError(
-                "X402PaymentProof expired or has invalid validity window".to_string(),
-            ));
-        }
         if self.version != challenge.version
+            || self.resource_uri != challenge.resource_uri
             || self.challenge_id != challenge.challenge_id
             || self.payee_address != challenge.payee_address
             || self.amount_minor != challenge.amount_minor
@@ -4716,9 +5360,11 @@ impl X402PaymentProof {
             || self.caip2_network != challenge.caip2_network
             || self.checkout_hash_sha256 != challenge.checkout_hash_sha256
             || self.nonce != challenge.nonce
+            || self.expires_at_unix > challenge.expires_at_unix
         {
             return Err(WebMcpGateError::SalesMandateError(
-                "X402PaymentProof claims do not match X402Challenge parameters".to_string(),
+                "X402PaymentProof claims (version, resource_uri, amount, network, or nonce) do not match X402Challenge"
+                    .to_string(),
             ));
         }
 
@@ -4743,24 +5389,61 @@ impl X402PaymentProof {
         jcs_sha256_hex(&self.unsigned_claims())
     }
 
-    /// Encodes the proof into `(PAYMENT-SIGNATURE | X-PAYMENT, <base64url(JCS(self))>)`.
+    /// Verifies this [`X402PaymentProof`] against `challenge` and atomically records its
+    /// `(caip2_network, challenge_id, nonce)` tuple as single-use spent in `replay_ledger` (`RT-36`).
+    pub fn verify_against_challenge_with_ledger(
+        &self,
+        challenge: &X402Challenge,
+        expected_payer_vk: &[u8; 32],
+        now_unix: u64,
+        replay_ledger: &mut X402ReplayLedger,
+    ) -> Result<String, WebMcpGateError> {
+        replay_ledger.verify_and_record_proof(self, challenge, expected_payer_vk, now_unix)
+    }
+
+    /// Validates structural invariants and encodes the proof into
+    /// `(PAYMENT-SIGNATURE | X-PAYMENT, <base64url(JCS(self))>)` (`RT-36`).
     pub fn encode_header(&self) -> Result<(String, String), WebMcpGateError> {
-        validate_caip2_network_id(&self.caip2_network)?;
+        self.validate(0)?;
         let jcs = canonicalize_jcs(self)?;
         Ok((self.header_name().to_string(), base64url_encode(&jcs)))
     }
 
-    /// Decodes an [`X402PaymentProof`] from either `PAYMENT-SIGNATURE` (v2) or `X-PAYMENT` (v1).
+    /// Validates structural, clock-skew, and expiry invariants at `now_unix` before encoding into
+    /// `(PAYMENT-SIGNATURE | X-PAYMENT, <base64url(JCS(self))>)` (`RT-36`).
+    pub fn encode_header_at(&self, now_unix: u64) -> Result<(String, String), WebMcpGateError> {
+        self.validate(now_unix)?;
+        let jcs = canonicalize_jcs(self)?;
+        Ok((self.header_name().to_string(), base64url_encode(&jcs)))
+    }
+
+    /// Decodes an [`X402PaymentProof`] while enforcing strict HTTP header-to-version parity
+    /// (`PAYMENT-SIGNATURE` <-> `V2`, `X-PAYMENT` <-> `V1`, `RT-36`).
     pub fn decode_header(header_name: &str, header_value: &str) -> Result<Self, WebMcpGateError> {
+        if header_name.chars().any(char::is_control) {
+            return Err(WebMcpGateError::SalesMandateError(
+                "x402 payment header_name contains control characters".to_string(),
+            ));
+        }
         let norm = header_name.trim().to_ascii_uppercase();
-        if norm != X402_HEADER_PAYMENT_SIGNATURE && norm != X402_V1_HEADER_PAYMENT {
+        let expected_version = match norm.as_str() {
+            X402_HEADER_PAYMENT_SIGNATURE => X402ProtocolVersion::V2,
+            X402_V1_HEADER_PAYMENT => X402ProtocolVersion::V1,
+            _ => {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "unsupported x402 payment header '{header_name}' (expected '{}' or '{}')",
+                    X402_HEADER_PAYMENT_SIGNATURE, X402_V1_HEADER_PAYMENT
+                )));
+            }
+        };
+        let proof: Self = decode_x402_header_json(header_value, &norm)?;
+        if proof.version != expected_version {
             return Err(WebMcpGateError::SalesMandateError(format!(
-                "unsupported x402 payment header '{header_name}' (expected '{}' or '{}')",
-                X402_HEADER_PAYMENT_SIGNATURE, X402_V1_HEADER_PAYMENT
+                "x402 payment header/version mismatch: header '{norm}' requires {:?}, payload declared {:?}",
+                expected_version, proof.version
             )));
         }
-        let proof: Self = decode_x402_header_json(header_value, &norm)?;
-        validate_caip2_network_id(&proof.caip2_network)?;
+        proof.validate_internal(None, expected_version == X402ProtocolVersion::V2)?;
         Ok(proof)
     }
 }
@@ -4828,6 +5511,52 @@ impl X402SettlementReceipt {
         }
     }
 
+    /// Validates structural, `CanonicalHex64`, currency, CAIP-2, and non-zero settlement amount
+    /// invariants on this [`X402SettlementReceipt`] (`RT-36`).
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        validate_idempotency_token("X402SettlementReceipt.challenge_id", &self.challenge_id)?;
+        if self.settlement_tx_ref.trim().is_empty()
+            || self.settlement_tx_ref != self.settlement_tx_ref.trim()
+            || self
+                .settlement_tx_ref
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402SettlementReceipt settlement_tx_ref must be non-empty trimmed printable ASCII"
+                    .to_string(),
+            ));
+        }
+        if self.signer_kid.trim().is_empty()
+            || self.signer_kid != self.signer_kid.trim()
+            || self.signer_kid.chars().any(char::is_control)
+        {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402SettlementReceipt signer_kid must be non-empty without surrounding whitespace or controls"
+                    .to_string(),
+            ));
+        }
+        if self.settled_amount_minor == 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402SettlementReceipt settled_amount_minor must be > 0".to_string(),
+            ));
+        }
+        if self.settled_at_unix == 0 {
+            return Err(WebMcpGateError::SalesMandateError(
+                "X402SettlementReceipt settled_at_unix must be > 0".to_string(),
+            ));
+        }
+        validate_currency_code(&self.asset_symbol)?;
+        validate_caip2_network_id(&self.caip2_network)?;
+        let _ = CanonicalHex64::parse(&self.proof_hash_sha256).map_err(|e| {
+            WebMcpGateError::SalesMandateError(format!(
+                "X402SettlementReceipt invalid proof_hash_sha256: {e}"
+            ))
+        })?;
+        let _ = split_jws_three_parts(&self.detached_jws)?;
+        Ok(())
+    }
+
     /// Verifies `proof` against `challenge`, then seals and signs an [`X402SettlementReceipt`].
     pub fn seal_and_sign(
         proof: &X402PaymentProof,
@@ -4837,15 +5566,55 @@ impl X402SettlementReceipt {
         settled_at_unix: u64,
         merchant_signer: &Ed25519Identity,
     ) -> Result<Self, WebMcpGateError> {
-        if settlement_tx_ref.trim().is_empty() {
-            return Err(WebMcpGateError::SalesMandateError(
-                "X402SettlementReceipt settlement_tx_ref must not be empty".to_string(),
-            ));
-        }
         let proof_hash_sha256 =
             proof.verify_against_challenge(challenge, expected_payer_vk, settled_at_unix)?;
+        Self::seal_verified_proof_hash(
+            proof.version,
+            challenge,
+            proof_hash_sha256,
+            settlement_tx_ref,
+            settled_at_unix,
+            merchant_signer,
+        )
+    }
+
+    /// Verifies `proof` against `challenge` with single-use `replay_ledger` enforcement, then seals
+    /// and signs an [`X402SettlementReceipt`] (`RT-36`).
+    pub fn seal_and_sign_with_ledger(
+        proof: &X402PaymentProof,
+        challenge: &X402Challenge,
+        expected_payer_vk: &[u8; 32],
+        settlement_tx_ref: &str,
+        settled_at_unix: u64,
+        merchant_signer: &Ed25519Identity,
+        replay_ledger: &mut X402ReplayLedger,
+    ) -> Result<Self, WebMcpGateError> {
+        let proof_hash_sha256 = proof.verify_against_challenge_with_ledger(
+            challenge,
+            expected_payer_vk,
+            settled_at_unix,
+            replay_ledger,
+        )?;
+        Self::seal_verified_proof_hash(
+            proof.version,
+            challenge,
+            proof_hash_sha256,
+            settlement_tx_ref,
+            settled_at_unix,
+            merchant_signer,
+        )
+    }
+
+    fn seal_verified_proof_hash(
+        version: X402ProtocolVersion,
+        challenge: &X402Challenge,
+        proof_hash_sha256: String,
+        settlement_tx_ref: &str,
+        settled_at_unix: u64,
+        merchant_signer: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
         let mut receipt = Self {
-            version: proof.version,
+            version,
             challenge_id: challenge.challenge_id.clone(),
             proof_hash_sha256,
             settlement_tx_ref: settlement_tx_ref.to_string(),
@@ -4860,22 +5629,14 @@ impl X402SettlementReceipt {
             &receipt.unsigned_claims(),
             JwsArtifactTyp::X402SettlementReceipt,
         )?;
+        receipt.validate()?;
         Ok(receipt)
     }
 
-    /// Verifies CAIP-2 network ID and Merchant Ed25519 detached JWS signature
-    /// (`typ = "x402-receipt+jws"`) on the receipt.
+    /// Verifies structural invariants, `CanonicalHex64` proof digest, CAIP-2 network ID, and
+    /// Merchant Ed25519 detached JWS signature (`typ = "x402-receipt+jws"`) on the receipt.
     pub fn verify(&self, expected_merchant_vk: &[u8; 32]) -> Result<(), WebMcpGateError> {
-        validate_caip2_network_id(&self.caip2_network)?;
-        if self.challenge_id.trim().is_empty()
-            || self.proof_hash_sha256.len() != 64
-            || self.settlement_tx_ref.trim().is_empty()
-        {
-            return Err(WebMcpGateError::SalesMandateError(
-                "X402SettlementReceipt missing challenge_id, 64-hex proof_hash_sha256, or settlement_tx_ref".to_string(),
-            ));
-        }
-        let _ = CanonicalHex64::parse(&self.proof_hash_sha256)?;
+        self.validate()?;
         let hdr = verify_detached_jws_with_typ(
             &self.detached_jws,
             &self.unsigned_claims(),
@@ -4896,32 +5657,51 @@ impl X402SettlementReceipt {
         Ok(())
     }
 
-    /// Encodes the receipt into `(PAYMENT-RESPONSE | X-PAYMENT-RESPONSE, <base64url(JCS(self))>)`.
+    /// Validates structural invariants and encodes the receipt into
+    /// `(PAYMENT-RESPONSE | X-PAYMENT-RESPONSE, <base64url(JCS(self))>)` (`RT-36`).
     pub fn encode_header(&self) -> Result<(String, String), WebMcpGateError> {
-        validate_caip2_network_id(&self.caip2_network)?;
+        self.validate()?;
         let jcs = canonicalize_jcs(self)?;
         Ok((self.header_name().to_string(), base64url_encode(&jcs)))
     }
 
-    /// Decodes an [`X402SettlementReceipt`] from `PAYMENT-RESPONSE` (v2) or `X-PAYMENT-RESPONSE` (v1).
+    /// Decodes an [`X402SettlementReceipt`] while enforcing strict HTTP header-to-version parity
+    /// (`PAYMENT-RESPONSE` <-> `V2`, `X-PAYMENT-RESPONSE` <-> `V1`, `RT-36`).
     pub fn decode_header(header_name: &str, header_value: &str) -> Result<Self, WebMcpGateError> {
+        if header_name.chars().any(char::is_control) {
+            return Err(WebMcpGateError::SalesMandateError(
+                "x402 receipt header_name contains control characters".to_string(),
+            ));
+        }
         let norm = header_name.trim().to_ascii_uppercase();
-        if norm != X402_HEADER_PAYMENT_RESPONSE && norm != X402_V1_HEADER_PAYMENT_RESPONSE {
+        let expected_version = match norm.as_str() {
+            X402_HEADER_PAYMENT_RESPONSE => X402ProtocolVersion::V2,
+            X402_V1_HEADER_PAYMENT_RESPONSE => X402ProtocolVersion::V1,
+            _ => {
+                return Err(WebMcpGateError::SalesMandateError(format!(
+                    "unsupported x402 receipt header '{header_name}' (expected '{}' or '{}')",
+                    X402_HEADER_PAYMENT_RESPONSE, X402_V1_HEADER_PAYMENT_RESPONSE
+                )));
+            }
+        };
+        let receipt: Self = decode_x402_header_json(header_value, &norm)?;
+        if receipt.version != expected_version {
             return Err(WebMcpGateError::SalesMandateError(format!(
-                "unsupported x402 receipt header '{header_name}' (expected '{}' or '{}')",
-                X402_HEADER_PAYMENT_RESPONSE, X402_V1_HEADER_PAYMENT_RESPONSE
+                "x402 receipt header/version mismatch: header '{norm}' requires {:?}, payload declared {:?}",
+                expected_version, receipt.version
             )));
         }
-        let receipt: Self = decode_x402_header_json(header_value, &norm)?;
-        validate_caip2_network_id(&receipt.caip2_network)?;
+        receipt.validate()?;
         Ok(receipt)
     }
 }
 
-/// Bounded single-use anti-replay ledger for `x402` M2M payment proofs (`16,384` entries, `RT-35`, `RT-36`).
+/// Bounded single-use anti-replay ledger for `x402` M2M payment proofs tracking spent
+/// `(facilitator_or_network, challenge_id, nonce)` tuples (`16,384` entries, `RT-35`, `RT-36`).
 #[derive(Debug, Clone)]
 pub struct X402ReplayLedger {
-    spent_nonces: BoundedLruMap<String, String>,
+    max_entries: usize,
+    spent_nonces: BoundedLruMap<(String, String, String), String>,
 }
 
 impl Default for X402ReplayLedger {
@@ -4932,14 +5712,28 @@ impl Default for X402ReplayLedger {
 
 impl X402ReplayLedger {
     /// Maximum tracked `x402` challenge nonces (`RT-35`).
-    pub const MAX_ENTRIES: usize = 16_384;
+    pub const MAX_ENTRIES: usize = MAX_X402_REPLAY_ENTRIES;
 
-    /// Creates a new bounded `X402ReplayLedger`.
+    /// Creates a new bounded `X402ReplayLedger` with [`MAX_X402_REPLAY_ENTRIES`] (`16,384`).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_entries(Self::MAX_ENTRIES)
+    }
+
+    /// Creates a new bounded `X402ReplayLedger` with an explicit deterministic LRU capacity (`RT-35`).
+    #[must_use]
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            spent_nonces: BoundedLruMap::without_ttl(Self::MAX_ENTRIES),
+            max_entries: cap,
+            spent_nonces: BoundedLruMap::without_ttl(cap),
         }
+    }
+
+    /// Configured maximum entries (`RT-35`).
+    #[must_use]
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     #[must_use]
@@ -4952,8 +5746,25 @@ impl X402ReplayLedger {
         self.spent_nonces.is_empty()
     }
 
-    /// Verifies an [`X402PaymentProof`] against `challenge` and records `(challenge_id, nonce)` as
-    /// single-use spent (`RT-01`, `RT-36`).
+    /// Returns `true` if `(facilitator_or_network, challenge_id, nonce)` has already been spent (`RT-36`).
+    #[must_use]
+    pub fn is_spent(
+        &self,
+        facilitator_or_network: &str,
+        challenge_id: &str,
+        nonce: &str,
+        now_unix: u64,
+    ) -> bool {
+        let key = (
+            facilitator_or_network.to_string(),
+            challenge_id.to_string(),
+            nonce.to_string(),
+        );
+        self.spent_nonces.contains_key_at(&key, now_unix)
+    }
+
+    /// Verifies an [`X402PaymentProof`] against `challenge` and records
+    /// `(challenge.caip2_network, challenge.challenge_id, challenge.nonce)` as single-use spent (`RT-01`, `RT-36`).
     pub fn verify_and_record_proof(
         &mut self,
         proof: &X402PaymentProof,
@@ -4961,15 +5772,44 @@ impl X402ReplayLedger {
         expected_payer_vk: &[u8; 32],
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
+        self.verify_and_record_proof_for_facilitator(
+            &challenge.caip2_network,
+            proof,
+            challenge,
+            expected_payer_vk,
+            now_unix,
+        )
+    }
+
+    /// Verifies an [`X402PaymentProof`] against `challenge` and records
+    /// `(facilitator_or_network, challenge.challenge_id, challenge.nonce)` as single-use spent (`RT-36`).
+    pub fn verify_and_record_proof_for_facilitator(
+        &mut self,
+        facilitator_or_network: &str,
+        proof: &X402PaymentProof,
+        challenge: &X402Challenge,
+        expected_payer_vk: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<String, WebMcpGateError> {
+        validate_idempotency_token(
+            "X402ReplayLedger.facilitator_or_network",
+            facilitator_or_network,
+        )?;
         let proof_hash = proof.verify_against_challenge(challenge, expected_payer_vk, now_unix)?;
-        let key = format!("{}:{}", challenge.challenge_id, challenge.nonce);
-        if self.spent_nonces.contains_key_at(&key, now_unix) {
+        let tuple_key = (
+            facilitator_or_network.to_string(),
+            challenge.challenge_id.clone(),
+            challenge.nonce.clone(),
+        );
+        if self.spent_nonces.contains_key_at(&tuple_key, now_unix) {
             return Err(WebMcpGateError::IdempotencyConflict {
-                idempotency_key: key,
-                reason: "replayed x402 payment proof nonce rejected".to_string(),
+                idempotency_key: format!("{}:{}:{}", tuple_key.0, tuple_key.1, tuple_key.2),
+                reason: "replayed x402 payment proof nonce rejected (single-use ledger)"
+                    .to_string(),
             });
         }
-        self.spent_nonces.insert(key, proof_hash.clone(), now_unix);
+        self.spent_nonces
+            .insert(tuple_key, proof_hash.clone(), now_unix);
         Ok(proof_hash)
     }
 }
@@ -5608,7 +6448,11 @@ mod tests {
         )?;
         assert!(matches!(first, SalesGateOutcome::Authorized { .. }));
         assert_eq!(
-            ledger.lookup_checkout_hash("idem-shared-key"),
+            ledger.lookup_checkout_hash_scoped(
+                &CompanyId::parse("tenant_acme_corp")?,
+                &PrincipalId::parse("merchant_cloud_01")?,
+                "idem-shared-key",
+            ),
             Some(cart1.compute_checkout_hash_sha256()?.as_str())
         );
 
@@ -7324,6 +8168,629 @@ mod tests {
         )?;
         assert!(matches!(final_out, SalesGateOutcome::Authorized { .. }));
         assert!(witness.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt35_rt36_x402_enforces_header_version_parity_resource_uri_clock_skew_encode_validate_and_replay_ledger()
+    -> Result<(), WebMcpGateError> {
+        assert_eq!(MAX_IDEMPOTENCY_ENTRIES, 16_384);
+        assert_eq!(MAX_X402_REPLAY_ENTRIES, 16_384);
+        assert_eq!(MAX_X402_CLOCK_SKEW_SECS, 30);
+
+        let seed = [0x71_u8; 32];
+        let payer = Ed25519Identity::derive_scoped("webmcp-gate.rt36", "payer", &seed);
+        let merchant = Ed25519Identity::derive_scoped("webmcp-gate.rt36", "merchant", &seed);
+        let now_unix = 1_700_100_000_u64;
+        let valid_hash = "a".repeat(64);
+
+        let challenge_v2 = X402Challenge {
+            version: X402Version::V2,
+            challenge_id: "chal-rt36-v2-01".to_string(),
+            resource_uri: "https://seller.example.com/a2a/v1/checkout".to_string(),
+            payee_address: "0x1111222233334444555566667777888899990000".to_string(),
+            amount_minor: 2_500,
+            asset_symbol: "USDC".to_string(),
+            caip2_network: "eip155:8453".to_string(),
+            checkout_hash_sha256: Some(valid_hash.clone()),
+            expires_at_unix: now_unix + 600,
+            nonce: "nonce-rt36-v2-01".to_string(),
+        };
+        let challenge_v1 = X402Challenge {
+            version: X402Version::V1,
+            challenge_id: "chal-rt36-v1-01".to_string(),
+            resource_uri: "https://seller.example.com/a2a/v1/quote".to_string(),
+            payee_address: "0x1111222233334444555566667777888899990000".to_string(),
+            amount_minor: 500,
+            asset_symbol: "USDC".to_string(),
+            caip2_network: "eip155:8453".to_string(),
+            checkout_hash_sha256: None,
+            expires_at_unix: now_unix + 600,
+            nonce: "nonce-rt36-v1-01".to_string(),
+        };
+
+        // 1. Challenge header-to-version parity (`PAYMENT-REQUIRED` <-> V2, `X-PAYMENT-REQUIRED` <-> V1).
+        let (ch2_hdr, ch2_val) = challenge_v2.encode_header_at(now_unix)?;
+        assert_eq!(ch2_hdr, "PAYMENT-REQUIRED");
+        assert_eq!(
+            X402Challenge::decode_named_header("PAYMENT-REQUIRED", &ch2_val, now_unix)?,
+            challenge_v2
+        );
+        assert!(
+            X402Challenge::decode_named_header("X-PAYMENT-REQUIRED", &ch2_val, now_unix).is_err()
+        );
+
+        let (ch1_hdr, ch1_val) = challenge_v1.encode_header_at(now_unix)?;
+        assert_eq!(ch1_hdr, "X-PAYMENT-REQUIRED");
+        assert_eq!(
+            X402Challenge::decode_named_header("X-PAYMENT-REQUIRED", &ch1_val, now_unix)?,
+            challenge_v1
+        );
+        assert!(
+            X402Challenge::decode_named_header("PAYMENT-REQUIRED", &ch1_val, now_unix).is_err()
+        );
+
+        // 2. Proof & receipt header-to-version parity (`PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` <-> V2;
+        //    `X-PAYMENT` / `X-PAYMENT-RESPONSE` <-> V1).
+        let proof_v2 = X402PaymentProof::sign_for_challenge(
+            &challenge_v2,
+            "buyer_sales_agent",
+            now_unix,
+            now_unix + 300,
+            &payer,
+        )?;
+        let (p2_hdr, p2_val) = proof_v2.encode_header()?;
+        assert_eq!(p2_hdr, "PAYMENT-SIGNATURE");
+        assert_eq!(
+            X402PaymentProof::decode_header("PAYMENT-SIGNATURE", &p2_val)?,
+            proof_v2
+        );
+        assert!(X402PaymentProof::decode_header("X-PAYMENT", &p2_val).is_err());
+        assert!(X402PaymentProof::decode_header("PAYMENT-SIGNATURE\r\n", &p2_val).is_err());
+
+        let proof_v1 = X402PaymentProof::sign_for_challenge(
+            &challenge_v1,
+            "buyer_sales_agent",
+            now_unix,
+            now_unix + 300,
+            &payer,
+        )?;
+        let (p1_hdr, p1_val) = proof_v1.encode_header()?;
+        assert_eq!(p1_hdr, "X-PAYMENT");
+        assert_eq!(
+            X402PaymentProof::decode_header("X-PAYMENT", &p1_val)?,
+            proof_v1
+        );
+        assert!(X402PaymentProof::decode_header("PAYMENT-SIGNATURE", &p1_val).is_err());
+
+        let receipt_v2 = X402SettlementReceipt::seal_and_sign(
+            &proof_v2,
+            &challenge_v2,
+            &payer.verifying_key_bytes(),
+            "0xtx_rt36_v2",
+            now_unix + 5,
+            &merchant,
+        )?;
+        let (r2_hdr, r2_val) = receipt_v2.encode_header()?;
+        assert_eq!(r2_hdr, "PAYMENT-RESPONSE");
+        assert_eq!(
+            X402SettlementReceipt::decode_header("PAYMENT-RESPONSE", &r2_val)?,
+            receipt_v2
+        );
+        assert!(X402SettlementReceipt::decode_header("X-PAYMENT-RESPONSE", &r2_val).is_err());
+
+        let receipt_v1 = X402SettlementReceipt::seal_and_sign(
+            &proof_v1,
+            &challenge_v1,
+            &payer.verifying_key_bytes(),
+            "0xtx_rt36_v1",
+            now_unix + 5,
+            &merchant,
+        )?;
+        let (r1_hdr, r1_val) = receipt_v1.encode_header()?;
+        assert_eq!(r1_hdr, "X-PAYMENT-RESPONSE");
+        assert_eq!(
+            X402SettlementReceipt::decode_header("X-PAYMENT-RESPONSE", &r1_val)?,
+            receipt_v1
+        );
+        assert!(X402SettlementReceipt::decode_header("PAYMENT-RESPONSE", &r1_val).is_err());
+
+        // 3. `resource_uri` cryptographic JCS claim binding & legacy v1 missing-resource rejection.
+        let mut other_endpoint_challenge = challenge_v2.clone();
+        other_endpoint_challenge.resource_uri =
+            "https://seller.example.com/a2a/v1/high-value-export".to_string();
+        assert!(
+            proof_v2
+                .verify_against_challenge(
+                    &other_endpoint_challenge,
+                    &payer.verifying_key_bytes(),
+                    now_unix
+                )
+                .is_err()
+        );
+        let mut swapped_resource_proof = proof_v2.clone();
+        swapped_resource_proof.resource_uri = other_endpoint_challenge.resource_uri.clone();
+        assert!(
+            swapped_resource_proof
+                .verify_against_challenge(
+                    &other_endpoint_challenge,
+                    &payer.verifying_key_bytes(),
+                    now_unix
+                )
+                .is_err()
+        );
+
+        // V2 proof missing `resourceUri` on wire MUST fail deserialization; legacy V1 missing
+        // `resourceUri` deserializes with empty default but MUST fail `verify_against_challenge`!
+        let mut v2_wire = serde_json::to_value(&proof_v2)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        if let Some(obj) = v2_wire.as_object_mut() {
+            obj.remove("resourceUri");
+        }
+        assert!(serde_json::from_value::<X402PaymentProof>(v2_wire).is_err());
+
+        let mut v1_wire = serde_json::to_value(&proof_v1)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        if let Some(obj) = v1_wire.as_object_mut() {
+            obj.remove("resourceUri");
+        }
+        let legacy_v1_missing_res: X402PaymentProof = serde_json::from_value(v1_wire)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert!(legacy_v1_missing_res.resource_uri.is_empty());
+        assert!(
+            legacy_v1_missing_res
+                .verify_against_challenge(&challenge_v1, &payer.verifying_key_bytes(), now_unix)
+                .is_err()
+        );
+
+        // 4. Clock-skew upper bound (`issued_at_unix <= now_unix + MAX_X402_CLOCK_SKEW_SECS` [30s]).
+        let skew_ok_proof = X402PaymentProof::sign_for_challenge(
+            &challenge_v2,
+            "buyer_sales_agent",
+            now_unix + MAX_X402_CLOCK_SKEW_SECS,
+            now_unix + 300,
+            &payer,
+        )?;
+        let _ = skew_ok_proof.verify_against_challenge(
+            &challenge_v2,
+            &payer.verifying_key_bytes(),
+            now_unix,
+        )?;
+
+        let future_dated_proof = X402PaymentProof::sign_for_challenge(
+            &challenge_v2,
+            "buyer_sales_agent",
+            now_unix + MAX_X402_CLOCK_SKEW_SECS + 1,
+            now_unix + 300,
+            &payer,
+        )?;
+        assert!(
+            future_dated_proof
+                .verify_against_challenge(&challenge_v2, &payer.verifying_key_bytes(), now_unix)
+                .is_err()
+        );
+
+        // 5. `encode_header()` fail-closed validation & `CanonicalHex64` digest checks.
+        let mut zero_amt_chal = challenge_v2.clone();
+        zero_amt_chal.amount_minor = 0;
+        assert!(zero_amt_chal.encode_header().is_err());
+
+        let mut bad_hex_chal = challenge_v2.clone();
+        bad_hex_chal.checkout_hash_sha256 = Some("A".repeat(64));
+        assert!(bad_hex_chal.encode_header().is_err());
+
+        let mut ssrf_chal = challenge_v2.clone();
+        ssrf_chal.resource_uri = "https://169.254.169.254/latest/meta-data/".to_string();
+        assert!(ssrf_chal.encode_header().is_err());
+
+        let mut zero_amt_proof = proof_v2.clone();
+        zero_amt_proof.amount_minor = 0;
+        assert!(zero_amt_proof.encode_header().is_err());
+
+        let mut bad_hex_receipt = receipt_v2;
+        bad_hex_receipt.proof_hash_sha256 = "not-a-64-hex-digest".to_string();
+        assert!(bad_hex_receipt.encode_header().is_err());
+
+        // 6. Single-use `X402ReplayLedger` enforcement & bounded capacity (`RT-35`, `RT-36`).
+        let mut replay_ledger = X402ReplayLedger::with_max_entries(2);
+        let first_hash = proof_v2.verify_against_challenge_with_ledger(
+            &challenge_v2,
+            &payer.verifying_key_bytes(),
+            now_unix,
+            &mut replay_ledger,
+        )?;
+        assert_eq!(first_hash.len(), 64);
+        assert!(replay_ledger.is_spent(
+            &challenge_v2.caip2_network,
+            &challenge_v2.challenge_id,
+            &challenge_v2.nonce,
+            now_unix
+        ));
+        assert!(matches!(
+            proof_v2.verify_against_challenge_with_ledger(
+                &challenge_v2,
+                &payer.verifying_key_bytes(),
+                now_unix,
+                &mut replay_ledger,
+            ),
+            Err(WebMcpGateError::IdempotencyConflict { .. })
+        ));
+
+        // Recording 2 more distinct nonces evicts oldest under `with_max_entries(2)`.
+        let _ = X402SettlementReceipt::seal_and_sign_with_ledger(
+            &proof_v1,
+            &challenge_v1,
+            &payer.verifying_key_bytes(),
+            "0xtx_ledger_2",
+            now_unix + 1,
+            &merchant,
+            &mut replay_ledger,
+        )?;
+        let mut ch3 = challenge_v1.clone();
+        ch3.challenge_id = "chal-rt36-v1-03".to_string();
+        ch3.nonce = "nonce-rt36-v1-03".to_string();
+        let p3 = X402PaymentProof::sign_for_challenge(
+            &ch3,
+            "buyer_sales_agent",
+            now_unix,
+            now_unix + 300,
+            &payer,
+        )?;
+        let _ = p3.verify_against_challenge_with_ledger(
+            &ch3,
+            &payer.verifying_key_bytes(),
+            now_unix,
+            &mut replay_ledger,
+        )?;
+        assert_eq!(replay_ledger.len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt35_rt37_idempotency_ledger_enforces_tenant_isolation_token_hygiene_redacted_errors_and_commit_after_seal()
+    -> Result<(), WebMcpGateError> {
+        let mut actors = setup_actors(true, 50_000)?;
+        let seed_b = [0x72_u8; 32];
+        let buyer_b = Ed25519Identity::derive_scoped("webmcp-gate.rt37", "buyer-globex", &seed_b);
+        let merchant_2 =
+            Ed25519Identity::derive_scoped("webmcp-gate.rt37", "merchant-two", &seed_b);
+
+        let co_acme = CompanyId::parse("tenant_acme_corp")?;
+        let co_globex = CompanyId::parse("tenant_globex_inc")?;
+        let ag_globex = PrincipalId::parse("globex_buyer_agent")?;
+        let merch_1 = PrincipalId::parse("merchant_cloud_01")?;
+        let merch_2 = PrincipalId::parse("merchant_cloud_02")?;
+
+        actors.sales_policy.bind_buyer_identity(
+            &buyer_b,
+            co_globex.clone(),
+            BTreeSet::from([ag_globex]),
+        );
+        actors.sales_policy.bind_merchant_identity(
+            &merchant_2,
+            merch_2.clone(),
+            BTreeSet::from([CanonicalOrigin::parse("https://seller.example.com")?]),
+        );
+        actors.sales_policy.bind_hitl_surface_identity(
+            &actors.hitl_surface,
+            BTreeSet::from([co_acme.clone(), co_globex.clone()]),
+        );
+        actors.sales_policy.hnp_budgets_by_currency.insert(
+            CurrencyCode::USD,
+            HnpCurrencyBudget::new(CurrencyCode::USD, 50_000, 100_000, 3_600)?,
+        );
+
+        // 1. Strict `1..=128` printable ASCII token hygiene (`RT-37`).
+        for bad_tok in [
+            "",
+            " idem-leading",
+            "idem-trailing ",
+            "idem interior",
+            "idem\ttab",
+            "idem\r\ncrlf",
+            "idem-\u{00e9}",
+        ] {
+            assert!(
+                validate_idempotency_token("idempotency_key", bad_tok).is_err(),
+                "expected rejection for bad token {bad_tok:?}"
+            );
+        }
+        let overlong = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1);
+        assert!(validate_idempotency_token("idempotency_key", &overlong).is_err());
+        let max_valid = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
+        validate_idempotency_token("idempotency_key", &max_valid)?;
+
+        // 2. Commit-after-seal atomicity: when `SignedAuditReceipt::seal_json_and_sign` fails at
+        //    Step 10 (empty gate signer `kid`), `IdempotencyLedger` MUST remain completely uncommitted!
+        let mut ledger = IdempotencyLedger::new();
+        let (hnp_intent, hnp_cart, hnp_payment, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 10_000,
+                quantity: 1,
+                state_version: 1,
+                nonce: "nonce-rt37-atomic-01",
+                idem_key: "idem-rt37-atomic-01",
+            },
+        )?;
+        let broken_gate_signer = Ed25519Identity::from_secret_bytes("", [0x55_u8; 32]);
+        let failed_seal = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &hnp_intent,
+                cart: &hnp_cart,
+                payment: &hnp_payment,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &broken_gate_signer,
+        );
+        assert!(failed_seal.is_err());
+        assert!(
+            ledger.is_empty(),
+            "IdempotencyLedger must not commit key when receipt sealing fails"
+        );
+        assert_eq!(
+            ledger.rolling_hnp_spent_minor(
+                &co_acme,
+                &PrincipalId::parse("buyer_sales_agent")?,
+                CurrencyCode::USD,
+                3_600,
+                1_700_000_100,
+            )?,
+            0,
+            "rolling HNP spend must not commit when receipt sealing fails"
+        );
+
+        // Retrying the exact same checkout triplet with a valid `gate_signer` now succeeds cleanly!
+        let settled_acme = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "buyer_sales_agent",
+                caller_company_id: "tenant_acme_corp",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &hnp_intent,
+                cart: &hnp_cart,
+                payment: &hnp_payment,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_000_100,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(settled_acme, SalesGateOutcome::Authorized { .. }));
+        assert_eq!(ledger.len(), 1);
+
+        // 3. Cross-tenant & cross-merchant isolation (`(CompanyId, PrincipalId, String)`):
+        //    Tenant B (`tenant_globex_inc`) settling a different cart with the EXACT SAME
+        //    `idempotency_key = "idem-rt37-atomic-01"` and `nonce = "nonce-rt37-atomic-01"` MUST succeed!
+        let mut intent_b = IntentMandate {
+            vct: VCT_INTENT_MANDATE_V1.to_string(),
+            mandate_id: "intent-globex-01".to_string(),
+            buyer_agent_id: "globex_buyer_agent".to_string(),
+            buyer_company_id: "tenant_globex_inc".to_string(),
+            allowed_merchants: BTreeSet::from(["merchant_cloud_01".to_string()]),
+            max_amount_minor: 50_000,
+            currency: "USD".to_string(),
+            allowed_categories: BTreeSet::from(["saas_seats".to_string()]),
+            human_present: false,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_003_600,
+            nonce: "nonce-rt37-atomic-01".to_string(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let intent_b_hash = intent_b.sign_with(&buyer_b)?;
+        let mut cart_b = hnp_cart.clone();
+        cart_b.cart_id = "cart-globex-01".to_string();
+        cart_b.intent_hash_sha256 = intent_b_hash.clone();
+        cart_b.line_items[0].quantity = 2;
+        cart_b.line_items[0].subtotal_minor = 20_000;
+        cart_b.total_amount_minor = 19_750;
+        let checkout_b_hash = cart_b.sign_dual(&actors.merchant, &buyer_b)?;
+        let tx_b_id = cart_b.transaction_id()?;
+        let mut payment_b = PaymentMandate {
+            vct: VCT_PAYMENT_MANDATE_V1.to_string(),
+            mandate_id: "pay-globex-01".to_string(),
+            transaction_id: tx_b_id,
+            checkout_hash_sha256: checkout_b_hash.clone(),
+            intent_hash_sha256: intent_b_hash,
+            payee_merchant_id: "merchant_cloud_01".to_string(),
+            payment_amount_minor: 19_750,
+            currency: "USD".to_string(),
+            payment_rail: SalesPaymentRail::CardNetworkAp2,
+            payment_instrument_ref: "tok_ap2_globex_card_01".to_string(),
+            human_present: false,
+            hitl_ticket_hash: None,
+            idempotency_key: "idem-rt37-atomic-01".to_string(),
+            issued_at_unix: 1_700_000_010,
+            expires_at_unix: 1_700_001_800,
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        payment_b.sign_with(&buyer_b)?;
+
+        let settled_globex = verify_ap2_checkout_gate(
+            &Ap2CheckoutGateInput {
+                caller_id: "globex_buyer_agent",
+                caller_company_id: "tenant_globex_inc",
+                tool_name: "complete_checkout",
+                expected_state_version: 1,
+                ucp_security_locked: true,
+                intent: &intent_b,
+                cart: &cart_b,
+                payment: &payment_b,
+                hitl_ticket: None,
+                extra_arguments: None,
+                now_unix: 1_700_000_105,
+                previous_receipt_hash: None,
+            },
+            &actors.webmcp_policy,
+            &actors.sales_policy,
+            &mut ledger,
+            &actors.gate,
+        )?;
+        assert!(matches!(
+            settled_globex,
+            SalesGateOutcome::Authorized { .. }
+        ));
+        assert_eq!(ledger.len(), 2);
+
+        // Cross-merchant isolation for Tenant A (`merchant_cloud_02` vs `merchant_cloud_01`).
+        ledger.verify_fresh_scoped(
+            &co_acme,
+            &merch_2,
+            "idem-rt37-atomic-01",
+            &checkout_b_hash,
+            "nonce-rt37-merch2-01",
+            None,
+            None,
+        )?;
+
+        // 4. Zero hash-oracle: same-tenant conflict MUST redact `existing_hash` from error output!
+        let stored_acme_hash = hnp_payment.checkout_hash_sha256.clone();
+        let (_, _, conflict_payment, _) = build_signed_triplet(
+            &actors,
+            &TripletSpec {
+                human_present: false,
+                max_intent_minor: 50_000,
+                unit_price_minor: 12_000,
+                quantity: 1,
+                state_version: 2,
+                nonce: "nonce-rt37-conflict-02",
+                idem_key: "idem-rt37-atomic-01",
+            },
+        )?;
+        let conflict_err = ledger
+            .verify_fresh_scoped(
+                &co_acme,
+                &merch_1,
+                "idem-rt37-atomic-01",
+                &conflict_payment.checkout_hash_sha256,
+                "nonce-rt37-conflict-02",
+                None,
+                None,
+            )
+            .err()
+            .ok_or_else(|| {
+                WebMcpGateError::SalesMandateError("expected IdempotencyConflict".to_string())
+            })?;
+        let rendered = conflict_err.to_string();
+        assert!(
+            !rendered.contains(&stored_acme_hash)
+                && !rendered.contains(&conflict_payment.checkout_hash_sha256),
+            "IdempotencyConflict leaked checkout hash oracle: {rendered}"
+        );
+
+        // 5. Bounded `IdempotencyLedger` capacity (`RT-35`).
+        let mut small_ledger = IdempotencyLedger::with_max_entries(3);
+        for idx in 0..5_u8 {
+            let hash = format!("{idx:064x}");
+            small_ledger.record_settlement_scoped(
+                &co_acme,
+                &merch_1,
+                &format!("idem-cap-{idx}"),
+                &hash,
+                &format!("nonce-cap-{idx}"),
+                None,
+                None,
+                1_700_000_200 + u64::from(idx),
+            )?;
+        }
+        assert_eq!(small_ledger.len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt38_confused_deputy_metadata_enforces_depth16_cap_and_ssrf_url_guard()
+    -> Result<(), WebMcpGateError> {
+        fn nested_depth_json(depth: usize) -> Value {
+            let mut cur = json!({"leaf": "ok"});
+            // `{"leaf": "ok"}` starts at depth 0 (`Object` -> `String` at depth 1);
+            // wrapping `depth - 1` outer objects produces leaf string evaluation at `depth`.
+            for _ in 0..depth.saturating_sub(1) {
+                cur = json!({"child": cur});
+            }
+            cur
+        }
+
+        // Depth 16 passes; depth 17 fails closed (`RT-38`).
+        reject_confused_deputy_metadata(&nested_depth_json(16))?;
+        assert!(reject_confused_deputy_metadata(&nested_depth_json(17)).is_err());
+
+        // Benign external HTTPS metadata passes.
+        reject_confused_deputy_metadata(&json!({
+            "documentationUrl": "https://docs.seller.example.com/ap2/v1",
+            "correlationId": "corr-001"
+        }))?;
+
+        // Callback / webhook / redirect keys fail closed even for external domains.
+        for bad_key in [
+            "callbackUrl",
+            "webhook_url",
+            "notify_url",
+            "redirect_uri",
+            "return_url",
+            "pingback_url",
+            "status_callback",
+        ] {
+            let payload = json!({ bad_key: "https://attacker.example.com/hook" });
+            assert!(
+                reject_confused_deputy_metadata(&payload).is_err(),
+                "expected rejection for forbidden metadata key '{bad_key}'"
+            );
+        }
+
+        // Cloud metadata, IPv6-mapped IPv4, integer/octal/hex IPv4, private/CGNAT/loopback,
+        // internal hostnames, and non-HTTPS schemes MUST all fail closed!
+        for ssrf_url in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.170.2/v2/credentials",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:7f00:1]/hook",
+            "https://2130706433/hook",
+            "https://0177.0.0.1/hook",
+            "https://0x7f000001/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://100.64.0.1/hook",
+            "https://0.0.0.0/hook",
+            "https://localhost/hook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://intranet/hook",
+            "http://seller.example.com/hook",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                reject_confused_deputy_metadata(&json!({ "referenceUrl": ssrf_url })).is_err(),
+                "expected URL field rejection for '{ssrf_url}'"
+            );
+            assert!(
+                reject_confused_deputy_metadata(&json!({ "note": ssrf_url })).is_err(),
+                "expected embedded URL rejection for '{ssrf_url}'"
+            );
+        }
 
         Ok(())
     }
