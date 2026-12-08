@@ -38,6 +38,22 @@ pub const GEMINI_DECISIONS_ENDPOINT: &str =
 
 /// Default fail-closed HTTP timeout (`500 ms`) for System-1 decision calls.
 pub const DEFAULT_DECISION_TIMEOUT_MS: u64 = 500;
+/// Maximum scrubbed input byte budget sent to `gemini-decision-1` (`64 KiB`, `RT-OWASP-07` / `LLM06`).
+pub const MAX_DECISION_INPUT_BYTES: usize = 65_536;
+/// Maximum HTTP response body size accepted from `v1beta/decisions` (`256 KiB`, `RT-OWASP-07`).
+pub const MAX_DECISION_RESPONSE_BYTES: u64 = 262_144;
+
+fn scrub_and_bound_decision_input(raw: &str) -> String {
+    let (mut scrubbed, _) = scrub_secrets_linear(raw);
+    if scrubbed.len() > MAX_DECISION_INPUT_BYTES {
+        let mut cutoff = MAX_DECISION_INPUT_BYTES;
+        while cutoff > 0 && !scrubbed.is_char_boundary(cutoff) {
+            cutoff = cutoff.saturating_sub(1);
+        }
+        scrubbed.truncate(cutoff);
+    }
+    scrubbed
+}
 
 /// Question ID for paraphrased reservation-price / BATNA leakage (`noul`).
 pub const Q_RESERVATION_LEAK: &str = "reservation_price_leak";
@@ -390,7 +406,7 @@ impl Default for PreCheckoutTriageThresholds {
 
 /// Builds the 2-question parallel `gemini-decision-1` request used by [`SemanticRiskClassifier`].
 pub fn build_semantic_risk_request(raw_text: &str) -> CreateDecisionRequest {
-    let (scrubbed, _) = scrub_secrets_linear(raw_text);
+    let scrubbed = scrub_and_bound_decision_input(raw_text);
     let mut questions = BTreeMap::new();
     questions.insert(
         Q_RESERVATION_LEAK.to_string(),
@@ -430,7 +446,7 @@ pub fn build_semantic_risk_request(raw_text: &str) -> CreateDecisionRequest {
 
 /// Builds the 5-question parallel `gemini-decision-1` pre-checkout triage request (single forward pass).
 pub fn build_pre_checkout_triage_request(raw_context: &str) -> CreateDecisionRequest {
-    let (scrubbed, _) = scrub_secrets_linear(raw_context);
+    let scrubbed = scrub_and_bound_decision_input(raw_context);
     let mut questions = BTreeMap::new();
 
     let mut route_criteria = BTreeMap::new();
@@ -1782,9 +1798,23 @@ impl GeminiDecisionTransport for GeminiDecisionsHttpTransport {
                 ))
             })?;
 
-        let raw_json = response.into_string().map_err(|err| {
+        use std::io::Read;
+        let mut limited_bytes = Vec::new();
+        let mut reader = response.into_reader().take(MAX_DECISION_RESPONSE_BYTES + 1);
+        reader.read_to_end(&mut limited_bytes).map_err(|err| {
             decision_err(format!(
                 "Failed reading Gemini Decisions API response body: {err}"
+            ))
+        })?;
+        if u64::try_from(limited_bytes.len()).unwrap_or(u64::MAX) > MAX_DECISION_RESPONSE_BYTES {
+            return Err(decision_err(format!(
+                "Gemini Decisions API response exceeded {} byte cap (RT-OWASP-07)",
+                MAX_DECISION_RESPONSE_BYTES
+            )));
+        }
+        let raw_json = String::from_utf8(limited_bytes).map_err(|err| {
+            decision_err(format!(
+                "Gemini Decisions API response was not valid UTF-8: {err}"
             ))
         })?;
 

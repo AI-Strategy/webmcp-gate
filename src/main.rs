@@ -71,6 +71,10 @@ use webmcp_gate::negotiation::{
     NegotiationDecision, NegotiationProposal, NegotiationRole, NegotiationSession,
     PinnedSkuCatalogEntry, SalesGovernancePolicy, SpentDealLedger,
 };
+use webmcp_gate::owasp_guard::{
+    CallerRateLimiter, OwaspGuardSettings, RogueAgentWatchdog, SecurityCircuitBreaker,
+    SecurityViolationKind,
+};
 use webmcp_gate::policy::{
     PinnedToolRegistry, ProjectedWebMcpTool, ToolSearchDetailLevel, WebMcpCapabilityToken,
     WebMcpGatePolicy,
@@ -519,6 +523,9 @@ struct McpSessionState {
     spent_deals: SpentDealLedger,
     reputation_ledger: ReputationLedger,
     reputation_policy: ReputationTrustPolicy,
+    owasp_rate_limiter: CallerRateLimiter,
+    owasp_circuit_breaker: SecurityCircuitBreaker,
+    owasp_rogue_watchdog: RogueAgentWatchdog,
     negotiated_protocol_version: &'static str,
     now_unix_override: Option<u64>,
 }
@@ -631,6 +638,19 @@ impl McpSessionState {
         // SOTA-01: Validate and warm optional Lean 4 co-signer sidecar (`WEBMCP_GATE_LEAN_COSIGNER_MODE`).
         let _ = LeanSpecSidecar::ensure_warm_from_env()?;
 
+        // RT-OWASP-01: Load user-editable OWASP guard settings (`WEBMCP_GATE_OWASP_SETTINGS_MD`) or defaults.
+        let owasp_settings = match std::env::var_os("WEBMCP_GATE_OWASP_SETTINGS_MD") {
+            Some(path) if !path.is_empty() => {
+                let raw_md = fs::read_to_string(&path).map_err(|e| {
+                    WebMcpGateError::SafeYamlError(format!(
+                        "Failed reading WEBMCP_GATE_OWASP_SETTINGS_MD: {e}"
+                    ))
+                })?;
+                OwaspGuardSettings::from_markdown_settings_doc(&raw_md)?
+            }
+            _ => OwaspGuardSettings::default(),
+        };
+
         Ok(Self {
             custody,
             gate_signer,
@@ -652,6 +672,9 @@ impl McpSessionState {
             spent_deals: SpentDealLedger::new(),
             reputation_ledger,
             reputation_policy: ReputationTrustPolicy::default(),
+            owasp_rate_limiter: CallerRateLimiter::from_settings(&owasp_settings),
+            owasp_circuit_breaker: SecurityCircuitBreaker::from_settings(&owasp_settings),
+            owasp_rogue_watchdog: RogueAgentWatchdog::from_settings(&owasp_settings),
             negotiated_protocol_version: SUPPORTED_MCP_PROTOCOL_VERSIONS[0],
             now_unix_override: None,
         })
@@ -2876,7 +2899,29 @@ fn dispatch_mcp_tool(
     let effective_caller = enforce_universal_mcp_caller_gate(tool_name, args, policy, session)?;
     enforce_universal_mcp_additional_properties(tool_name, args)?;
 
-    match tool_name {
+    // RT-OWASP-01: Enforce live OWASP rate limiter, circuit breaker, and cross-tool rogue watchdog.
+    let is_health_tool = matches!(tool_name, "webmcp_status" | "webmcp_doctor");
+    let owasp_scope = args
+        .get("origin")
+        .or_else(|| args.get("preferred_origin"))
+        .and_then(Value::as_str)
+        .unwrap_or("mcp-global");
+    let owasp_now_unix = current_server_now_unix(session)?;
+    let owasp_caller_id = effective_caller
+        .as_deref()
+        .and_then(|c| CanonicalCallerId::parse(c).ok());
+
+    if !is_health_tool {
+        session.owasp_circuit_breaker.check_admitted(owasp_scope)?;
+        if let Some(ref caller_id) = owasp_caller_id {
+            session.owasp_rogue_watchdog.check_caller(caller_id)?;
+            session
+                .owasp_rate_limiter
+                .check_and_record(caller_id, owasp_scope, owasp_now_unix)?;
+        }
+    }
+
+    let result = match tool_name {
         "webmcp_status" | "webmcp_doctor" => Ok(build_status_payload(
             policy,
             session.registry.len(),
@@ -3313,7 +3358,50 @@ fn dispatch_mcp_tool(
         other => Err(WebMcpGateError::InvalidJson(format!(
             "unknown MCP tool '{other}'"
         ))),
+    };
+
+    if !is_health_tool {
+        match &result {
+            Ok(_) => session.owasp_circuit_breaker.record_success(owasp_scope),
+            Err(err) => {
+                let security_kind = match err {
+                    WebMcpGateError::ToolPoisoningDetected { .. } => {
+                        Some(SecurityViolationKind::ToolPoisoning)
+                    }
+                    WebMcpGateError::ToolRugPullDetected { .. } => {
+                        Some(SecurityViolationKind::RugPull)
+                    }
+                    WebMcpGateError::ReservationLeakageDetected { .. } => {
+                        Some(SecurityViolationKind::ReservationLeak)
+                    }
+                    WebMcpGateError::DpopVerificationFailed(_) => {
+                        Some(SecurityViolationKind::DpopFailure)
+                    }
+                    WebMcpGateError::OriginNotAllowed { .. } => {
+                        Some(SecurityViolationKind::OriginDenied)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = security_kind {
+                    let _ = session.owasp_circuit_breaker.record_security_failure(
+                        owasp_scope,
+                        owasp_now_unix,
+                        err.to_string(),
+                    );
+                    if let Some(ref caller_id) = owasp_caller_id {
+                        let _ = session.owasp_rogue_watchdog.record_violation(
+                            caller_id,
+                            tool_name,
+                            kind,
+                            owasp_now_unix,
+                        );
+                    }
+                }
+            }
+        }
     }
+
+    result
 }
 
 fn handle_mcp_request(

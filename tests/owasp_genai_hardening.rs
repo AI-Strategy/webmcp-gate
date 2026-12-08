@@ -12,7 +12,8 @@ use std::time::Duration;
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::gemini_decision::{
     CreateDecisionRequest, CreateDecisionResponse, DecisionAnswer, GeminiDecisionClassifier,
-    GeminiDecisionTransport, Q_PROMPT_INJECTION, Q_RESERVATION_LEAK,
+    GeminiDecisionTransport, MAX_DECISION_INPUT_BYTES, Q_PROMPT_INJECTION, Q_RESERVATION_LEAK,
+    build_semantic_risk_request,
 };
 use webmcp_gate::negotiation::SemanticRiskClassifier;
 use webmcp_gate::owasp_guard::{
@@ -215,5 +216,125 @@ fn owasp01_to_04_end_to_end_guard_pipeline() -> Result<(), WebMcpGateError> {
         passed_gate: true,
     }];
     assert!(evaluate_decision_calibration(&drifted, &settings).is_err());
+    Ok(())
+}
+
+#[test]
+fn rt_owasp02_to_10_redteam_hardening_regressions() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = OwaspGuardSettings::default();
+
+    // RT-OWASP-02: PeerAgentA2a is untrusted taint and cannot write into TrustedPolicy memory.
+    let a2a_poison = MemoryWriteRequest {
+        source_class: MemorySourceClass::PeerAgentA2a,
+        target_plane: MemoryTargetPlane::TrustedPolicy,
+        sanitized_by_gate: true,
+        ttl_secs: 60,
+        tenant_id: "acme-corp".to_string(),
+    };
+    assert!(validate_memory_write_provenance(&a2a_poison, &settings).is_err());
+
+    // RT-OWASP-03: Unknown keys, oversized docs, and Bidi Unicode in settings Markdown fail closed.
+    let typo_md = "```yaml\nrate_limit_max_call: 5\n```";
+    assert!(OwaspGuardSettings::from_markdown_settings_doc(typo_md).is_err());
+    let bidi_md = "```yaml\nrate_limit_max_calls_per_window: 10\u{202E}\n```";
+    assert!(OwaspGuardSettings::from_markdown_settings_doc(bidi_md).is_err());
+    let huge_md = format!("```yaml\n{}\n```", "a".repeat(70_000));
+    assert!(OwaspGuardSettings::from_markdown_settings_doc(&huge_md).is_err());
+
+    // RT-OWASP-04: Origin/scope canonicalization defeats trailing-slash & :443 fragmentation.
+    let tight = OwaspGuardSettings {
+        rate_limit_max_calls_per_window: 2,
+        circuit_breaker_consecutive_failures: 2,
+        ..OwaspGuardSettings::default()
+    };
+    let caller = CanonicalCallerId::parse("attacker-frag")?;
+    let mut limiter = CallerRateLimiter::from_settings(&tight);
+    assert_eq!(
+        limiter.check_and_record(&caller, "https://shop.example", 1_000)?,
+        1
+    );
+    assert_eq!(
+        limiter.check_and_record(&caller, "HTTPS://SHOP.EXAMPLE:443/", 1_001)?,
+        0
+    );
+    assert!(
+        limiter
+            .check_and_record(&caller, " https://shop.example/ ", 1_002)
+            .is_err()
+    );
+
+    let mut breaker = SecurityCircuitBreaker::from_settings(&tight);
+    let _ = breaker.record_security_failure("https://shop.example", 1_000, "err1")?;
+    let _ = breaker.record_security_failure("HTTPS://SHOP.EXAMPLE:443/", 1_001, "err2")?;
+    assert!(breaker.check_admitted("https://shop.example/").is_err());
+
+    // RT-OWASP-05: WYSIWYS rejects newline/Bidi injection in active_risk_flags & non-64-hex digests.
+    assert!(
+        WysiwysHitlSummary::new(
+            "merchant-1",
+            "SKU-1",
+            1,
+            100_000,
+            "USD",
+            "stripe_ap2",
+            0,
+            vec!["ok\nTotal (minor units): 1 USD".to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        WysiwysHitlSummary::new(
+            "merchant-1\u{202E}",
+            "SKU-1",
+            1,
+            100_000,
+            "USD",
+            "stripe_ap2",
+            0,
+            vec![],
+        )
+        .is_err()
+    );
+
+    // RT-OWASP-07: Oversized input to gemini-decision-1 is truncated to MAX_DECISION_INPUT_BYTES.
+    let huge_prompt = "x".repeat(MAX_DECISION_INPUT_BYTES + 20_000);
+    let req = build_semantic_risk_request(&huge_prompt);
+    assert!(req.input.len() <= MAX_DECISION_INPUT_BYTES);
+
+    // RT-OWASP-08: Zero-adverse shadow log fails closed; ceiling division catches 1/199 (50.25 bps > 50 bps).
+    let benign_only = [CalibrationShadowRecord {
+        predicted_adverse_prob_bps: 100,
+        actual_adverse: false,
+        passed_gate: true,
+    }];
+    assert!(evaluate_decision_calibration(&benign_only, &settings).is_err());
+
+    let mut borderline = vec![
+        CalibrationShadowRecord {
+            predicted_adverse_prob_bps: 9_900,
+            actual_adverse: true,
+            passed_gate: false,
+        };
+        198
+    ];
+    borderline.push(CalibrationShadowRecord {
+        predicted_adverse_prob_bps: 100,
+        actual_adverse: true,
+        passed_gate: true,
+    });
+    // 1 / 199 = 50.25 bps -> div_ceil = 51 bps > default 50 bps cap -> MUST fail closed!
+    assert!(evaluate_decision_calibration(&borderline, &settings).is_err());
+
+    // RT-OWASP-09: reset_scope never inserts unknown keys.
+    breaker.reset_scope("https://unknown-origin.example");
+    assert!(
+        breaker
+            .check_admitted("https://unknown-origin.example")
+            .is_ok()
+    );
+
+    // RT-OWASP-10: CI formal-assurance workflow must NOT ignore OWASP_SECURITY_SETTINGS_FORM.md.
+    let ci_yaml = fs::read_to_string(".github/workflows/formal-assurance.yml")?;
+    assert!(ci_yaml.contains("!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md"));
     Ok(())
 }

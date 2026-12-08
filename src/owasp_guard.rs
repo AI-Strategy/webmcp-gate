@@ -35,6 +35,10 @@ pub const MAX_RATE_LIMIT_BUCKETS: usize = 2_048;
 pub const MAX_CIRCUIT_KEYS: usize = 1_024;
 /// Maximum tracked callers inside [`RogueAgentWatchdog`].
 pub const MAX_WATCHDOG_CALLERS: usize = 1_024;
+/// Maximum retained violation events per caller inside [`RogueAgentWatchdog`] (`RT-OWASP-06`).
+pub const MAX_WATCHDOG_EVENTS_PER_CALLER: usize = 256;
+/// Maximum byte length of an editable OWASP Markdown settings document (`64 KiB`, `RT-OWASP-03`).
+pub const MAX_OWASP_SETTINGS_MD_BYTES: usize = 65_536;
 
 /// User-editable default OWASP GenAI guard settings (loaded from `docs/forms/OWASP_SECURITY_SETTINGS_FORM.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,8 +130,16 @@ impl OwaspGuardSettings {
 
     /// Parses user-edited OWASP guard settings from the first fenced `yaml` block in a Markdown
     /// settings document (such as `docs/forms/OWASP_SECURITY_SETTINGS_FORM.md`), rejecting
-    /// duplicate keys, YAML anchors/aliases, and invalid values fail-closed.
+    /// oversized documents, unknown keys, duplicate keys, YAML anchors/aliases, invisible/Bidi
+    /// Unicode characters, and invalid values fail-closed (`RT-OWASP-03`).
     pub fn from_markdown_settings_doc(markdown: &str) -> Result<Self, WebMcpGateError> {
+        if markdown.len() > MAX_OWASP_SETTINGS_MD_BYTES {
+            return Err(WebMcpGateError::SafeYamlError(format!(
+                "OWASP settings Markdown exceeds maximum budget ({} > {} bytes)",
+                markdown.len(),
+                MAX_OWASP_SETTINGS_MD_BYTES
+            )));
+        }
         let yaml_block = extract_first_yaml_fence(markdown).ok_or_else(|| {
             WebMcpGateError::SafeYamlError(
                 "No fenced ```yaml settings block found in OWASP settings Markdown document"
@@ -137,52 +149,100 @@ impl OwaspGuardSettings {
         let flat = parse_flat_safe_yaml_map(&yaml_block)?;
         let mut settings = Self::default();
 
-        if let Some(v) = flat.get("rate_limit_max_calls_per_window") {
-            settings.rate_limit_max_calls_per_window =
-                parse_u32_setting(v, "rate_limit_max_calls_per_window")?;
-        }
-        if let Some(v) = flat.get("rate_limit_window_secs") {
-            settings.rate_limit_window_secs = parse_u64_setting(v, "rate_limit_window_secs")?;
-        }
-        if let Some(v) = flat.get("gemini_decision_max_calls_per_session") {
-            settings.gemini_decision_max_calls_per_session =
-                parse_u32_setting(v, "gemini_decision_max_calls_per_session")?;
-        }
-        if let Some(v) = flat.get("circuit_breaker_consecutive_failures") {
-            settings.circuit_breaker_consecutive_failures =
-                parse_u32_setting(v, "circuit_breaker_consecutive_failures")?;
-        }
-        if let Some(v) = flat.get("rogue_watchdog_violation_threshold") {
-            settings.rogue_watchdog_violation_threshold =
-                parse_u32_setting(v, "rogue_watchdog_violation_threshold")?;
-        }
-        if let Some(v) = flat.get("rogue_watchdog_window_secs") {
-            settings.rogue_watchdog_window_secs =
-                parse_u64_setting(v, "rogue_watchdog_window_secs")?;
-        }
-        if let Some(v) = flat.get("require_wysiwys_hitl_binding") {
-            settings.require_wysiwys_hitl_binding =
-                parse_bool_setting(v, "require_wysiwys_hitl_binding")?;
-        }
-        if let Some(v) = flat.get("allow_tainted_memory_persistence") {
-            settings.allow_tainted_memory_persistence =
-                parse_bool_setting(v, "allow_tainted_memory_persistence")?;
-        }
-        if let Some(v) = flat.get("max_tainted_memory_ttl_secs") {
-            settings.max_tainted_memory_ttl_secs =
-                parse_u64_setting(v, "max_tainted_memory_ttl_secs")?;
-        }
-        if let Some(v) = flat.get("calibration_max_ece_bps") {
-            settings.calibration_max_ece_bps = parse_u16_setting(v, "calibration_max_ece_bps")?;
-        }
-        if let Some(v) = flat.get("calibration_max_false_pass_bps") {
-            settings.calibration_max_false_pass_bps =
-                parse_u16_setting(v, "calibration_max_false_pass_bps")?;
+        for (key, value) in &flat {
+            match key.as_str() {
+                "rate_limit_max_calls_per_window" => {
+                    settings.rate_limit_max_calls_per_window = parse_u32_setting(value, key)?;
+                }
+                "rate_limit_window_secs" => {
+                    settings.rate_limit_window_secs = parse_u64_setting(value, key)?;
+                }
+                "gemini_decision_max_calls_per_session" => {
+                    settings.gemini_decision_max_calls_per_session = parse_u32_setting(value, key)?;
+                }
+                "circuit_breaker_consecutive_failures" => {
+                    settings.circuit_breaker_consecutive_failures = parse_u32_setting(value, key)?;
+                }
+                "rogue_watchdog_violation_threshold" => {
+                    settings.rogue_watchdog_violation_threshold = parse_u32_setting(value, key)?;
+                }
+                "rogue_watchdog_window_secs" => {
+                    settings.rogue_watchdog_window_secs = parse_u64_setting(value, key)?;
+                }
+                "require_wysiwys_hitl_binding" => {
+                    settings.require_wysiwys_hitl_binding = parse_bool_setting(value, key)?;
+                }
+                "allow_tainted_memory_persistence" => {
+                    settings.allow_tainted_memory_persistence = parse_bool_setting(value, key)?;
+                }
+                "max_tainted_memory_ttl_secs" => {
+                    settings.max_tainted_memory_ttl_secs = parse_u64_setting(value, key)?;
+                }
+                "calibration_max_ece_bps" => {
+                    settings.calibration_max_ece_bps = parse_u16_setting(value, key)?;
+                }
+                "calibration_max_false_pass_bps" => {
+                    settings.calibration_max_false_pass_bps = parse_u16_setting(value, key)?;
+                }
+                unknown => {
+                    return Err(WebMcpGateError::SafeYamlError(format!(
+                        "Unknown OWASP setting key '{unknown}' rejected fail-closed (RT-OWASP-03)"
+                    )));
+                }
+            }
         }
 
         settings.validate()?;
         Ok(settings)
     }
+}
+
+fn contains_forbidden_display_unicode(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c as u32,
+                0x061C
+                    | 0x200B..=0x200F
+                    | 0x202A..=0x202E
+                    | 0x2066..=0x2069
+                    | 0xFEFF
+                    | 0xE0000..=0xE007F
+            )
+    })
+}
+
+fn canonicalize_scope_key(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if let Some(stripped) = normalized.strip_suffix(":443")
+        && stripped.starts_with("https://")
+    {
+        normalized = stripped.to_string();
+    } else if let Some(stripped) = normalized.strip_suffix(":80")
+        && stripped.starts_with("http://")
+    {
+        normalized = stripped.to_string();
+    }
+    normalized
+}
+
+fn constant_time_eq_64_ascii_hex(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != 64 || bb.len() != 64 {
+        return false;
+    }
+    if !ab.iter().all(|c| c.is_ascii_hexdigit()) || !bb.iter().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
 }
 
 fn parse_flat_safe_yaml_map(yaml: &str) -> Result<BTreeMap<String, String>, WebMcpGateError> {
@@ -191,6 +251,12 @@ fn parse_flat_safe_yaml_map(yaml: &str) -> Result<BTreeMap<String, String>, WebM
         let clean = raw_line.split('#').next().unwrap_or("").trim();
         if clean.is_empty() {
             continue;
+        }
+        if contains_forbidden_display_unicode(clean) {
+            return Err(WebMcpGateError::SafeYamlError(
+                "Control, Bidi, or invisible Unicode characters are forbidden in OWASP settings"
+                    .to_string(),
+            ));
         }
         if clean.contains('&') || clean.contains('*') || clean.starts_with("<<") {
             return Err(WebMcpGateError::SafeYamlError(
@@ -291,20 +357,26 @@ impl CallerRateLimiter {
         }
     }
 
-    /// Checks and consumes 1 call token for `(caller, origin)` at `now_unix`, failing closed
-    /// when the bucket exceeds `max_calls` or the table hits `MAX_RATE_LIMIT_BUCKETS`.
+    /// Checks and consumes 1 call token for `(caller, origin)` at `now_unix`, canonically
+    /// normalizing `origin`, evicting expired buckets before hitting `MAX_RATE_LIMIT_BUCKETS`,
+    /// and failing closed when the bucket exceeds `max_calls` (`RT-OWASP-04`).
     pub fn check_and_record(
         &mut self,
         caller: &CanonicalCallerId,
         origin: &str,
         now_unix: u64,
     ) -> Result<u32, WebMcpGateError> {
-        let key = (caller.as_str().to_string(), origin.to_ascii_lowercase());
+        let key = (caller.as_str().to_string(), canonicalize_scope_key(origin));
         if !self.buckets.contains_key(&key) && self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
-            return Err(WebMcpGateError::CapacityExceeded {
-                container: "owasp_rate_limiter_buckets".to_string(),
-                limit: MAX_RATE_LIMIT_BUCKETS,
-            });
+            let window_secs = self.window_secs;
+            self.buckets
+                .retain(|_, b| now_unix.saturating_sub(b.window_start_unix) < window_secs);
+            if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                return Err(WebMcpGateError::CapacityExceeded {
+                    container: "owasp_rate_limiter_buckets".to_string(),
+                    limit: MAX_RATE_LIMIT_BUCKETS,
+                });
+            }
         }
         let bucket = self.buckets.entry(key).or_insert(RateBucket {
             window_start_unix: now_unix,
@@ -448,16 +520,17 @@ impl SecurityCircuitBreaker {
         self.emergency_halt_reason.is_some()
     }
 
-    /// Fails closed if either the global kill switch or the scope circuit is open.
+    /// Fails closed if either the global kill switch or the canonically normalized scope circuit is open.
     pub fn check_admitted(&self, scope_key: &str) -> Result<(), WebMcpGateError> {
         if let Some(reason) = &self.emergency_halt_reason {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: format!("EmergencyHaltActive (OWASP-01/ASI08): {reason}"),
             });
         }
-        if let Some(CircuitState::Open { reason, .. }) = self.circuits.get(scope_key) {
+        let key = canonicalize_scope_key(scope_key);
+        if let Some(CircuitState::Open { reason, .. }) = self.circuits.get(&key) {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
-                reason: format!("CircuitOpen (OWASP-01/ASI08) for '{scope_key}': {reason}"),
+                reason: format!("CircuitOpen (OWASP-01/ASI08) for '{key}': {reason}"),
             });
         }
         Ok(())
@@ -466,7 +539,8 @@ impl SecurityCircuitBreaker {
     /// Records a clean verified execution, resetting consecutive failure count when `Closed`.
     /// An already `Open` circuit requires explicit operator reset (`reset_scope`).
     pub fn record_success(&mut self, scope_key: &str) {
-        if let Some(state) = self.circuits.get_mut(scope_key)
+        let key = canonicalize_scope_key(scope_key);
+        if let Some(state) = self.circuits.get_mut(&key)
             && matches!(state, CircuitState::Closed { .. })
         {
             *state = CircuitState::Closed {
@@ -482,19 +556,17 @@ impl SecurityCircuitBreaker {
         now_unix: u64,
         reason: impl Into<String>,
     ) -> Result<CircuitState, WebMcpGateError> {
-        if !self.circuits.contains_key(scope_key) && self.circuits.len() >= MAX_CIRCUIT_KEYS {
+        let key = canonicalize_scope_key(scope_key);
+        if !self.circuits.contains_key(&key) && self.circuits.len() >= MAX_CIRCUIT_KEYS {
             return Err(WebMcpGateError::CapacityExceeded {
                 container: "owasp_circuit_breaker_keys".to_string(),
                 limit: MAX_CIRCUIT_KEYS,
             });
         }
         let reason_str = reason.into();
-        let entry = self
-            .circuits
-            .entry(scope_key.to_string())
-            .or_insert(CircuitState::Closed {
-                consecutive_failures: 0,
-            });
+        let entry = self.circuits.entry(key).or_insert(CircuitState::Closed {
+            consecutive_failures: 0,
+        });
         match entry {
             CircuitState::Open { .. } => Ok(entry.clone()),
             CircuitState::Closed {
@@ -512,14 +584,14 @@ impl SecurityCircuitBreaker {
         }
     }
 
-    /// Operator-only explicit reset of a tripped circuit scope.
+    /// Operator-only explicit reset of an existing tripped circuit scope (`RT-OWASP-09`: never inserts unknown keys).
     pub fn reset_scope(&mut self, scope_key: &str) {
-        self.circuits.insert(
-            scope_key.to_string(),
-            CircuitState::Closed {
+        let key = canonicalize_scope_key(scope_key);
+        if let Some(state) = self.circuits.get_mut(&key) {
+            *state = CircuitState::Closed {
                 consecutive_failures: 0,
-            },
-        );
+            };
+        }
     }
 }
 
@@ -575,9 +647,17 @@ impl WysiwysHitlSummary {
             ));
         }
         for field in [&merchant_id, &sku, &currency, &payment_rail] {
-            if field.chars().any(char::is_control) {
+            if contains_forbidden_display_unicode(field) {
                 return Err(WebMcpGateError::SalesMandateError(
-                    "WYSIWYS HITL summary fields must not contain control characters".to_string(),
+                    "WYSIWYS HITL summary fields must not contain control, Bidi, or invisible Unicode characters (RT-OWASP-05)".to_string(),
+                ));
+            }
+        }
+        for flag in &active_risk_flags {
+            let trimmed = flag.trim();
+            if trimmed.is_empty() || contains_forbidden_display_unicode(trimmed) {
+                return Err(WebMcpGateError::SalesMandateError(
+                    "WYSIWYS HITL active_risk_flags must be non-empty and free of control, Bidi, or invisible Unicode characters (RT-OWASP-05)".to_string(),
                 ));
             }
         }
@@ -630,10 +710,11 @@ impl WysiwysHitlSummary {
         ))
     }
 
-    /// Verifies that a human-signed approval ticket digest matches this exact summary (`ASI09`).
+    /// Verifies that a human-signed 64-hex approval ticket digest matches this exact summary in
+    /// constant time (`OWASP-02` / `RT-OWASP-05`).
     pub fn verify_ticket_binding(&self, ticket_digest_hex: &str) -> Result<(), WebMcpGateError> {
         let expected = self.canonical_digest_hex()?;
-        if ticket_digest_hex.trim().to_ascii_lowercase() != expected {
+        if !constant_time_eq_64_ascii_hex(ticket_digest_hex.trim(), &expected) {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "WysiwysBindingMismatch (OWASP-02/ASI09): signed approval digest '{ticket_digest_hex}' does not match canonical summary '{expected}'"
             )));
@@ -728,20 +809,39 @@ impl RogueAgentWatchdog {
         if let Some(existing) = self.quarantined.get(&key) {
             return Ok(Some(existing.clone()));
         }
+        let cutoff = now_unix.saturating_sub(self.window_secs);
         if !self.events.contains_key(&key) && self.events.len() >= MAX_WATCHDOG_CALLERS {
-            return Err(WebMcpGateError::CapacityExceeded {
-                container: "owasp_watchdog_callers".to_string(),
-                limit: MAX_WATCHDOG_CALLERS,
+            let quarantined = &self.quarantined;
+            self.events.retain(|k, q| {
+                if quarantined.contains_key(k) {
+                    return true;
+                }
+                while let Some(&(ts, _)) = q.front() {
+                    if ts < cutoff {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
             });
+            if self.events.len() >= MAX_WATCHDOG_CALLERS {
+                return Err(WebMcpGateError::CapacityExceeded {
+                    container: "owasp_watchdog_callers".to_string(),
+                    limit: MAX_WATCHDOG_CALLERS,
+                });
+            }
         }
         let queue = self.events.entry(key.clone()).or_default();
-        let cutoff = now_unix.saturating_sub(self.window_secs);
         while let Some(&(ts, _)) = queue.front() {
             if ts < cutoff {
                 queue.pop_front();
             } else {
                 break;
             }
+        }
+        if queue.len() >= MAX_WATCHDOG_EVENTS_PER_CALLER {
+            queue.pop_front();
         }
         queue.push_back((now_unix, kind.weight()));
         let total_score: u32 = queue
@@ -780,8 +880,13 @@ pub enum MemorySourceClass {
 }
 
 impl MemorySourceClass {
+    /// External webpages, external RAG chunks, AND peer A2A counterparty agents are all untrusted
+    /// taint sources (`RT-OWASP-02` / `ASI06` + `ASI07`).
     pub const fn is_untrusted_taint(self) -> bool {
-        matches!(self, Self::UntrustedWebMcp | Self::ExternalRagChunk)
+        matches!(
+            self,
+            Self::UntrustedWebMcp | Self::ExternalRagChunk | Self::PeerAgentA2a
+        )
     }
 }
 
@@ -926,6 +1031,12 @@ pub fn evaluate_decision_calibration(
         }
     }
 
+    if adverse_records == 0 {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "CalibrationAuditFailed (RT-OWASP-08/LLM05): shadow log must contain at least 1 adverse ground-truth record".to_string(),
+        });
+    }
+
     let total_u64 = u64::try_from(records.len()).unwrap_or(u64::MAX);
     let mut weighted_err_sum: u64 = 0;
     for i in 0..10 {
@@ -937,14 +1048,13 @@ pub fn evaluate_decision_calibration(
             weighted_err_sum = weighted_err_sum.saturating_add(bin_counts[i].saturating_mul(diff));
         }
     }
-    let ece_bps = u16::try_from((weighted_err_sum / total_u64).min(10_000)).unwrap_or(10_000);
-    let false_pass_rate_bps = if adverse_records > 0 {
-        let fp_u64 = u64::try_from(false_passes).unwrap_or(0);
-        let adv_u64 = u64::try_from(adverse_records).unwrap_or(1);
-        u16::try_from((fp_u64.saturating_mul(10_000) / adv_u64).min(10_000)).unwrap_or(10_000)
-    } else {
-        0
-    };
+    // RT-OWASP-08: Conservative ceiling division (`div_ceil`) prevents borderline failures from rounding down to pass.
+    let ece_bps = u16::try_from(weighted_err_sum.div_ceil(total_u64).min(10_000)).unwrap_or(10_000);
+    let fp_u64 = u64::try_from(false_passes).unwrap_or(0);
+    let adv_u64 = u64::try_from(adverse_records).unwrap_or(1);
+    let false_pass_rate_bps =
+        u16::try_from(fp_u64.saturating_mul(10_000).div_ceil(adv_u64).min(10_000))
+            .unwrap_or(10_000);
 
     let report = CalibrationAuditReport {
         total_records: records.len(),

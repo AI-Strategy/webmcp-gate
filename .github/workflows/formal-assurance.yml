@@ -6,6 +6,7 @@ on:
       - main
     paths-ignore:
       - "docs/**"
+      - "!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md"
       - "*.md"
       - "LICENSE"
       - "NOTICE"
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths-ignore:
       - "docs/**"
+      - "!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md"
       - "*.md"
       - "LICENSE"
       - "NOTICE"

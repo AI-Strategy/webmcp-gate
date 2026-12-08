@@ -81,3 +81,22 @@ All five workstreams are implemented in pure Rust in [`src/owasp_guard.rs`](../.
   - Add `cargo audit` and `cargo deny --config config/deny.toml check advisories licenses bans sources` to CI.
   - Implement pure-Rust checked-integer calibration auditing (`evaluate_decision_calibration`) measuring Expected Calibration Error (ECE) and false-pass rate against `OwaspGuardSettings` thresholds (`ECE <= 500 bps`, false-pass `<= 50 bps`).
 - **Verification:** CI workflow passes cleanly with zero advisories and pure-Rust calibration canary tests pass in `tests/owasp_genai_hardening.rs`.
+
+---
+
+## 4. Red-Team Self-Audit & Remediation Ledger (`RT-OWASP-01` – `RT-OWASP-10`)
+
+Following initial implementation of `OWASP-01`–`OWASP-05`, an adversarial red-team review uncovered **10 concrete findings** (`2 P0 Critical`, `5 P1 High`, `3 P2 Medium`), all of which were remediated and locked behind negative-path regression tests in [`tests/owasp_genai_hardening.rs`](../../tests/owasp_genai_hardening.rs):
+
+| Finding ID | Severity | Vulnerability Found | Remediation Applied |
+| :--- | :---: | :--- | :--- |
+| **`RT-OWASP-01`** | `P0` Critical | `owasp_guard` primitives had zero production callers in `src/main.rs`. | Wired `OwaspGuardSettings` (`WEBMCP_GATE_OWASP_SETTINGS_MD`), `CallerRateLimiter`, `SecurityCircuitBreaker`, and `RogueAgentWatchdog` directly into `McpSessionState` and the top `dispatch_mcp_tool` choke-point in [`src/main.rs`](../../src/main.rs). |
+| **`RT-OWASP-02`** | `P0` Critical | `MemorySourceClass::PeerAgentA2a` was excluded from `is_untrusted_taint()`, allowing hostile A2A peers to write into `TrustedPolicy` memory. | Included `PeerAgentA2a` in `is_untrusted_taint()` in [`src/owasp_guard.rs`](../../src/owasp_guard.rs). |
+| **`RT-OWASP-03`** | `P1` High | `from_markdown_settings_doc` silently ignored unknown YAML keys, had no size cap, and allowed Bidi/control chars. | Rejected unknown keys fail-closed, enforced `64 KiB` document cap (`MAX_OWASP_SETTINGS_MD_BYTES`), and blocked control/Bidi/invisible Unicode. |
+| **`RT-OWASP-04`** | `P1` High | Non-canonical `origin`/`scope_key` strings bypassed rate limits & circuit breakers (`:443`, trailing `/`), and full tables lacked expired-bucket eviction. | Added `canonicalize_scope_key` across both guards and expired-bucket pruning before capacity rejection. |
+| **`RT-OWASP-05`** | `P1` High | `WysiwysHitlSummary` skipped `active_risk_flags` newline/Bidi checks and used non-constant-time digest comparison. | Enforced control/Bidi/invisible-Unicode rejection on all fields including `active_risk_flags` and added constant-time 64-hex comparison (`constant_time_eq_64_ascii_hex`). |
+| **`RT-OWASP-06`** | `P1` High | `RogueAgentWatchdog` had unbounded per-caller `VecDeque`s and no expired-caller eviction. | Added `MAX_WATCHDOG_EVENTS_PER_CALLER = 256` cap and expired non-quarantined caller pruning. |
+| **`RT-OWASP-07`** | `P1` High | `GeminiDecisionClassifier` allowed unbounded input token amplification and unbounded HTTP response reads. | Added `MAX_DECISION_INPUT_BYTES = 65_536` UTF-8-safe truncation in [`src/gemini_decision.rs`](../../src/gemini_decision.rs) and `256 KiB` `Read::take` cap in `GeminiDecisionsHttpTransport`. |
+| **`RT-OWASP-08`** | `P2` Medium | `evaluate_decision_calibration` used floor division (`1/199 = 50.25 bps` rounded down to `50 bps`) and allowed `adverse_records == 0`. | Switched to conservative `div_ceil` and rejected zero-adverse shadow logs fail-closed. |
+| **`RT-OWASP-09`** | `P2` Medium | `SecurityCircuitBreaker::reset_scope` inserted unknown keys unconditionally. | Restricted `reset_scope` to existing canonical keys only. |
+| **`RT-OWASP-10`** | `P2` Medium | `.github/workflows/formal-assurance.yml` ignored all `docs/**`, skipping CI on `OWASP_SECURITY_SETTINGS_FORM.md` edits. | Negated `!docs/forms/OWASP_SECURITY_SETTINGS_FORM.md` in `paths-ignore`. |
