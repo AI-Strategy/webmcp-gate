@@ -743,6 +743,42 @@ pub(super) fn build_mcp_tools_list() -> Value {
                     "idempotentHint": true,
                     "openWorldHint": false
                 }
+            },
+            {
+                "name": "webmcp_emergency_halt",
+                "description": "Apply an Ed25519-signed OperatorEmergencyCommand (halt, resume, or reset_scope) to the unified OwaspSecurityMonitor kill switch and circuit breaker (RT2-01/RT2-02).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against forbidden_callers and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
+                        "signed_command": {
+                            "type": "object",
+                            "description": "Ed25519 detached-JWS SignedOperatorEmergencyCommand ({ command, jws }) signed by an authorized operator key in WEBMCP_GATE_OPERATOR_VKS."
+                        }
+                    },
+                    "required": ["signed_command"],
+                    "additionalProperties": false
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "applied": { "type": "boolean", "description": "Whether the signed operator emergency command was verified and applied." },
+                        "command": { "type": "string", "description": "Applied command kind ('halt', 'resume', or 'reset_scope')." },
+                        "operator_kid": { "type": "string", "description": "Verified Ed25519 operator key identifier." },
+                        "emergency_halted": { "type": "boolean", "description": "Current global emergency halt state after applying the command." }
+                    },
+                    "required": ["applied", "command", "operator_kid", "emergency_halted"]
+                },
+                "annotations": {
+                    "title": "Operator-Signed Emergency Halt / Resume / Reset",
+                    "readOnlyHint": false,
+                    "destructiveHint": true,
+                    "idempotentHint": false,
+                    "openWorldHint": false
+                }
             }
         ]
     })

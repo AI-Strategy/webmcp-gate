@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -15,13 +15,15 @@ use webmcp_gate::evals::{
     parse_chrome_evals_json, parse_lenient_webmcp_tools_json, run_builtin_a2a_sales_eval_suite,
 };
 use webmcp_gate::gemini_decision::{
-    DecisionBatchKind, GEMINI_DECISION_MODEL, GeminiDecisionsConfig, build_decision_batch_request,
+    DecisionBatchKind, GEMINI_DECISION_MODEL, GeminiDecisionsConfig,
+    try_build_decision_batch_request,
 };
 use webmcp_gate::http_server::{
     DEFAULT_HTTP_BIND_ADDR, DpopHeaderBundle, HttpServerConfig, LoopbackHttpBackend,
     LoopbackHttpServer, authorize_and_snapshot_a2a_task_sse, dispatch_a2a_http_rpc,
 };
 use webmcp_gate::jcs::jcs_blake3_hex;
+use webmcp_gate::owasp_guard::OwaspSecurityMonitor;
 use webmcp_gate::policy::{ProjectedWebMcpTool, WebMcpGatePolicy};
 use webmcp_gate::producer::{WEBMCP_CHROME_ORIGIN_TRIAL_ID, WEBMCP_EDGE_ORIGIN_TRIAL_ID};
 use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_simulation};
@@ -29,11 +31,14 @@ use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_
 use super::env_config::load_policy_from_env;
 use super::mcp_stdio::handle_mcp_request;
 use super::session::McpSessionState;
-use super::{DEFAULT_A2A_ENDPOINT_URL, DEFAULT_SELLER_ORIGIN};
+use super::{
+    DEFAULT_A2A_ENDPOINT_URL, DEFAULT_SELLER_ORIGIN, MAX_CLI_INPUT_FILE_BYTES,
+    read_bounded_utf8_file,
+};
 
 pub(super) fn print_usage() {
     println!(
-        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (W3C WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor [--probe-cdp]                        Verify loopback CDP policy, forbidden ports, allowlist, and optional read-only live CDP probe\n  lint [--tools <file>]                       Audit a WebMCP tool surface (lenient W3C annotation parsing; defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  decide --batch <semantic-risk|pre-checkout|seller-deal-desk|tool-audit|dispute-triage|compliance-fit> --input <text> [--dry-run]\n                                              Build (--dry-run) or execute a scrubbed Google gemini-decision-1 System-1 decision batch\n  --help                                      Print this help message"
+        "Usage: webmcp-gate <COMMAND> [OPTIONS]\n\nCommands:\n  mcp                                         Run stdio JSON-RPC 2.0 MCP server (W3C WebMCP + SEP-2640 skills + A2A + Negotiation + Reputation)\n  serve [--bind 127.0.0.1:9440] [--max-requests N]\n                                              Run loopback-only HTTP/1.1 A2A/SSE/UCP/MCP Streamable HTTP server\n  doctor [--probe-cdp]                        Verify loopback CDP policy, forbidden ports, allowlist, and optional read-only live CDP probe\n  lint [--tools <file>]                       Audit a WebMCP tool surface (lenient W3C annotation parsing; defaults to canonical A2A Seller surface)\n  eval [--evals <file>]                       Run deterministic A2A sales eval suite (optionally validating Chrome evals.json)\n  agent-card                                  Print normative Google A2A v1.0 Seller AgentCard JSON\n  simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>\n                                              Run reusable deterministic A2A commerce simulation(s) (4/4 for 'all')\n  decide --batch <semantic-risk|pre-checkout|seller-deal-desk|tool-audit|dispute-triage|compliance-fit|financial-fraud> --input <text> [--dry-run]\n                                              Build (--dry-run) or execute a scrubbed Google gemini-decision-1 System-1 decision batch\n  --help                                      Print this help message"
     );
 }
 
@@ -140,8 +145,7 @@ pub(super) fn run_doctor(args: &[String]) -> i32 {
 pub(super) fn load_tools_from_file(
     path: &str,
 ) -> Result<(Vec<ProjectedWebMcpTool>, Vec<WebMcpLintIssue>), WebMcpGateError> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to read '{path}': {e}")))?;
+    let raw = read_bounded_utf8_file(Path::new(path), MAX_CLI_INPUT_FILE_BYTES, path)?;
     parse_lenient_webmcp_tools_json(&raw)
 }
 
@@ -220,8 +224,7 @@ pub(super) fn run_eval_cli(args: &[String]) -> i32 {
     }
 
     let custom_eval_summary = if let Some(path) = evals_path {
-        match fs::read_to_string(path)
-            .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to read '{path}': {e}")))
+        match read_bounded_utf8_file(Path::new(path), MAX_CLI_INPUT_FILE_BYTES, path)
             .and_then(|raw| parse_chrome_evals_json(&raw))
         {
             Ok(cases) => Some(json!({
@@ -312,9 +315,9 @@ pub(super) fn run_simulate_cli(args: &[String]) -> i32 {
 }
 
 pub(super) struct CliHttpBackend<'a> {
-    policy: &'a WebMcpGatePolicy,
-    session: &'a mut McpSessionState,
-    projected_tools: BTreeMap<String, ProjectedWebMcpTool>,
+    pub(super) policy: &'a WebMcpGatePolicy,
+    pub(super) session: &'a mut McpSessionState,
+    pub(super) projected_tools: BTreeMap<String, ProjectedWebMcpTool>,
 }
 
 impl LoopbackHttpBackend for CliHttpBackend<'_> {
@@ -327,6 +330,7 @@ impl LoopbackHttpBackend for CliHttpBackend<'_> {
         req: &Value,
         raw_extension_header: Option<&str>,
         dpop: Option<&DpopHeaderBundle<'_>>,
+        request_target_uri: &str,
         agent_card: &AgentCard,
         now_unix: u64,
     ) -> Result<Value, WebMcpGateError> {
@@ -345,7 +349,20 @@ impl LoopbackHttpBackend for CliHttpBackend<'_> {
             projected_tools: &self.projected_tools,
             now_unix,
         };
-        dispatch_a2a_http_rpc(req, &mut self.session.a2a_store, &mut ctx, dpop)
+        let auth_caller = self
+            .session
+            .authenticated_caller
+            .as_ref()
+            .map(|h| &h.canonical);
+        dispatch_a2a_http_rpc(
+            req,
+            &mut self.session.a2a_store,
+            &mut ctx,
+            dpop,
+            request_target_uri,
+            &mut self.session.owasp_monitor,
+            auth_caller,
+        )
     }
 
     fn authorize_and_snapshot_task(
@@ -353,6 +370,7 @@ impl LoopbackHttpBackend for CliHttpBackend<'_> {
         task_id: &str,
         raw_extension_header: Option<&str>,
         dpop: Option<&DpopHeaderBundle<'_>>,
+        request_target_uri: &str,
         agent_card: &AgentCard,
         now_unix: u64,
     ) -> Result<A2aTask, WebMcpGateError> {
@@ -371,11 +389,51 @@ impl LoopbackHttpBackend for CliHttpBackend<'_> {
             projected_tools: &self.projected_tools,
             now_unix,
         };
-        authorize_and_snapshot_a2a_task_sse(task_id, &mut self.session.a2a_store, &mut ctx, dpop)
+        let auth_caller = self
+            .session
+            .authenticated_caller
+            .as_ref()
+            .map(|h| &h.canonical);
+        authorize_and_snapshot_a2a_task_sse(
+            task_id,
+            &mut self.session.a2a_store,
+            &mut ctx,
+            dpop,
+            request_target_uri,
+            &mut self.session.owasp_monitor,
+            auth_caller,
+        )
     }
 
     fn handle_mcp_rpc(&mut self, req: &Value) -> Option<Value> {
         handle_mcp_request(req, self.policy, self.session)
+    }
+
+    fn record_http_security_violation(
+        &mut self,
+        raw_scope: &str,
+        err: &WebMcpGateError,
+        now_unix: u64,
+    ) {
+        let auth_caller = self
+            .session
+            .authenticated_caller
+            .as_ref()
+            .map(|h| &h.canonical);
+        if let Ok(caller) = OwaspSecurityMonitor::resolve_effective_caller(auth_caller) {
+            let _ = self.session.owasp_monitor.record_gate_error(
+                &caller,
+                raw_scope,
+                Some(&self.policy.allowed_https_domains),
+                "http_ingress",
+                err,
+                now_unix,
+            );
+        }
+    }
+
+    fn is_emergency_halted(&self) -> bool {
+        self.session.owasp_monitor.is_emergency_halted()
     }
 }
 
@@ -433,6 +491,9 @@ pub(super) fn run_serve_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // RT2-17: Require authenticated callers on `serve` to prevent unauthenticated 4,096-task
+    // `A2aTaskStore` bricking.
+    session.a2a_store = session.a2a_store.with_require_auth(true);
 
     let config = HttpServerConfig {
         bind_addr,
@@ -520,7 +581,13 @@ pub(super) fn run_decide_cli(args: &[String]) -> i32 {
     };
 
     if dry_run {
-        let req = build_decision_batch_request(batch, &input_text);
+        let req = match try_build_decision_batch_request(batch, &input_text) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Error (fail-closed): {err}");
+                return 1;
+            }
+        };
         if let Ok(val) = serde_json::to_value(&req) {
             print_pretty_json(&json!({
                 "mode": "dry_run",

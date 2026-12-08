@@ -12,16 +12,17 @@ use webmcp_gate::evals::{
     parse_lenient_webmcp_tools_json, run_builtin_a2a_sales_eval_suite,
 };
 use webmcp_gate::jcs::{MAX_JCS_DEPTH, jcs_blake3_hex, validate_strict_ijson_value};
-use webmcp_gate::owasp_guard::{CircuitState, SecurityViolationKind};
+use webmcp_gate::owasp_guard::{
+    CircuitState, OwaspSecurityMonitor, SecurityViolationKind, SignedOperatorEmergencyCommand,
+};
 use webmcp_gate::policy::{
     ProjectedWebMcpTool, ToolSearchDetailLevel, WebMcpCapabilityToken, WebMcpGatePolicy,
 };
 use webmcp_gate::producer::{
-    OriginTrialDeliveryMode, SellerDeclarativeFormSpec, SellerFieldInputKind,
-    SellerFormFieldSpec, WEBMCP_CHROME_ORIGIN_TRIAL_ID, WEBMCP_EDGE_ORIGIN_TRIAL_ID,
-    build_seller_webmcp_http_headers, render_first_party_origin_trial_meta_tags_html,
-    render_seller_declarative_sales_form_html, render_seller_imperative_sales_bundle_js,
-    render_third_party_origin_trial_loader_js,
+    OriginTrialDeliveryMode, SellerDeclarativeFormSpec, SellerFieldInputKind, SellerFormFieldSpec,
+    WEBMCP_CHROME_ORIGIN_TRIAL_ID, WEBMCP_EDGE_ORIGIN_TRIAL_ID, build_seller_webmcp_http_headers,
+    render_first_party_origin_trial_meta_tags_html, render_seller_declarative_sales_form_html,
+    render_seller_imperative_sales_bundle_js, render_third_party_origin_trial_loader_js,
 };
 use webmcp_gate::sanitizer::CatalogFilterSpec;
 use webmcp_gate::simulations::{SimulationScenarioKind, run_all_simulations, run_simulation};
@@ -43,7 +44,9 @@ use super::{
     is_known_mcp_tool,
 };
 
-pub(super) fn parse_detail_level(raw: Option<&str>) -> Result<ToolSearchDetailLevel, WebMcpGateError> {
+pub(super) fn parse_detail_level(
+    raw: Option<&str>,
+) -> Result<ToolSearchDetailLevel, WebMcpGateError> {
     match raw
         .unwrap_or("summary")
         .trim()
@@ -151,6 +154,96 @@ pub(super) fn handle_render_seller_surface(args: &Value) -> Result<Value, WebMcp
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn append_mcp_monotonic_worm_leaf(
+    session: &mut McpSessionState,
+    operation: &str,
+    caller_id: &str,
+    scope: &str,
+    tool_name: Option<&str>,
+    read_only_only_mvp: bool,
+    admitted: bool,
+    payload: &Value,
+    now_unix: u64,
+) -> Result<(), WebMcpGateError> {
+    let last_ts = session
+        .worm_log
+        .receipts()
+        .last()
+        .map_or(0, |r| r.issued_at_unix);
+    let monotonic_ts = now_unix.max(last_ts);
+    let _ = session.worm_log.append_json_and_sign(
+        operation,
+        caller_id,
+        scope,
+        tool_name,
+        read_only_only_mvp,
+        admitted,
+        payload,
+        monotonic_ts,
+        &session.gate_signer,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mcp_owasp_gate_error(
+    session: &mut McpSessionState,
+    policy: &WebMcpGatePolicy,
+    caller: &CanonicalCallerId,
+    owasp_scope: &str,
+    tool_name: &str,
+    err: &WebMcpGateError,
+    now_unix: u64,
+) -> Result<(), WebMcpGateError> {
+    if let Some((circuit_state, quarantine_opt)) = session.owasp_monitor.record_gate_error(
+        caller,
+        owasp_scope,
+        Some(&policy.allowed_https_domains),
+        tool_name,
+        err,
+        now_unix,
+    )? {
+        if let CircuitState::Open {
+            opened_at_unix,
+            reason,
+        } = circuit_state
+        {
+            append_mcp_monotonic_worm_leaf(
+                session,
+                "owasp.circuit_breaker.opened",
+                caller.as_str(),
+                owasp_scope,
+                Some(tool_name),
+                policy.read_only_only_mvp,
+                false,
+                &json!({
+                    "scope": owasp_scope,
+                    "opened_at_unix": opened_at_unix,
+                    "reason": reason,
+                }),
+                now_unix,
+            )?;
+        }
+        if let Some(quarantine_ev) = quarantine_opt {
+            let q_val = serde_json::to_value(&quarantine_ev)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            append_mcp_monotonic_worm_leaf(
+                session,
+                "owasp.rogue_watchdog.quarantined",
+                caller.as_str(),
+                owasp_scope,
+                Some(tool_name),
+                policy.read_only_only_mvp,
+                false,
+                &q_val,
+                now_unix,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch_mcp_tool(
     tool_name: &str,
     args: &Value,
@@ -163,30 +256,69 @@ pub(super) fn dispatch_mcp_tool(
         )));
     }
 
-    // RT-34 & SOTA-07: Single top choke-point enforced across ALL 16 MCP tools!
-    let effective_caller = enforce_universal_mcp_caller_gate(tool_name, args, policy, session)?;
-    enforce_universal_mcp_additional_properties(tool_name, args)?;
-
-    // RT-OWASP-01: Enforce live OWASP rate limiter, circuit breaker, and cross-tool rogue watchdog.
     let is_health_tool = matches!(tool_name, "webmcp_status" | "webmcp_doctor");
+    let is_emergency_halt_tool = tool_name == "webmcp_emergency_halt";
     let owasp_scope = args
         .get("origin")
         .or_else(|| args.get("preferred_origin"))
         .and_then(Value::as_str)
         .unwrap_or("mcp-global");
     let owasp_now_unix = current_server_now_unix(session)?;
-    let owasp_caller_id = effective_caller
-        .as_deref()
-        .and_then(|c| CanonicalCallerId::parse(c).ok());
+    // RT2-02: Bind OWASP rate-limiting & rogue-agent quarantine to `authenticated_caller` when
+    // set, or pin unauthenticated sessions to `SESSION_ANONYMOUS_CALLER_ID` so omitting or
+    // rotating self-asserted `caller_id` never escapes quotas or quarantine.
+    let owasp_caller_id = OwaspSecurityMonitor::resolve_effective_caller(
+        session.authenticated_caller.as_ref().map(|h| &h.canonical),
+    )?;
 
-    if !is_health_tool {
-        session.owasp_circuit_breaker.check_admitted(owasp_scope)?;
-        if let Some(ref caller_id) = owasp_caller_id {
-            session.owasp_rogue_watchdog.check_caller(caller_id)?;
-            session
-                .owasp_rate_limiter
-                .check_and_record(caller_id, owasp_scope, owasp_now_unix)?;
+    // RT-34, SOTA-07 & RT2-02: Single top choke-point enforced across ALL MCP tools! Record
+    // early-return `ForbiddenCaller` violations into the unified `OwaspSecurityMonitor`.
+    let effective_caller = match enforce_universal_mcp_caller_gate(tool_name, args, policy, session)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            if !is_health_tool {
+                record_mcp_owasp_gate_error(
+                    session,
+                    policy,
+                    &owasp_caller_id,
+                    owasp_scope,
+                    tool_name,
+                    &err,
+                    owasp_now_unix,
+                )?;
+            }
+            return Err(err);
         }
+    };
+    if let Err(err) = enforce_universal_mcp_additional_properties(tool_name, args) {
+        if !is_health_tool {
+            record_mcp_owasp_gate_error(
+                session,
+                policy,
+                &owasp_caller_id,
+                owasp_scope,
+                tool_name,
+                &err,
+                owasp_now_unix,
+            )?;
+        }
+        return Err(err);
+    }
+
+    // RT2-01, RT2-02 & RT2-36: Enforce unified `OwaspSecurityMonitor::admit_request` via kernel
+    // `decide_owasp_guard_admission` (minting `AdmittedOwaspGuard`) on every non-health tool
+    // except `webmcp_emergency_halt` (which verifies an Ed25519-signed operator command so an
+    // operator can resume or reset a halted session).
+    if !is_health_tool && !is_emergency_halt_tool {
+        let forbidden_set = policy.try_canonical_forbidden_callers()?;
+        let _owasp_witness = session.owasp_monitor.admit_request(
+            &owasp_caller_id,
+            &forbidden_set,
+            owasp_scope,
+            Some(&policy.allowed_https_domains),
+            owasp_now_unix,
+        )?;
     }
 
     let result = match tool_name {
@@ -540,7 +672,7 @@ pub(super) fn dispatch_mcp_tool(
                 "WebMCP Gate Zero-Trust Seller Agent",
                 DEFAULT_SELLER_ORIGIN,
                 DEFAULT_A2A_ENDPOINT_URL,
-                false,
+                true,
                 true,
                 &[],
             );
@@ -623,6 +755,50 @@ pub(super) fn dispatch_mcp_tool(
         "webmcp_negotiate_brief" => handle_negotiate_brief(args, policy, session),
         "webmcp_negotiate_validate_move" => handle_negotiate_validate_move(args, policy, session),
         "webmcp_reputation_evaluate" => handle_reputation_evaluate(args, policy, session),
+        "webmcp_emergency_halt" => {
+            let signed_val = args.get("signed_command").ok_or_else(|| {
+                WebMcpGateError::AttestationError(
+                    "webmcp_emergency_halt requires Ed25519-signed 'signed_command' (RT2-01/RT2-02)"
+                        .to_string(),
+                )
+            })?;
+            let signed_cmd: SignedOperatorEmergencyCommand =
+                serde_json::from_value(signed_val.clone()).map_err(|e| {
+                    WebMcpGateError::AttestationError(format!(
+                        "invalid SignedOperatorEmergencyCommand: {e}"
+                    ))
+                })?;
+            let operator_kid = session.owasp_monitor.apply_signed_operator_command(
+                &signed_cmd,
+                &session.authorized_operator_vks,
+                owasp_now_unix,
+            )?;
+            let audit_payload = json!({
+                "command": signed_cmd.command.command,
+                "operator_id": signed_cmd.command.operator_id,
+                "operator_kid": operator_kid,
+                "scope_key": signed_cmd.command.scope_key,
+                "reason": signed_cmd.command.reason,
+                "emergency_halted": session.owasp_monitor.is_emergency_halted(),
+            });
+            append_mcp_monotonic_worm_leaf(
+                session,
+                "owasp.operator_emergency_command",
+                owasp_caller_id.as_str(),
+                owasp_scope,
+                Some(tool_name),
+                policy.read_only_only_mvp,
+                true,
+                &audit_payload,
+                owasp_now_unix,
+            )?;
+            Ok(json!({
+                "applied": true,
+                "command": signed_cmd.command.command,
+                "operator_kid": operator_kid,
+                "emergency_halted": session.owasp_monitor.is_emergency_halted(),
+            }))
+        }
         other => Err(WebMcpGateError::InvalidJson(format!(
             "unknown MCP tool '{other}'"
         ))),
@@ -630,72 +806,87 @@ pub(super) fn dispatch_mcp_tool(
 
     if !is_health_tool {
         match &result {
-            Ok(_) => session.owasp_circuit_breaker.record_success(owasp_scope),
-            Err(err) => {
-                let security_kind = match err {
-                    WebMcpGateError::ToolPoisoningDetected { .. } => {
-                        Some(SecurityViolationKind::ToolPoisoning)
+            Ok(val) => {
+                // RT2-02: Never let passive local reads (or `webmcp_a2a_rpc` inner error responses)
+                // reset `consecutive_failures` on the circuit breaker.
+                if tool_name == "webmcp_a2a_rpc"
+                    && let Some(err_obj) = val.pointer("/response/error")
+                {
+                    let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(0);
+                    if code != -32001 && code != -32601 {
+                        let reason = err_obj
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("A2A RPC inner security rejection");
+                        let (circuit_state, quarantine_opt) =
+                            session.owasp_monitor.record_security_violation(
+                                &owasp_caller_id,
+                                owasp_scope,
+                                Some(&policy.allowed_https_domains),
+                                tool_name,
+                                SecurityViolationKind::MandateViolation,
+                                reason,
+                                owasp_now_unix,
+                            )?;
+                        if let CircuitState::Open {
+                            opened_at_unix,
+                            reason: open_reason,
+                        } = circuit_state
+                        {
+                            append_mcp_monotonic_worm_leaf(
+                                session,
+                                "owasp.circuit_breaker.opened",
+                                owasp_caller_id.as_str(),
+                                owasp_scope,
+                                Some(tool_name),
+                                policy.read_only_only_mvp,
+                                false,
+                                &json!({
+                                    "scope": owasp_scope,
+                                    "opened_at_unix": opened_at_unix,
+                                    "reason": open_reason,
+                                }),
+                                owasp_now_unix,
+                            )?;
+                        }
+                        if let Some(quarantine_ev) = quarantine_opt {
+                            let q_val = serde_json::to_value(&quarantine_ev)
+                                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                            append_mcp_monotonic_worm_leaf(
+                                session,
+                                "owasp.rogue_watchdog.quarantined",
+                                owasp_caller_id.as_str(),
+                                owasp_scope,
+                                Some(tool_name),
+                                policy.read_only_only_mvp,
+                                false,
+                                &q_val,
+                                owasp_now_unix,
+                            )?;
+                        }
                     }
-                    WebMcpGateError::ToolRugPullDetected { .. } => {
-                        Some(SecurityViolationKind::RugPull)
-                    }
-                    WebMcpGateError::ReservationLeakageDetected { .. } => {
-                        Some(SecurityViolationKind::ReservationLeak)
-                    }
-                    WebMcpGateError::DpopVerificationFailed(_) => {
-                        Some(SecurityViolationKind::DpopFailure)
-                    }
-                    WebMcpGateError::OriginNotAllowed { .. } => {
-                        Some(SecurityViolationKind::OriginDenied)
-                    }
-                    _ => None,
-                };
-                if let Some(kind) = security_kind {
-                    let caller_str = owasp_caller_id
-                        .as_ref()
-                        .map_or("anonymous-mcp-caller", CanonicalCallerId::as_str);
-                    if let Ok(CircuitState::Open {
-                        opened_at_unix,
-                        reason,
-                    }) = session.owasp_circuit_breaker.record_security_failure(
+                } else {
+                    let is_live_verified = matches!(
+                        tool_name,
+                        "webmcp_discover_tools" | "webmcp_invoke_readonly_tool" | "webmcp_a2a_rpc"
+                    );
+                    session.owasp_monitor.record_verified_execution(
                         owasp_scope,
-                        owasp_now_unix,
-                        err.to_string(),
-                    ) {
-                        let _ = session.worm_log.append_json_and_sign(
-                            "owasp.circuit_breaker.opened",
-                            caller_str,
-                            owasp_scope,
-                            Some(tool_name),
-                            policy.read_only_only_mvp,
-                            false,
-                            &json!({
-                                "scope": owasp_scope,
-                                "opened_at_unix": opened_at_unix,
-                                "reason": reason,
-                            }),
-                            owasp_now_unix,
-                            &session.gate_signer,
-                        );
-                    }
-                    if let Some(ref caller_id) = owasp_caller_id
-                        && let Ok(Some(quarantine_ev)) = session
-                            .owasp_rogue_watchdog
-                            .record_violation(caller_id, tool_name, kind, owasp_now_unix)
-                    {
-                        let _ = session.worm_log.append_json_and_sign(
-                            "owasp.rogue_watchdog.quarantined",
-                            caller_id.as_str(),
-                            owasp_scope,
-                            Some(tool_name),
-                            policy.read_only_only_mvp,
-                            false,
-                            &quarantine_ev,
-                            owasp_now_unix,
-                            &session.gate_signer,
-                        );
-                    }
+                        Some(&policy.allowed_https_domains),
+                        is_live_verified,
+                    );
                 }
+            }
+            Err(err) => {
+                record_mcp_owasp_gate_error(
+                    session,
+                    policy,
+                    &owasp_caller_id,
+                    owasp_scope,
+                    tool_name,
+                    err,
+                    owasp_now_unix,
+                )?;
             }
         }
     }

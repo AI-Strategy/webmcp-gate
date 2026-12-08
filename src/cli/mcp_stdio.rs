@@ -9,7 +9,7 @@ use webmcp_gate::jcs::{MAX_JCS_DEPTH, parse_strict_ijson};
 use webmcp_gate::policy::WebMcpGatePolicy;
 use webmcp_gate::skills::{
     handle_prompts_get_with_forbidden, handle_prompts_list, handle_resources_read,
-    handle_skills_get_params, try_handle_resources_list, try_handle_skills_list,
+    handle_signed_skills_get, try_handle_resources_list, try_handle_signed_skills_list,
     try_mcp_skills_capabilities_for_version,
 };
 use webmcp_gate::types::CanonicalCallerId;
@@ -19,7 +19,7 @@ use super::mcp_gates::enforce_universal_mcp_caller_gate;
 use super::mcp_handlers::dispatch_mcp_tool;
 use super::mcp_schemas::{build_mcp_tools_list_for_version, negotiate_protocol_version};
 use super::mcp_summary::render_tool_markdown_summary;
-use super::session::McpSessionState;
+use super::session::{McpSessionState, current_server_now_unix};
 use super::{MAX_MCP_STDIN_LINE_BYTES, is_known_mcp_tool};
 
 pub(super) fn handle_mcp_request(
@@ -36,11 +36,20 @@ pub(super) fn handle_mcp_request(
 
     let result = match method {
         "initialize" => {
-            let negotiated = negotiate_protocol_version(req);
-            session.negotiated_protocol_version = negotiated;
-            session.client_supports_elicitation = req
-                .pointer("/params/capabilities/elicitation")
-                .is_some_and(|v| !v.is_null());
+            // RT2-17: Once protocol version and elicitation capabilities are negotiated for this
+            // session, lock them so subsequent unauthenticated `initialize` calls cannot downgrade
+            // `negotiated_protocol_version` (e.g., to `2024-11-05`) or strip HITL elicitation.
+            let negotiated = if session.initialize_locked {
+                session.negotiated_protocol_version
+            } else {
+                let negotiated = negotiate_protocol_version(req);
+                session.negotiated_protocol_version = negotiated;
+                session.client_supports_elicitation = req
+                    .pointer("/params/capabilities/elicitation")
+                    .is_some_and(|v| !v.is_null());
+                session.initialize_locked = true;
+                negotiated
+            };
             try_mcp_skills_capabilities_for_version(negotiated)
                 .map(|capabilities| {
                     json!({
@@ -55,10 +64,19 @@ pub(super) fn handle_mcp_request(
                 .map_err(|e| (-32603, e.to_string()))
         }
         "ping" => Ok(json!({})),
-        "skills/list" => try_handle_skills_list(),
+        "skills/list" => {
+            let now_unix = current_server_now_unix(session).unwrap_or(1_790_000_000);
+            try_handle_signed_skills_list(&session.gate_signer, now_unix)
+        }
         "skills/get" => {
+            let now_unix = current_server_now_unix(session).unwrap_or(1_790_000_000);
             let params = req.get("params").unwrap_or(&Value::Null);
-            handle_skills_get_params(params)
+            let target = params
+                .get("uri")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            handle_signed_skills_get(target, &session.gate_signer, now_unix)
         }
         "resources/list" => try_handle_resources_list(),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),

@@ -74,9 +74,7 @@ fn rt03_rt08_rt01_mcp_dispatch_purges_batna_overrides_legacy_tool_and_forged_rep
         let schema = tools
             .iter()
             .find(|t| t["name"] == neg_tool)
-            .ok_or_else(|| {
-                WebMcpGateError::InvalidJson(format!("missing {neg_tool} schema"))
-            })?;
+            .ok_or_else(|| WebMcpGateError::InvalidJson(format!("missing {neg_tool} schema")))?;
         for purged in PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS {
             assert!(
                 schema["inputSchema"]["properties"].get(*purged).is_none(),
@@ -244,10 +242,13 @@ fn rt03_rt08_rt01_mcp_dispatch_purges_batna_overrides_legacy_tool_and_forged_rep
         .is_err()
     );
 
-    // 5. `RT-01`: `webmcp_a2a_rpc` wired to `handle_a2a_jsonrpc_with_context` rejects fake `hitlApproved: true`!
+    // 5. `RT-01` & `RT2-17`: `webmcp_a2a_rpc` (on a fresh non-quarantined session) enforces
+    //    `require_ap2: true` and rejects fake `hitlApproved: true`!
+    let mut a2a_session = McpSessionState::with_custody(IdentityCustodyProvider::from_csprng()?)?;
     let a2a_forged = dispatch_mcp_tool(
         "webmcp_a2a_rpc",
         &json!({
+            "extension_header": webmcp_gate::a2a::EXT_UCP_AP2_MANDATE,
             "request": {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -267,7 +268,7 @@ fn rt03_rt08_rt01_mcp_dispatch_purges_batna_overrides_legacy_tool_and_forged_rep
             }
         }),
         &policy,
-        &mut session,
+        &mut a2a_session,
     )?;
     assert_eq!(
         a2a_forged["response"]["result"]["status"]["state"],
@@ -278,16 +279,16 @@ fn rt03_rt08_rt01_mcp_dispatch_purges_batna_overrides_legacy_tool_and_forged_rep
 }
 
 #[test]
-fn rt34_sota07_enforces_universal_caller_gate_across_all_16_mcp_tools_and_host_principal()
+fn rt34_sota07_enforces_universal_caller_gate_across_all_17_mcp_tools_and_host_principal()
 -> Result<(), WebMcpGateError> {
-    assert_eq!(KNOWN_MCP_TOOLS.len(), 16);
+    assert_eq!(KNOWN_MCP_TOOLS.len(), 17);
 
-    // 1. Every single one of the 16 MCP tool inputSchemas declares `caller_id` with a non-empty description.
+    // 1. Every single one of the 17 MCP tool inputSchemas declares `caller_id` with a non-empty description.
     let list = build_mcp_tools_list();
     let schemas = list["tools"]
         .as_array()
         .ok_or_else(|| WebMcpGateError::InvalidJson("missing tools array".to_string()))?;
-    assert_eq!(schemas.len(), 16);
+    assert_eq!(schemas.len(), 17);
     for tool_name in KNOWN_MCP_TOOLS {
         let entry = schemas
             .iter()
@@ -442,8 +443,7 @@ fn rt34_sota07_enforces_universal_caller_gate_across_all_16_mcp_tools_and_host_p
     }
 
     // If the host-attested principal itself is forbidden, ALL 15 tools fail closed even without caller_id!
-    session.authenticated_caller =
-        Some(HostAuthenticatedPrincipal::parse("restricted.caller")?);
+    session.authenticated_caller = Some(HostAuthenticatedPrincipal::parse("restricted.caller")?);
     for &tool_name in KNOWN_MCP_TOOLS {
         assert!(matches!(
             dispatch_mcp_tool(tool_name, &json!({}), &policy, &mut session),
@@ -473,18 +473,18 @@ fn rt35_read_bounded_jsonrpc_line_rejects_over_4mib_with_32600_without_breaking_
     let exit_code = run_mcp_stdio_with_io(&mut reader, &mut output_buf, &policy, &mut session);
     assert_eq!(exit_code, 0);
 
-    let out_str = String::from_utf8(output_buf)
-        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+    let out_str =
+        String::from_utf8(output_buf).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     let lines: Vec<&str> = out_str.lines().collect();
     assert_eq!(lines.len(), 2);
 
-    let err_resp: Value = serde_json::from_str(lines[0])
-        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+    let err_resp: Value =
+        serde_json::from_str(lines[0]).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     assert_eq!(err_resp["error"]["code"], -32600);
     assert!(err_resp["id"].is_null());
 
-    let ping_resp: Value = serde_json::from_str(lines[1])
-        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+    let ping_resp: Value =
+        serde_json::from_str(lines[1]).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     assert_eq!(ping_resp["id"], 99);
     assert_eq!(ping_resp["result"], json!({}));
     Ok(())
@@ -562,6 +562,316 @@ fn mcp_stdio_loop_returns_nonzero_on_read_or_write_io_error() -> Result<(), WebM
     assert_eq!(
         run_mcp_stdio_with_io(&mut ok_reader, &mut bad_writer, &policy, &mut session),
         1
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_01_rt2_02_signed_operator_emergency_halt_resume_and_cross_transport_parity()
+-> Result<(), WebMcpGateError> {
+    use webmcp_gate::a2a::{EXT_UCP_AP2_MANDATE, build_seller_sales_agent_card};
+    use webmcp_gate::attestation::Ed25519Identity;
+    use webmcp_gate::http_server::LoopbackHttpBackend;
+    use webmcp_gate::owasp_guard::{OperatorEmergencyCommand, OperatorEmergencyCommandKind};
+
+    let custody = IdentityCustodyProvider::from_csprng()?;
+    let mut session = McpSessionState::with_custody(custody)?;
+    session.now_unix_override = Some(MCP_DEFAULT_NOW_UNIX);
+    let operator_signer = Ed25519Identity::from_secret_bytes("ops-key-1", [0x71_u8; 32]);
+    let rogue_signer = Ed25519Identity::from_secret_bytes("rogue-key", [0x72_u8; 32]);
+    session
+        .authorized_operator_vks
+        .push(operator_signer.verifying_key_bytes());
+
+    let policy = WebMcpGatePolicy::default();
+
+    // 1. Unauthenticated / rogue-signed halt MUST fail closed (no unauthenticated DoS).
+    let rogue_halt = OperatorEmergencyCommand {
+        command: OperatorEmergencyCommandKind::Halt,
+        operator_id: "rogue-op".to_string(),
+        reason: "dos attempt".to_string(),
+        scope_key: None,
+        nonce: "rogue-halt-nonce-0001".to_string(),
+        issued_at_unix: MCP_DEFAULT_NOW_UNIX,
+        expires_at_unix: MCP_DEFAULT_NOW_UNIX + 120,
+    }
+    .sign(&rogue_signer)?;
+    let rogue_res = dispatch_mcp_tool(
+        "webmcp_emergency_halt",
+        &json!({ "signed_command": rogue_halt }),
+        &policy,
+        &mut session,
+    );
+    assert!(matches!(
+        rogue_res,
+        Err(WebMcpGateError::AttestationError(_))
+    ));
+    assert!(!session.owasp_monitor.is_emergency_halted());
+
+    // 2. Authorized Ed25519-signed Halt latches global kill switch across BOTH MCP and HTTP `/a2a*`.
+    let valid_halt = OperatorEmergencyCommand {
+        command: OperatorEmergencyCommandKind::Halt,
+        operator_id: "sec-ops-lead".to_string(),
+        reason: "emergency containment".to_string(),
+        scope_key: None,
+        nonce: "valid-halt-nonce-0001".to_string(),
+        issued_at_unix: MCP_DEFAULT_NOW_UNIX,
+        expires_at_unix: MCP_DEFAULT_NOW_UNIX + 120,
+    }
+    .sign(&operator_signer)?;
+    let halt_out = dispatch_mcp_tool(
+        "webmcp_emergency_halt",
+        &json!({ "signed_command": valid_halt.clone() }),
+        &policy,
+        &mut session,
+    )?;
+    assert_eq!(halt_out["applied"], true);
+    assert_eq!(halt_out["emergency_halted"], true);
+    assert!(session.owasp_monitor.is_emergency_halted());
+
+    // Replay of the same signed nonce MUST fail closed (`IdempotencyConflict`).
+    let replay_res = dispatch_mcp_tool(
+        "webmcp_emergency_halt",
+        &json!({ "signed_command": valid_halt }),
+        &policy,
+        &mut session,
+    );
+    assert!(matches!(
+        replay_res,
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    ));
+
+    // MCP non-health tool is now blocked fail-closed.
+    assert!(
+        dispatch_mcp_tool("webmcp_search_tools", &json!({}), &policy, &mut session).is_err(),
+        "MCP tool must fail closed while emergency halt is active"
+    );
+
+    // HTTP `/a2a/v1/rpc` on the shared `CliHttpBackend` is ALSO blocked fail-closed (`RT2-01`)!
+    let card = build_seller_sales_agent_card(
+        "Seller",
+        DEFAULT_SELLER_ORIGIN,
+        DEFAULT_A2A_ENDPOINT_URL,
+        true,
+        true,
+        &[],
+    );
+    let a2a_ping = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "message/send",
+        "params": { "message": { "role": "user", "parts": [{ "kind": "text", "text": "hi" }] } }
+    });
+    {
+        let mut backend = CliHttpBackend {
+            policy: &policy,
+            session: &mut session,
+            projected_tools: std::collections::BTreeMap::new(),
+        };
+        assert!(backend.is_emergency_halted());
+        let http_res = backend.handle_a2a_rpc(
+            &a2a_ping,
+            Some(EXT_UCP_AP2_MANDATE),
+            None,
+            DEFAULT_A2A_ENDPOINT_URL,
+            &card,
+            MCP_DEFAULT_NOW_UNIX,
+        );
+        assert!(
+            http_res.is_err(),
+            "HTTP /a2a/v1/rpc must fail closed on shared emergency halt"
+        );
+    }
+
+    // 3. Authorized Ed25519-signed Resume clears the halt and restores both MCP & HTTP access.
+    let valid_resume = OperatorEmergencyCommand {
+        command: OperatorEmergencyCommandKind::Resume,
+        operator_id: "sec-ops-lead".to_string(),
+        reason: "incident resolved".to_string(),
+        scope_key: None,
+        nonce: "valid-resume-nonce-0002".to_string(),
+        issued_at_unix: MCP_DEFAULT_NOW_UNIX + 10,
+        expires_at_unix: MCP_DEFAULT_NOW_UNIX + 180,
+    }
+    .sign(&operator_signer)?;
+    let resume_out = dispatch_mcp_tool(
+        "webmcp_emergency_halt",
+        &json!({ "signed_command": valid_resume }),
+        &policy,
+        &mut session,
+    )?;
+    assert_eq!(resume_out["applied"], true);
+    assert_eq!(resume_out["emergency_halted"], false);
+    assert!(dispatch_mcp_tool("webmcp_search_tools", &json!({}), &policy, &mut session).is_ok());
+    Ok(())
+}
+
+#[test]
+fn rt2_02_passive_local_reads_never_reset_circuit_and_anonymous_rotation_quarantines()
+-> Result<(), WebMcpGateError> {
+    let custody = IdentityCustodyProvider::from_csprng()?;
+    let mut session = McpSessionState::with_custody(custody)?;
+    session.now_unix_override = Some(MCP_DEFAULT_NOW_UNIX);
+    let policy = WebMcpGatePolicy::default();
+
+    // Rotate distinct self-asserted `caller_id`s while interleaving passive `webmcp_search_tools`
+    // reads between security violations. Because unauthenticated sessions pin to
+    // `SESSION_ANONYMOUS_CALLER_ID` and passive reads never reset consecutive failures, the
+    // rogue-agent watchdog MUST quarantine the session!
+    let mut quarantined = false;
+    for i in 0..6_u32 {
+        let _ = dispatch_mcp_tool(
+            "webmcp_negotiate_brief",
+            &json!({
+                "caller_id": format!("rotated-caller-{i}"),
+                "negotiation_id": format!("neg-rot-{i}"),
+                "policy_profile_id": "default-buyer-usd",
+                "buyer_max_total_minor": 999_999
+            }),
+            &policy,
+            &mut session,
+        );
+        // Passive local read MUST NOT reset consecutive failures or escape quarantine.
+        let search_res = dispatch_mcp_tool(
+            "webmcp_search_tools",
+            &json!({ "caller_id": format!("fresh-reader-{i}") }),
+            &policy,
+            &mut session,
+        );
+        if search_res.is_err() {
+            quarantined = true;
+            break;
+        }
+    }
+    assert!(
+        quarantined,
+        "rotating self-asserted caller_id + interleaving passive reads must still trigger OWASP quarantine (RT2-02)"
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_17_webmcp_a2a_rpc_enforces_require_ap2_and_initialize_downgrade_locked()
+-> Result<(), WebMcpGateError> {
+    let custody = IdentityCustodyProvider::from_csprng()?;
+    let mut session = McpSessionState::with_custody(custody)?;
+    session.now_unix_override = Some(MCP_DEFAULT_NOW_UNIX);
+    let policy = WebMcpGatePolicy::default();
+
+    // 1. `webmcp_a2a_rpc` MUST enforce `require_ap2: true` (rejecting requests without AP2 extension).
+    let no_ext_res = dispatch_mcp_tool(
+        "webmcp_a2a_rpc",
+        &json!({
+            "request": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{ "kind": "text", "text": "hello" }]
+                    }
+                }
+            }
+        }),
+        &policy,
+        &mut session,
+    )?;
+    assert!(
+        no_ext_res.pointer("/response/error").is_some(),
+        "webmcp_a2a_rpc must reject calls missing required AP2 extension (RT2-17): {no_ext_res}"
+    );
+
+    // 2. First `initialize` locks `2025-11-25` + elicitation; second `initialize` requesting
+    //    `2024-11-05` without elicitation MUST NOT downgrade session state (`RT2-17`).
+    let init1 = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "elicitation": {} }
+            }
+        }),
+        &policy,
+        &mut session,
+    )
+    .ok_or_else(|| WebMcpGateError::InvalidJson("missing init1 response".to_string()))?;
+    assert_eq!(init1["result"]["protocolVersion"], "2025-11-25");
+    assert!(session.client_supports_elicitation);
+
+    let init2 = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {}
+            }
+        }),
+        &policy,
+        &mut session,
+    )
+    .ok_or_else(|| WebMcpGateError::InvalidJson("missing init2 response".to_string()))?;
+    assert_eq!(init2["result"]["protocolVersion"], "2025-11-25");
+    assert!(
+        session.client_supports_elicitation,
+        "subsequent initialize must not strip elicitation support (RT2-17)"
+    );
+    Ok(())
+}
+
+#[test]
+fn rt2_42_strict_config_loaders_reject_oversize_duplicate_keys_and_unsafe_numbers()
+-> Result<(), WebMcpGateError> {
+    use webmcp_gate::gemini_decision::{DecisionBatchKind, try_build_decision_batch_request};
+
+    // 1. Bounded file reader rejects files exceeding cap with `PayloadTooLarge`.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "webmcp_rt2_42_bounded_file_test_{}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, "a".repeat(256))
+        .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+    let oversize = read_bounded_utf8_file(&tmp_path, 128, "test_cfg");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(matches!(
+        oversize,
+        Err(WebMcpGateError::PayloadTooLarge {
+            observed_bytes: 129,
+            max_bytes: 128
+        })
+    ));
+
+    // 2. `parse_strict_ijson_config` rejects duplicate JSON keys (`RT2-42`).
+    let dup_keys = r#"{"buyer_keys":[],"buyer_keys":[]}"#;
+    let dup_res: Result<RawSalesKeysConfig, _> =
+        parse_strict_ijson_config(dup_keys, MAX_CONFIG_FILE_BYTES, "sales_keys");
+    assert!(
+        dup_res.is_err(),
+        "duplicate JSON keys in config must fail closed"
+    );
+
+    // 3. `parse_strict_ijson_config` rejects unsafe > 2^53-1 integers (`RT2-25` / `RT2-42`).
+    let unsafe_num =
+        r#"[{"profile_id":"p1","role":"buyer","list_unit_price_minor":9007199254740993}]"#;
+    let unsafe_res: Result<Vec<RawNegotiationProfileConfig>, _> =
+        parse_strict_ijson_config(unsafe_num, MAX_CONFIG_FILE_BYTES, "profiles");
+    assert!(
+        unsafe_res.is_err(),
+        "unsafe > 2^53-1 integer in config must fail closed"
+    );
+
+    // 4. Batch 7 (`financial-fraud`) is exposed and fails closed on > 64 KiB inputs.
+    let batch = DecisionBatchKind::parse_slug("financial-fraud")?;
+    assert_eq!(batch, DecisionBatchKind::FinancialFraudTriage);
+    let ok_req = try_build_decision_batch_request(batch, "Invoice #42 beneficiary wallet change")?;
+    assert!(!ok_req.questions.is_empty());
+    assert!(
+        try_build_decision_batch_request(batch, &"x".repeat(70_000)).is_err(),
+        "Batch 7 must reject > 64 KiB inputs fail-closed"
     );
     Ok(())
 }

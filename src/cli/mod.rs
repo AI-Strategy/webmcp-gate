@@ -19,6 +19,14 @@ use self::{
     mcp_reputation::*, mcp_schemas::*, mcp_stdio::*, mcp_summary::*, profiles::*, session::*,
 };
 
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use serde::de::DeserializeOwned;
+use webmcp_gate::error::WebMcpGateError;
+use webmcp_gate::jcs::{MAX_JCS_DEPTH, parse_strict_ijson};
+
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_SELLER_ORIGIN: &str = "https://seller.webmcp-gate.example";
@@ -28,6 +36,57 @@ const MCP_DEFAULT_NOW_UNIX: u64 = 1_790_000_000;
 const MAX_MCP_NEGOTIATION_SESSIONS: usize = 1_024;
 const MCP_NEGOTIATION_SESSION_TTL_SECS: u64 = 86_400;
 const MAX_MCP_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum byte size permitted for JSON/Markdown security config files (`1 MiB`, `RT2-42`).
+pub(super) const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum byte size permitted for CLI lint/eval input files (`4 MiB`, `RT2-42`).
+pub(super) const MAX_CLI_INPUT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads a UTF-8 file with a strict `Read::take(max_bytes + 1)` byte cap (`RT2-42`), rejecting
+/// oversize files fail-closed with [`WebMcpGateError::PayloadTooLarge`] without unbounded allocation.
+pub(super) fn read_bounded_utf8_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, WebMcpGateError> {
+    let file = File::open(path)
+        .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to open {label}: {e}")))?;
+    let limit_u64 = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(limit_u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| WebMcpGateError::InvalidJson(format!("failed to read {label}: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(WebMcpGateError::PayloadTooLarge {
+            observed_bytes: buf.len(),
+            max_bytes,
+        });
+    }
+    String::from_utf8(buf)
+        .map_err(|_| WebMcpGateError::InvalidJson(format!("{label} contains invalid UTF-8 bytes")))
+}
+
+/// Parses a bounded JSON configuration payload strictly via RFC 7493 [`parse_strict_ijson`]
+/// (rejecting oversize payloads, duplicate JSON keys, and unsafe numbers, `RT2-42`) before
+/// deserializing into `T`.
+pub(super) fn parse_strict_ijson_config<T: DeserializeOwned>(
+    raw: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T, WebMcpGateError> {
+    if raw.len() > max_bytes {
+        return Err(WebMcpGateError::PayloadTooLarge {
+            observed_bytes: raw.len(),
+            max_bytes,
+        });
+    }
+    let val = parse_strict_ijson(raw, MAX_JCS_DEPTH).map_err(|e| {
+        WebMcpGateError::InvalidJson(format!(
+            "strict I-JSON validation failed for {label} (RT2-42): {e}"
+        ))
+    })?;
+    serde_json::from_value(val)
+        .map_err(|e| WebMcpGateError::InvalidJson(format!("invalid {label}: {e}")))
+}
 
 const PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS: &[&str] = &[
     "buyer_max_total_minor",
@@ -80,6 +139,7 @@ const KNOWN_MCP_TOOLS: &[&str] = &[
     "webmcp_negotiate_brief",
     "webmcp_negotiate_validate_move",
     "webmcp_reputation_evaluate",
+    "webmcp_emergency_halt",
 ];
 
 fn is_known_mcp_tool(tool_name: &str) -> bool {

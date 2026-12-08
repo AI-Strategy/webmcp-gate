@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::Deserialize;
+
+use super::{MAX_CONFIG_FILE_BYTES, parse_strict_ijson_config, read_bounded_utf8_file};
 
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::negotiation::{
@@ -251,11 +253,11 @@ pub(super) fn load_negotiation_profiles_from_env()
                     "WEBMCP_GATE_NEGOTIATION_PROFILES_FILE contains invalid UTF-8".to_string(),
                 )
             })?;
-            Some(fs::read_to_string(&path).map_err(|e| {
-                WebMcpGateError::InvalidJson(format!(
-                    "failed reading WEBMCP_GATE_NEGOTIATION_PROFILES_FILE '{path}': {e}"
-                ))
-            })?)
+            Some(read_bounded_utf8_file(
+                Path::new(&path),
+                MAX_CONFIG_FILE_BYTES,
+                "WEBMCP_GATE_NEGOTIATION_PROFILES_FILE",
+            )?)
         } else if let Some(os_inline) = std::env::var_os("WEBMCP_GATE_NEGOTIATION_PROFILES_JSON") {
             Some(os_inline.into_string().map_err(|_| {
                 WebMcpGateError::InvalidJson(
@@ -267,14 +269,20 @@ pub(super) fn load_negotiation_profiles_from_env()
         };
 
     if let Some(raw_json) = raw_json_opt {
-        let items: Vec<RawNegotiationProfileConfig> =
-            serde_json::from_str(&raw_json).map_err(|e| {
-                WebMcpGateError::InvalidJson(format!(
-                    "invalid sealed negotiation profiles JSON: {e}"
-                ))
-            })?;
+        let items: Vec<RawNegotiationProfileConfig> = parse_strict_ijson_config(
+            &raw_json,
+            MAX_CONFIG_FILE_BYTES,
+            "sealed negotiation profiles JSON",
+        )?;
+        let mut seen_profile_ids = BTreeSet::new();
         for item in items {
             let compiled = compile_raw_negotiation_profile(item)?;
+            if !seen_profile_ids.insert(compiled.profile_id.clone()) {
+                return Err(WebMcpGateError::InvalidJson(format!(
+                    "duplicate negotiation profile_id '{}' rejected (RT2-42)",
+                    compiled.profile_id
+                )));
+            }
             profiles.insert(compiled.profile_id.clone(), compiled);
         }
     }

@@ -1,33 +1,38 @@
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use webmcp_gate::a2a::A2aTaskStore;
-use webmcp_gate::attestation::{CheckpointedMerkleWormLog, Ed25519Identity, IdentityCustodyProvider};
+use webmcp_gate::attestation::{
+    CheckpointedMerkleWormLog, Ed25519Identity, IdentityCustodyProvider,
+};
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::lean_cosigner::LeanSpecSidecar;
 use webmcp_gate::negotiation::{NegotiationSession, SpentDealLedger};
-use webmcp_gate::owasp_guard::{
-    CallerRateLimiter, OwaspGuardSettings, RogueAgentWatchdog, SecurityCircuitBreaker,
-};
+use webmcp_gate::owasp_guard::{OwaspGuardSettings, OwaspSecurityMonitor};
 use webmcp_gate::policy::PinnedToolRegistry;
 use webmcp_gate::reputation::{AgentPrincipalBinding, ReputationLedger, ReputationTrustPolicy};
 use webmcp_gate::sales::{IdempotencyLedger, SalesGatePolicy, X402ReplayLedger};
 use webmcp_gate::types::{BoundedLruMap, CanonicalHex64, PrincipalId};
 
 use super::env_config::{HostAuthenticatedPrincipal, parse_authenticated_caller_env_os};
-use super::profiles::{RawSalesKeysConfig, SealedNegotiationProfile, load_negotiation_profiles_from_env};
+use super::profiles::{
+    RawSalesKeysConfig, SealedNegotiationProfile, load_negotiation_profiles_from_env,
+};
 use super::{
-    DEFAULT_SELLER_ORIGIN, MAX_MCP_NEGOTIATION_SESSIONS, MCP_NEGOTIATION_SESSION_TTL_SECS,
-    SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    DEFAULT_SELLER_ORIGIN, MAX_CONFIG_FILE_BYTES, MAX_MCP_NEGOTIATION_SESSIONS,
+    MCP_NEGOTIATION_SESSION_TTL_SECS, SUPPORTED_MCP_PROTOCOL_VERSIONS, parse_strict_ijson_config,
+    read_bounded_utf8_file,
 };
 
 pub(super) struct McpSessionState {
     pub(super) custody: IdentityCustodyProvider,
     pub(super) gate_signer: Ed25519Identity,
     pub(super) trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
+    pub(super) authorized_operator_vks: Vec<[u8; 32]>,
     pub(super) authenticated_caller: Option<HostAuthenticatedPrincipal>,
     pub(super) client_supports_elicitation: bool,
+    pub(super) initialize_locked: bool,
     pub(super) registry: PinnedToolRegistry,
     pub(super) a2a_store: A2aTaskStore,
     pub(super) sales_policy: SalesGatePolicy,
@@ -40,9 +45,7 @@ pub(super) struct McpSessionState {
     pub(super) spent_deals: SpentDealLedger,
     pub(super) reputation_ledger: ReputationLedger,
     pub(super) reputation_policy: ReputationTrustPolicy,
-    pub(super) owasp_rate_limiter: CallerRateLimiter,
-    pub(super) owasp_circuit_breaker: SecurityCircuitBreaker,
-    pub(super) owasp_rogue_watchdog: RogueAgentWatchdog,
+    pub(super) owasp_monitor: OwaspSecurityMonitor,
     pub(super) negotiated_protocol_version: &'static str,
     pub(super) now_unix_override: Option<u64>,
 }
@@ -94,6 +97,24 @@ impl McpSessionState {
             }
         }
 
+        let mut authorized_operator_vks: Vec<[u8; 32]> = Vec::new();
+        if let Some(os_op_vks) = std::env::var_os("WEBMCP_GATE_OPERATOR_VKS") {
+            let raw_op_vks = os_op_vks.into_string().map_err(|_| {
+                WebMcpGateError::AttestationError(
+                    "WEBMCP_GATE_OPERATOR_VKS contains invalid UTF-8".to_string(),
+                )
+            })?;
+            for entry in raw_op_vks
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let hex_part = entry.split_once('=').map_or(entry, |(_, v)| v.trim());
+                let parsed = CanonicalHex64::parse(hex_part)?;
+                authorized_operator_vks.push(parsed.to_bytes());
+            }
+        }
+
         let negotiation_profiles = load_negotiation_profiles_from_env()?;
         let mut reputation_ledger = ReputationLedger::new();
         for (kid, vk) in &trusted_gate_verifying_keys {
@@ -107,13 +128,19 @@ impl McpSessionState {
                     "WEBMCP_GATE_KYA_BINDINGS_JSON contains invalid UTF-8".to_string(),
                 )
             })?;
-            let bindings: Vec<AgentPrincipalBinding> =
-                serde_json::from_str(&raw_kya).map_err(|e| {
-                    WebMcpGateError::InvalidJson(format!(
-                        "invalid WEBMCP_GATE_KYA_BINDINGS_JSON: {e}"
-                    ))
-                })?;
+            let bindings: Vec<AgentPrincipalBinding> = parse_strict_ijson_config(
+                &raw_kya,
+                MAX_CONFIG_FILE_BYTES,
+                "WEBMCP_GATE_KYA_BINDINGS_JSON",
+            )?;
+            let mut seen_agents = BTreeSet::new();
             for b in bindings {
+                if !seen_agents.insert(b.agent_id.clone()) {
+                    return Err(WebMcpGateError::InvalidJson(format!(
+                        "duplicate agent_id '{}' in WEBMCP_GATE_KYA_BINDINGS_JSON (RT2-42)",
+                        b.agent_id
+                    )));
+                }
                 let vk = CanonicalHex64::parse(&b.verifying_key_hex)?.to_bytes();
                 trusted_counterparty_verifying_keys.insert(b.agent_id.clone(), vk);
                 reputation_ledger.register_agent(b)?;
@@ -133,16 +160,39 @@ impl McpSessionState {
                     "WEBMCP_GATE_SALES_KEYS_JSON contains invalid UTF-8".to_string(),
                 )
             })?;
-            let cfg: RawSalesKeysConfig = serde_json::from_str(&raw_keys).map_err(|e| {
-                WebMcpGateError::InvalidJson(format!("invalid WEBMCP_GATE_SALES_KEYS_JSON: {e}"))
-            })?;
+            let cfg: RawSalesKeysConfig = parse_strict_ijson_config(
+                &raw_keys,
+                MAX_CONFIG_FILE_BYTES,
+                "WEBMCP_GATE_SALES_KEYS_JSON",
+            )?;
+            let mut seen_buyer_kids = BTreeSet::new();
             for rec in cfg.buyer_keys {
+                if !seen_buyer_kids.insert(rec.kid.clone()) {
+                    return Err(WebMcpGateError::InvalidJson(format!(
+                        "duplicate buyer key kid '{}' in WEBMCP_GATE_SALES_KEYS_JSON (RT2-42)",
+                        rec.kid
+                    )));
+                }
                 sales_policy.register_buyer_key_record(rec);
             }
+            let mut seen_merchant_kids = BTreeSet::new();
             for rec in cfg.merchant_keys {
+                if !seen_merchant_kids.insert(rec.kid.clone()) {
+                    return Err(WebMcpGateError::InvalidJson(format!(
+                        "duplicate merchant key kid '{}' in WEBMCP_GATE_SALES_KEYS_JSON (RT2-42)",
+                        rec.kid
+                    )));
+                }
                 sales_policy.register_merchant_key_record(rec);
             }
+            let mut seen_hitl_kids = BTreeSet::new();
             for rec in cfg.hitl_surface_keys {
+                if !seen_hitl_kids.insert(rec.kid.clone()) {
+                    return Err(WebMcpGateError::InvalidJson(format!(
+                        "duplicate hitl_surface key kid '{}' in WEBMCP_GATE_SALES_KEYS_JSON (RT2-42)",
+                        rec.kid
+                    )));
+                }
                 sales_policy.register_hitl_surface_key_record(rec);
             }
         }
@@ -155,25 +205,29 @@ impl McpSessionState {
         // SOTA-01: Validate and warm optional Lean 4 co-signer sidecar (`WEBMCP_GATE_LEAN_COSIGNER_MODE`).
         let _ = LeanSpecSidecar::ensure_warm_from_env()?;
 
-        // RT-OWASP-01: Load user-editable OWASP guard settings (`WEBMCP_GATE_OWASP_SETTINGS_MD`) or defaults.
+        // RT-OWASP-01 & RT2-42: Load user-editable OWASP guard settings (`WEBMCP_GATE_OWASP_SETTINGS_MD`)
+        // with a strict bounded read cap (`MAX_CONFIG_FILE_BYTES`).
         let owasp_settings = match std::env::var_os("WEBMCP_GATE_OWASP_SETTINGS_MD") {
             Some(path) if !path.is_empty() => {
-                let raw_md = fs::read_to_string(&path).map_err(|e| {
-                    WebMcpGateError::SafeYamlError(format!(
-                        "Failed reading WEBMCP_GATE_OWASP_SETTINGS_MD: {e}"
-                    ))
-                })?;
+                let raw_md = read_bounded_utf8_file(
+                    Path::new(&path),
+                    MAX_CONFIG_FILE_BYTES,
+                    "WEBMCP_GATE_OWASP_SETTINGS_MD",
+                )?;
                 OwaspGuardSettings::from_markdown_settings_doc(&raw_md)?
             }
             _ => OwaspGuardSettings::default(),
         };
+        let owasp_monitor = OwaspSecurityMonitor::new(owasp_settings)?;
 
         Ok(Self {
             custody,
             gate_signer,
             trusted_gate_verifying_keys,
+            authorized_operator_vks,
             authenticated_caller,
             client_supports_elicitation: false,
+            initialize_locked: false,
             registry: PinnedToolRegistry::try_new_csprng()?,
             a2a_store: A2aTaskStore::new(),
             sales_policy,
@@ -189,9 +243,7 @@ impl McpSessionState {
             spent_deals: SpentDealLedger::new(),
             reputation_ledger,
             reputation_policy: ReputationTrustPolicy::default(),
-            owasp_rate_limiter: CallerRateLimiter::from_settings(&owasp_settings),
-            owasp_circuit_breaker: SecurityCircuitBreaker::from_settings(&owasp_settings),
-            owasp_rogue_watchdog: RogueAgentWatchdog::from_settings(&owasp_settings),
+            owasp_monitor,
             negotiated_protocol_version: SUPPORTED_MCP_PROTOCOL_VERSIONS[0],
             now_unix_override: None,
         })

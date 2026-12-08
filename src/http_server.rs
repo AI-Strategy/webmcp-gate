@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -45,10 +47,16 @@ use crate::a2a::{
 use crate::attestation::{CheckpointedMerkleWormLog, Ed25519Identity};
 use crate::error::WebMcpGateError;
 use crate::jcs::{MAX_JCS_DEPTH, parse_strict_ijson_slice};
+use crate::owasp_guard::{
+    CircuitState, OwaspGuardSettings, OwaspSecurityMonitor, SecurityViolationKind,
+};
 use crate::policy::{FORBIDDEN_STANDARD_PORTS, ProjectedWebMcpTool, WebMcpGatePolicy};
 use crate::producer::build_locked_down_permissions_policy_header;
 use crate::reputation::{ReputationLedger, ReputationTrustPolicy};
 use crate::sales::{IdempotencyLedger, SalesGatePolicy, X402ReplayLedger};
+use crate::types::CanonicalCallerId;
+use crate::verified_kernel::canonicalize_and_classify_route_path;
+use crate::verified_kernel::capabilities::CanonicalRoutePath;
 
 /// Default loopback bind address for `webmcp-gate serve`.
 pub const DEFAULT_HTTP_BIND_ADDR: &str = "127.0.0.1:9440";
@@ -68,6 +76,18 @@ pub const DEFAULT_HTTP_WRITE_TIMEOUT_MS: u64 = 5_000;
 /// Default maximum HTTP header entries accepted on a single request.
 pub const MAX_HTTP_HEADER_COUNT: usize = 64;
 
+/// Default bounded worker pool size for concurrent loopback HTTP connections (`RT2-18`).
+pub const DEFAULT_HTTP_MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+/// Hard upper bound on HTTP worker pool threads (`RT2-18`).
+pub const MAX_HTTP_WORKER_POOL_SIZE: usize = 64;
+
+/// Default bounded queue capacity for accepted loopback HTTP sockets (`RT2-18`).
+pub const DEFAULT_HTTP_WORKER_QUEUE_CAPACITY: usize = 64;
+
+/// Sensitive path prefixes locked down via kernel [`CanonicalRoutePath`] (`RT2-18`, `RT2-36`).
+const HTTP_LOCKED_DOWN_PREFIXES: &[&str] = &["/admin", "/security", "/auth"];
+
 /// Configuration for [`LoopbackHttpServer`].
 #[derive(Debug, Clone)]
 pub struct HttpServerConfig {
@@ -80,6 +100,10 @@ pub struct HttpServerConfig {
     pub write_timeout_ms: u64,
     /// Total wall-clock deadline across all reads/writes for a single HTTP request (`M-2`, Slowloris defense).
     pub total_request_timeout_ms: u64,
+    /// Bounded worker pool concurrency limit (`RT2-18`, clamped to `1..=64`).
+    pub max_concurrent_connections: usize,
+    /// Bounded accepted-socket queue capacity (`RT2-18`, clamped to `1..=256`).
+    pub worker_queue_capacity: usize,
     pub max_requests: Option<usize>,
     pub require_ap2: bool,
     pub enable_x402: bool,
@@ -97,6 +121,8 @@ impl Default for HttpServerConfig {
             read_timeout_ms: DEFAULT_HTTP_READ_TIMEOUT_MS,
             write_timeout_ms: DEFAULT_HTTP_WRITE_TIMEOUT_MS,
             total_request_timeout_ms: 10_000,
+            max_concurrent_connections: DEFAULT_HTTP_MAX_CONCURRENT_CONNECTIONS,
+            worker_queue_capacity: DEFAULT_HTTP_WORKER_QUEUE_CAPACITY,
             max_requests: None,
             require_ap2: true,
             enable_x402: true,
@@ -132,33 +158,53 @@ where
 }
 
 /// Unified security-mediation backend trait implemented by [`HttpGateRuntime`] and by the CLI's
-/// `McpSessionState` adapter so HTTP A2A/SSE/MCP routes share one live state store.
+/// `McpSessionState` adapter so HTTP A2A/SSE/MCP routes share one live state store and one
+/// unified [`OwaspSecurityMonitor`] (`RT2-01`, `RT2-02`, `RT2-17`).
 pub trait LoopbackHttpBackend {
     fn policy(&self) -> &WebMcpGatePolicy;
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_a2a_rpc(
         &mut self,
         req: &Value,
         raw_extension_header: Option<&str>,
         dpop: Option<&DpopHeaderBundle<'_>>,
+        request_target_uri: &str,
         agent_card: &AgentCard,
         now_unix: u64,
     ) -> Result<Value, WebMcpGateError>;
 
+    #[allow(clippy::too_many_arguments)]
     fn authorize_and_snapshot_task(
         &mut self,
         task_id: &str,
         raw_extension_header: Option<&str>,
         dpop: Option<&DpopHeaderBundle<'_>>,
+        request_target_uri: &str,
         agent_card: &AgentCard,
         now_unix: u64,
     ) -> Result<A2aTask, WebMcpGateError>;
 
     fn handle_mcp_rpc(&mut self, req: &Value) -> Option<Value>;
+
+    /// Records a pre-route HTTP security violation (e.g. `OriginNotAllowed`, `Sec-Fetch-Site: cross-site`)
+    /// into the shared [`OwaspSecurityMonitor`] and WORM log (`RT2-01`).
+    fn record_http_security_violation(
+        &mut self,
+        _raw_scope: &str,
+        _err: &WebMcpGateError,
+        _now_unix: u64,
+    ) {
+    }
+
+    /// Returns `true` when the shared [`OwaspSecurityMonitor`] emergency kill switch is latched.
+    fn is_emergency_halted(&self) -> bool {
+        false
+    }
 }
 
 /// Self-contained library runtime implementing [`LoopbackHttpBackend`] with full A2A/AP2/DPoP
-/// cryptographic enforcement and a pluggable [`McpHttpDispatcher`].
+/// cryptographic enforcement, unified [`OwaspSecurityMonitor`], and a pluggable [`McpHttpDispatcher`].
 pub struct HttpGateRuntime<D: McpHttpDispatcher> {
     pub policy: WebMcpGatePolicy,
     pub sales_policy: SalesGatePolicy,
@@ -170,6 +216,8 @@ pub struct HttpGateRuntime<D: McpHttpDispatcher> {
     pub worm_log: CheckpointedMerkleWormLog,
     pub gate_signer: Ed25519Identity,
     pub projected_tools: BTreeMap<String, ProjectedWebMcpTool>,
+    pub owasp_monitor: Option<OwaspSecurityMonitor>,
+    pub authenticated_caller: Option<CanonicalCallerId>,
     pub mcp_dispatcher: D,
 }
 
@@ -187,8 +235,26 @@ impl<D: McpHttpDispatcher> HttpGateRuntime<D> {
             worm_log: CheckpointedMerkleWormLog::new("webmcp-gate.http.v0.5"),
             gate_signer,
             projected_tools: BTreeMap::new(),
+            owasp_monitor: OwaspSecurityMonitor::new(OwaspGuardSettings::default()).ok(),
+            authenticated_caller: None,
             mcp_dispatcher,
         }
+    }
+
+    /// Configures custom validated [`OwaspGuardSettings`] on this HTTP runtime (`RT2-01`).
+    pub fn with_owasp_settings(
+        mut self,
+        settings: OwaspGuardSettings,
+    ) -> Result<Self, WebMcpGateError> {
+        self.owasp_monitor = Some(OwaspSecurityMonitor::new(settings)?);
+        Ok(self)
+    }
+
+    /// Pins a host-authenticated caller principal on this HTTP runtime (`RT2-01`).
+    #[must_use]
+    pub fn with_authenticated_caller(mut self, caller: CanonicalCallerId) -> Self {
+        self.authenticated_caller = Some(caller);
+        self
     }
 }
 
@@ -202,9 +268,15 @@ impl<D: McpHttpDispatcher> LoopbackHttpBackend for HttpGateRuntime<D> {
         req: &Value,
         raw_extension_header: Option<&str>,
         dpop: Option<&DpopHeaderBundle<'_>>,
+        request_target_uri: &str,
         agent_card: &AgentCard,
         now_unix: u64,
     ) -> Result<Value, WebMcpGateError> {
+        let Some(monitor) = self.owasp_monitor.as_mut() else {
+            return Err(WebMcpGateError::AttestationError(
+                "OwaspSecurityMonitor uninitialized on HttpGateRuntime (fail-closed)".to_string(),
+            ));
+        };
         let mut ctx = A2aExecutionContext {
             agent_card,
             raw_extension_header,
@@ -220,7 +292,15 @@ impl<D: McpHttpDispatcher> LoopbackHttpBackend for HttpGateRuntime<D> {
             projected_tools: &self.projected_tools,
             now_unix,
         };
-        dispatch_a2a_http_rpc(req, &mut self.a2a_store, &mut ctx, dpop)
+        dispatch_a2a_http_rpc(
+            req,
+            &mut self.a2a_store,
+            &mut ctx,
+            dpop,
+            request_target_uri,
+            monitor,
+            self.authenticated_caller.as_ref(),
+        )
     }
 
     fn authorize_and_snapshot_task(
@@ -228,9 +308,15 @@ impl<D: McpHttpDispatcher> LoopbackHttpBackend for HttpGateRuntime<D> {
         task_id: &str,
         raw_extension_header: Option<&str>,
         dpop: Option<&DpopHeaderBundle<'_>>,
+        request_target_uri: &str,
         agent_card: &AgentCard,
         now_unix: u64,
     ) -> Result<A2aTask, WebMcpGateError> {
+        let Some(monitor) = self.owasp_monitor.as_mut() else {
+            return Err(WebMcpGateError::AttestationError(
+                "OwaspSecurityMonitor uninitialized on HttpGateRuntime (fail-closed)".to_string(),
+            ));
+        };
         let mut ctx = A2aExecutionContext {
             agent_card,
             raw_extension_header,
@@ -246,24 +332,221 @@ impl<D: McpHttpDispatcher> LoopbackHttpBackend for HttpGateRuntime<D> {
             projected_tools: &self.projected_tools,
             now_unix,
         };
-        authorize_and_snapshot_a2a_task_sse(task_id, &mut self.a2a_store, &mut ctx, dpop)
+        authorize_and_snapshot_a2a_task_sse(
+            task_id,
+            &mut self.a2a_store,
+            &mut ctx,
+            dpop,
+            request_target_uri,
+            monitor,
+            self.authenticated_caller.as_ref(),
+        )
     }
 
     fn handle_mcp_rpc(&mut self, req: &Value) -> Option<Value> {
         self.mcp_dispatcher.handle_mcp_jsonrpc(req, &self.policy)
     }
+
+    fn record_http_security_violation(
+        &mut self,
+        raw_scope: &str,
+        err: &WebMcpGateError,
+        now_unix: u64,
+    ) {
+        if let Some(monitor) = self.owasp_monitor.as_mut()
+            && let Ok(caller) =
+                OwaspSecurityMonitor::resolve_effective_caller(self.authenticated_caller.as_ref())
+        {
+            let _ = record_http_owasp_gate_error(
+                monitor,
+                &mut self.worm_log,
+                &self.gate_signer,
+                &caller,
+                raw_scope,
+                Some(&self.policy.allowed_https_domains),
+                "http_ingress",
+                self.policy.read_only_only_mvp,
+                err,
+                now_unix,
+            );
+        }
+    }
+
+    fn is_emergency_halted(&self) -> bool {
+        self.owasp_monitor
+            .as_ref()
+            .is_some_and(OwaspSecurityMonitor::is_emergency_halted)
+    }
 }
 
-/// Shared cryptographic A2A HTTP RPC entrypoint: authenticates optional `DPoP` header against
-/// `store.dpop_jti_cache` and invokes [`handle_a2a_jsonrpc_with_context`] (never context-free).
+/// Appends a signed WORM audit leaf using a monotonically clamped timestamp (`RT2-01`, `RT2-02`).
+#[allow(clippy::too_many_arguments)]
+fn append_monotonic_worm_leaf(
+    worm_log: &mut CheckpointedMerkleWormLog,
+    gate_signer: &Ed25519Identity,
+    operation: &str,
+    caller_id: &str,
+    scope: &str,
+    tool_name: Option<&str>,
+    read_only_only_mvp: bool,
+    payload: &Value,
+    now_unix: u64,
+) -> Result<(), WebMcpGateError> {
+    let last_ts = worm_log.receipts().last().map_or(0, |r| r.issued_at_unix);
+    let monotonic_ts = now_unix.max(last_ts);
+    let _ = worm_log.append_json_and_sign(
+        operation,
+        caller_id,
+        scope,
+        tool_name,
+        read_only_only_mvp,
+        false,
+        payload,
+        monotonic_ts,
+        gate_signer,
+    )?;
+    Ok(())
+}
+
+/// Records an HTTP security violation in [`OwaspSecurityMonitor`] and appends signed WORM leaves
+/// whenever the circuit breaker opens or the rogue-agent watchdog auto-quarantines a caller
+/// (`RT2-01`, `RT2-02`).
+#[allow(clippy::too_many_arguments)]
+fn record_http_owasp_gate_error(
+    owasp_monitor: &mut OwaspSecurityMonitor,
+    worm_log: &mut CheckpointedMerkleWormLog,
+    gate_signer: &Ed25519Identity,
+    caller: &CanonicalCallerId,
+    raw_scope: &str,
+    allowed_origins: Option<&std::collections::BTreeSet<String>>,
+    tool_name: &str,
+    read_only_only_mvp: bool,
+    err: &WebMcpGateError,
+    now_unix: u64,
+) -> Result<(), WebMcpGateError> {
+    if let Some((circuit_state, quarantine_opt)) = owasp_monitor.record_gate_error(
+        caller,
+        raw_scope,
+        allowed_origins,
+        tool_name,
+        err,
+        now_unix,
+    )? {
+        if let CircuitState::Open {
+            opened_at_unix,
+            reason,
+        } = circuit_state
+        {
+            append_monotonic_worm_leaf(
+                worm_log,
+                gate_signer,
+                "owasp.circuit_breaker.opened",
+                caller.as_str(),
+                raw_scope,
+                Some(tool_name),
+                read_only_only_mvp,
+                &json!({
+                    "scope": raw_scope,
+                    "opened_at_unix": opened_at_unix,
+                    "reason": reason,
+                }),
+                now_unix,
+            )?;
+        }
+        if let Some(quarantine_ev) = quarantine_opt {
+            let q_val = serde_json::to_value(&quarantine_ev)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            append_monotonic_worm_leaf(
+                worm_log,
+                gate_signer,
+                "owasp.rogue_watchdog.quarantined",
+                caller.as_str(),
+                raw_scope,
+                Some(tool_name),
+                read_only_only_mvp,
+                &q_val,
+                now_unix,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_http_a2a_caller(
+    policy: &WebMcpGatePolicy,
+    dpop: Option<&DpopHeaderBundle<'_>>,
+    authenticated_caller: Option<&CanonicalCallerId>,
+) -> Result<CanonicalCallerId, WebMcpGateError> {
+    if let Some(bundle) = dpop {
+        policy.validate_caller(bundle.caller_id)?;
+        let dpop_caller = CanonicalCallerId::parse(bundle.caller_id)?;
+        if let Some(host_caller) = authenticated_caller
+            && host_caller != &dpop_caller
+        {
+            return Err(WebMcpGateError::ForbiddenCaller {
+                caller_id: format!(
+                    "{} (mismatched host-attested authenticated caller '{}')",
+                    bundle.caller_id,
+                    host_caller.as_str()
+                ),
+            });
+        }
+        return Ok(dpop_caller);
+    }
+    OwaspSecurityMonitor::resolve_effective_caller(authenticated_caller)
+}
+
+/// Shared cryptographic A2A HTTP RPC entrypoint (`RT2-01`, `RT2-02`, `RT2-17`, `RT2-36`):
+/// 1. Enforces unified [`OwaspSecurityMonitor::admit_request`] via `decide_owasp_guard_admission`
+///    (minting [`AdmittedOwaspGuard`]),
+/// 2. Authenticates optional `DPoP` header against the exact canonical `request_target_uri` via
+///    [`A2aExecutionContext::authenticate_dpop_caller_for_uri`],
+/// 3. Invokes [`handle_a2a_jsonrpc_with_context`] and records security violations + WORM leaves.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_a2a_http_rpc(
     req: &Value,
     store: &mut A2aTaskStore,
     ctx: &mut A2aExecutionContext<'_>,
     dpop: Option<&DpopHeaderBundle<'_>>,
+    request_target_uri: &str,
+    owasp_monitor: &mut OwaspSecurityMonitor,
+    authenticated_caller: Option<&CanonicalCallerId>,
 ) -> Result<Value, WebMcpGateError> {
-    if let Some(bundle) = dpop {
-        ctx.authenticate_dpop_caller(
+    let forbidden_set = ctx.webmcp_policy.try_canonical_forbidden_callers()?;
+    let effective_caller =
+        match resolve_http_a2a_caller(ctx.webmcp_policy, dpop, authenticated_caller) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Ok(fallback) =
+                    OwaspSecurityMonitor::resolve_effective_caller(authenticated_caller)
+                {
+                    let _ = record_http_owasp_gate_error(
+                        owasp_monitor,
+                        ctx.worm_log,
+                        ctx.gate_signer,
+                        &fallback,
+                        request_target_uri,
+                        Some(&ctx.webmcp_policy.allowed_https_domains),
+                        "http_a2a_rpc",
+                        ctx.webmcp_policy.read_only_only_mvp,
+                        &err,
+                        ctx.now_unix,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+    let _owasp_witness = owasp_monitor.admit_request(
+        &effective_caller,
+        &forbidden_set,
+        request_target_uri,
+        Some(&ctx.webmcp_policy.allowed_https_domains),
+        ctx.now_unix,
+    )?;
+
+    if let Some(bundle) = dpop
+        && let Err(err) = ctx.authenticate_dpop_caller_for_uri(
             store,
             bundle.caller_id,
             bundle.company_id,
@@ -271,24 +554,106 @@ pub fn dispatch_a2a_http_rpc(
             bundle.dpop_jws,
             bundle.access_token,
             bundle.http_method,
+            request_target_uri,
+        )
+    {
+        record_http_owasp_gate_error(
+            owasp_monitor,
+            ctx.worm_log,
+            ctx.gate_signer,
+            &effective_caller,
+            request_target_uri,
+            Some(&ctx.webmcp_policy.allowed_https_domains),
+            "http_a2a_rpc",
+            ctx.webmcp_policy.read_only_only_mvp,
+            &err,
+            ctx.now_unix,
         )?;
+        return Err(err);
     }
-    Ok(handle_a2a_jsonrpc_with_context(req, store, ctx))
+
+    let response = handle_a2a_jsonrpc_with_context(req, store, ctx);
+    if let Some(err_obj) = response.get("error") {
+        let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(0);
+        // Do not reset consecutive failures on inner JSON-RPC error responses; record security
+        // errors (anything other than benign -32001 NotFound / -32601 MethodNotFound).
+        if code != -32001 && code != -32601 {
+            let reason = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("A2A JSON-RPC security rejection");
+            let _ = owasp_monitor.record_security_violation(
+                &effective_caller,
+                request_target_uri,
+                Some(&ctx.webmcp_policy.allowed_https_domains),
+                "http_a2a_rpc",
+                SecurityViolationKind::MandateViolation,
+                reason,
+                ctx.now_unix,
+            )?;
+        }
+    } else {
+        owasp_monitor.record_verified_execution(
+            request_target_uri,
+            Some(&ctx.webmcp_policy.allowed_https_domains),
+            true,
+        );
+    }
+    Ok(response)
 }
 
-/// Shared cryptographic A2A SSE subscription gate: validates `X-A2A-Extensions`, authenticates
-/// optional `DPoP` proof, enforces [`A2aTaskStore::verify_task_access`] (returning `404`
-/// [`WebMcpGateError::ResourceNotFound`] on unknown or unauthorized tasks to prevent existence
-/// oracle leakage), and enforces monotonic `security_locked` anti-downgrade.
+/// Shared cryptographic A2A SSE subscription gate (`RT2-01`, `RT2-02`, `RT2-17`, `RT2-36`):
+/// enforces [`OwaspSecurityMonitor::admit_request`], validates `X-A2A-Extensions`, authenticates
+/// optional `DPoP` proof against exact canonical `request_target_uri`, enforces
+/// [`A2aTaskStore::verify_task_access`] (returning `404` [`WebMcpGateError::ResourceNotFound`]
+/// on unknown or unauthorized tasks to prevent existence oracle leakage), and enforces monotonic
+/// `security_locked` anti-downgrade.
+#[allow(clippy::too_many_arguments)]
 pub fn authorize_and_snapshot_a2a_task_sse(
     task_id: &str,
     store: &mut A2aTaskStore,
     ctx: &mut A2aExecutionContext<'_>,
     dpop: Option<&DpopHeaderBundle<'_>>,
+    request_target_uri: &str,
+    owasp_monitor: &mut OwaspSecurityMonitor,
+    authenticated_caller: Option<&CanonicalCallerId>,
 ) -> Result<A2aTask, WebMcpGateError> {
+    let forbidden_set = ctx.webmcp_policy.try_canonical_forbidden_callers()?;
+    let effective_caller =
+        match resolve_http_a2a_caller(ctx.webmcp_policy, dpop, authenticated_caller) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Ok(fallback) =
+                    OwaspSecurityMonitor::resolve_effective_caller(authenticated_caller)
+                {
+                    let _ = record_http_owasp_gate_error(
+                        owasp_monitor,
+                        ctx.worm_log,
+                        ctx.gate_signer,
+                        &fallback,
+                        request_target_uri,
+                        Some(&ctx.webmcp_policy.allowed_https_domains),
+                        "http_a2a_sse",
+                        ctx.webmcp_policy.read_only_only_mvp,
+                        &err,
+                        ctx.now_unix,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+    let _owasp_witness = owasp_monitor.admit_request(
+        &effective_caller,
+        &forbidden_set,
+        request_target_uri,
+        Some(&ctx.webmcp_policy.allowed_https_domains),
+        ctx.now_unix,
+    )?;
+
     let negotiated = negotiate_a2a_extensions(ctx.agent_card, ctx.raw_extension_header)?;
-    if let Some(bundle) = dpop {
-        ctx.authenticate_dpop_caller(
+    if let Some(bundle) = dpop
+        && let Err(err) = ctx.authenticate_dpop_caller_for_uri(
             store,
             bundle.caller_id,
             bundle.company_id,
@@ -296,7 +661,22 @@ pub fn authorize_and_snapshot_a2a_task_sse(
             bundle.dpop_jws,
             bundle.access_token,
             bundle.http_method,
+            request_target_uri,
+        )
+    {
+        record_http_owasp_gate_error(
+            owasp_monitor,
+            ctx.worm_log,
+            ctx.gate_signer,
+            &effective_caller,
+            request_target_uri,
+            Some(&ctx.webmcp_policy.allowed_https_domains),
+            "http_a2a_sse",
+            ctx.webmcp_policy.read_only_only_mvp,
+            &err,
+            ctx.now_unix,
         )?;
+        return Err(err);
     }
     if !store.verify_task_access(task_id, ctx.caller.as_ref(), false) {
         return Err(WebMcpGateError::ResourceNotFound {
@@ -468,86 +848,179 @@ impl LoopbackHttpServer {
         }
     }
 
-    /// Runs the loopback HTTP accept loop until `config.max_requests` requests have been handled
-    /// (or indefinitely if `max_requests` is `None`).
-    pub fn serve<B: LoopbackHttpBackend>(self, backend: &mut B) -> Result<usize, WebMcpGateError> {
-        let mut served: usize = 0;
-        let clean_origin = self.config.seller_origin.trim_end_matches('/');
+    /// Runs the loopback HTTP accept loop with a bounded worker pool and bounded connection queue
+    /// (`RT2-18`) until `config.max_requests` requests have been accepted (or indefinitely if
+    /// `max_requests` is `None`).
+    pub fn serve<B: LoopbackHttpBackend + Send>(
+        self,
+        backend: &mut B,
+    ) -> Result<usize, WebMcpGateError> {
+        let clean_origin = self.config.seller_origin.trim_end_matches('/').to_string();
         let a2a_endpoint_url = format!("{clean_origin}/a2a/v1/rpc");
         let agent_card_url = format!("{clean_origin}{WELL_KNOWN_AGENT_CARD_PATH}");
+        let bound_port = self.bound_addr.port();
+        let max_requests = self.config.max_requests;
+        let worker_count = self
+            .config
+            .max_concurrent_connections
+            .clamp(1, MAX_HTTP_WORKER_POOL_SIZE)
+            .min(max_requests.unwrap_or(MAX_HTTP_WORKER_POOL_SIZE).max(1));
+        let queue_capacity = self.config.worker_queue_capacity.clamp(1, 256);
 
-        for incoming in self.listener.incoming() {
-            if let Some(limit) = self.config.max_requests
-                && served >= limit
-            {
-                break;
+        let backend_mutex = Mutex::new(backend);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(queue_capacity);
+        let rx_mutex = Mutex::new(rx);
+        let served_count = AtomicUsize::new(0);
+
+        let config = &self.config;
+        let a2a_endpoint_ref = a2a_endpoint_url.as_str();
+        let agent_card_ref = agent_card_url.as_str();
+        let clean_origin_ref = clean_origin.as_str();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let next_stream = {
+                            let Ok(guard) = rx_mutex.lock() else {
+                                break;
+                            };
+                            guard.recv().ok()
+                        };
+                        let Some(mut stream) = next_stream else {
+                            break;
+                        };
+                        handle_accepted_http_stream(
+                            &mut stream,
+                            config,
+                            bound_port,
+                            clean_origin_ref,
+                            a2a_endpoint_ref,
+                            agent_card_ref,
+                            &backend_mutex,
+                        );
+                        served_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
             }
-            let mut stream = match incoming {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("webmcp-gate loopback HTTP accept error: {err}");
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
+
+            let mut accepted: usize = 0;
+            for incoming in self.listener.incoming() {
+                if let Some(limit) = max_requests
+                    && accepted >= limit
+                {
+                    break;
                 }
-            };
-            served = served.saturating_add(1);
-            if let Err(err) =
-                stream.set_read_timeout(Some(Duration::from_millis(self.config.read_timeout_ms)))
-            {
-                eprintln!("webmcp-gate loopback HTTP set_read_timeout error: {err}");
+                let stream = match incoming {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("webmcp-gate loopback HTTP accept error: {err}");
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+                match tx.try_send(stream) {
+                    Ok(()) => {
+                        accepted = accepted.saturating_add(1);
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(mut rejected_stream)) => {
+                        let _ = rejected_stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let busy_resp = http_json_response(
+                            503,
+                            &json!({
+                                "error": {
+                                    "status": 503,
+                                    "code": -32029,
+                                    "slug": "server_busy",
+                                    "message": "bounded HTTP worker pool saturated; retry later (RT2-18)"
+                                }
+                            }),
+                        );
+                        let _ = write_http_response(&mut rejected_stream, &busy_resp);
+                        let _ = rejected_stream.flush();
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        break;
+                    }
+                }
+                if let Some(limit) = max_requests
+                    && accepted >= limit
+                {
+                    break;
+                }
             }
-            if let Err(err) =
-                stream.set_write_timeout(Some(Duration::from_millis(self.config.write_timeout_ms)))
-            {
-                eprintln!("webmcp-gate loopback HTTP set_write_timeout error: {err}");
-            }
+            drop(tx);
+        });
 
-            let total_timeout_ms = self.config.total_request_timeout_ms.max(1);
-            let deadline = std::time::Instant::now() + Duration::from_millis(total_timeout_ms);
-            let per_read = Duration::from_millis(self.config.read_timeout_ms.max(1));
+        Ok(served_count.load(Ordering::SeqCst))
+    }
+}
 
-            let response = match read_bounded_http_request_with_deadline(
-                &mut stream,
-                self.config.max_header_bytes,
-                self.config.max_body_bytes,
-                total_timeout_ms,
-                Some((deadline, per_read)),
-            ) {
-                Ok(req) => route_http_request(
-                    &req,
-                    &self.config,
-                    &a2a_endpoint_url,
-                    &agent_card_url,
-                    backend,
+fn handle_accepted_http_stream<B: LoopbackHttpBackend>(
+    stream: &mut TcpStream,
+    config: &HttpServerConfig,
+    bound_port: u16,
+    clean_origin: &str,
+    a2a_endpoint_url: &str,
+    agent_card_url: &str,
+    backend_mutex: &Mutex<&mut B>,
+) {
+    if let Err(err) = stream.set_read_timeout(Some(Duration::from_millis(config.read_timeout_ms))) {
+        eprintln!("webmcp-gate loopback HTTP set_read_timeout error: {err}");
+    }
+    if let Err(err) = stream.set_write_timeout(Some(Duration::from_millis(config.write_timeout_ms)))
+    {
+        eprintln!("webmcp-gate loopback HTTP set_write_timeout error: {err}");
+    }
+
+    let total_timeout_ms = config.total_request_timeout_ms.max(1);
+    let deadline = std::time::Instant::now() + Duration::from_millis(total_timeout_ms);
+    let per_read = Duration::from_millis(config.read_timeout_ms.max(1));
+
+    // Read & parse the HTTP request outside the backend mutex so a Slowloris client cannot block
+    // concurrent workers from serving legitimate requests (RT2-18).
+    let response = match read_bounded_http_request_with_deadline(
+        stream,
+        config.max_header_bytes,
+        config.max_body_bytes,
+        total_timeout_ms,
+        Some((deadline, per_read)),
+    ) {
+        Ok(req) => match backend_mutex.lock() {
+            Ok(mut backend_guard) => route_http_request(
+                &req,
+                config,
+                bound_port,
+                clean_origin,
+                a2a_endpoint_url,
+                agent_card_url,
+                *backend_guard,
+            ),
+            Err(_) => http_error_response(
+                &WebMcpGateError::HttpProtocolError(
+                    "HTTP backend state lock poisoned (fail-closed)".to_string(),
                 ),
-                Err(err) => http_error_response(&err, None),
-            };
+                None,
+            ),
+        },
+        Err(err) => http_error_response(&err, None),
+    };
 
-            if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                let write_cap =
-                    remaining.min(Duration::from_millis(self.config.write_timeout_ms.max(1)));
-                let _ = stream.set_write_timeout(Some(write_cap));
-            }
-            if let Err(err) = write_http_response(&mut stream, &response) {
-                eprintln!("webmcp-gate loopback HTTP write response error: {err}");
-            } else if let Err(err) = stream.flush() {
-                eprintln!("webmcp-gate loopback HTTP flush error: {err}");
-            }
-
-            if let Some(limit) = self.config.max_requests
-                && served >= limit
-            {
-                break;
-            }
-        }
-        Ok(served)
+    if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let write_cap = remaining.min(Duration::from_millis(config.write_timeout_ms.max(1)));
+        let _ = stream.set_write_timeout(Some(write_cap));
+    }
+    if let Err(err) = write_http_response(stream, &response) {
+        eprintln!("webmcp-gate loopback HTTP write response error: {err}");
+    } else if let Err(err) = stream.flush() {
+        eprintln!("webmcp-gate loopback HTTP flush error: {err}");
     }
 }
 
 #[derive(Debug)]
 struct ParsedHttpRequest {
     method: String,
-    path: String,
+    canonical_route: CanonicalRoutePath,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
@@ -555,6 +1028,10 @@ struct ParsedHttpRequest {
 impl ParsedHttpRequest {
     fn header(&self, lower_name: &str) -> Option<&str> {
         self.headers.get(lower_name).map(String::as_str)
+    }
+
+    fn path(&self) -> &str {
+        self.canonical_route.as_str()
     }
 }
 
@@ -584,6 +1061,7 @@ fn reason_phrase_for_status(status: u16) -> &'static str {
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -639,6 +1117,7 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Resul
          Content-Length: {}\r\n\
          {}: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n",
         resp.status_code,
@@ -720,7 +1199,66 @@ pub fn fuzz_read_bounded_http_request(
         1_000,
         None,
     )?;
-    Ok(format!("{} {}", req.method, req.path))
+    Ok(format!("{} {}", req.method, req.path()))
+}
+
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn has_bare_cr_or_lf(head_bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < head_bytes.len() {
+        let Some(&b) = head_bytes.get(i) else {
+            break;
+        };
+        if b == b'\r' {
+            if head_bytes.get(i + 1) != Some(&b'\n') {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'\n' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_singleton_security_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "origin"
+            | "dpop"
+            | "authorization"
+            | "x-a2a-caller-id"
+            | "x-a2a-company-id"
+            | "x-a2a-signer-kid"
+            | "content-type"
+            | "sec-fetch-site"
+    )
 }
 
 fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
@@ -800,6 +1338,11 @@ fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
     let head_bytes = raw.get(..header_end).ok_or_else(|| {
         WebMcpGateError::HttpProtocolError("HTTP header boundary out of range".to_string())
     })?;
+    if has_bare_cr_or_lf(head_bytes) {
+        return Err(WebMcpGateError::HttpProtocolError(
+            "bare CR or LF in HTTP request headers rejected (RFC 9112 §2.2)".to_string(),
+        ));
+    }
     let head_str = std::str::from_utf8(head_bytes).map_err(|_| {
         WebMcpGateError::HttpProtocolError("HTTP request headers must be valid UTF-8".to_string())
     })?;
@@ -807,28 +1350,39 @@ fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
     let request_line = lines.next().ok_or_else(|| {
         WebMcpGateError::HttpProtocolError("missing HTTP request-line".to_string())
     })?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
+    // RFC 9112 §3: strictly `method SP request-target SP HTTP-version` with single 0x20 SP delimiters.
+    let mut parts = request_line.split(' ');
+    let method_str = parts
         .next()
-        .ok_or_else(|| WebMcpGateError::HttpProtocolError("missing HTTP method".to_string()))?
-        .to_string();
+        .filter(|s| !s.is_empty() && s.bytes().all(is_rfc9110_tchar))
+        .ok_or_else(|| {
+            WebMcpGateError::HttpProtocolError(
+                "missing or invalid HTTP method token (RFC 9112 §3)".to_string(),
+            )
+        })?;
     let raw_target = parts
         .next()
-        .ok_or_else(|| WebMcpGateError::HttpProtocolError("missing HTTP target".to_string()))?;
+        .filter(|s| {
+            !s.is_empty() && s.starts_with('/') && !s.bytes().any(|b| b < 0x21 || b == 0x7F)
+        })
+        .ok_or_else(|| {
+            WebMcpGateError::HttpProtocolError(
+                "missing or invalid HTTP origin-form request-target (RFC 9112 §3.2)".to_string(),
+            )
+        })?;
     let version = parts
         .next()
         .ok_or_else(|| WebMcpGateError::HttpProtocolError("missing HTTP version".to_string()))?;
     if parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
         return Err(WebMcpGateError::HttpProtocolError(
-            "malformed HTTP request-line or unsupported HTTP version".to_string(),
+            "malformed HTTP request-line or unsupported HTTP version (RFC 9112 §3)".to_string(),
         ));
     }
+    let method = method_str.to_string();
 
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
+    let raw_path = raw_target.split('?').next().unwrap_or(raw_target);
+    let canonical_route = canonicalize_and_classify_route_path(raw_path, HTTP_LOCKED_DOWN_PREFIXES)
+        .map_err(|err| err.into_gate_error("http_request_target"))?;
 
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut content_length: Option<usize> = None;
@@ -837,7 +1391,14 @@ fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
 
     for line in lines {
         if line.is_empty() {
-            continue;
+            return Err(WebMcpGateError::HttpProtocolError(
+                "unexpected empty line inside HTTP header block (RFC 9112)".to_string(),
+            ));
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(WebMcpGateError::HttpProtocolError(
+                "obs-fold header line continuation rejected (RFC 9112 §5.2)".to_string(),
+            ));
         }
         header_count = header_count.saturating_add(1);
         if header_count > MAX_HTTP_HEADER_COUNT {
@@ -850,8 +1411,21 @@ fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
                 "malformed HTTP header line".to_string(),
             ));
         };
-        let lower = name.trim().to_ascii_lowercase();
-        let trimmed_val = val.trim().to_string();
+        // RFC 9112 §5.1: no whitespace is allowed between the field name and colon.
+        if name.is_empty() || !name.bytes().all(is_rfc9110_tchar) {
+            return Err(WebMcpGateError::HttpProtocolError(
+                "invalid HTTP header field-name or pre-colon whitespace rejected (RFC 9112 §5.1)"
+                    .to_string(),
+            ));
+        }
+        // RFC 9110 §5.5: reject CTL bytes (except HTAB) in field values.
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+            return Err(WebMcpGateError::HttpProtocolError(
+                "control character in HTTP header field-value rejected (RFC 9110 §5.5)".to_string(),
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        let trimmed_val = val.trim_matches(|c| c == ' ' || c == '\t').to_string();
         if lower == "transfer-encoding" {
             has_transfer_encoding = true;
         }
@@ -861,10 +1435,34 @@ fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
                     "duplicate Content-Length header rejected".to_string(),
                 ));
             }
+            if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(WebMcpGateError::HttpProtocolError(
+                    "invalid Content-Length header (must be unsigned decimal digits)".to_string(),
+                ));
+            }
             let parsed_len = trimmed_val.parse::<usize>().map_err(|_| {
                 WebMcpGateError::HttpProtocolError("invalid Content-Length header".to_string())
             })?;
             content_length = Some(parsed_len);
+        }
+        if headers.contains_key(&lower) {
+            if is_singleton_security_header(&lower) {
+                return Err(WebMcpGateError::HttpProtocolError(format!(
+                    "duplicate security-critical HTTP header '{lower}' rejected (RFC 9112 / RT2-18)"
+                )));
+            }
+            if lower == "x-a2a-extensions" {
+                if let Some(existing) = headers.get_mut(&lower) {
+                    if existing.len().saturating_add(trimmed_val.len()) > 2_048 {
+                        return Err(WebMcpGateError::HttpProtocolError(
+                            "combined X-A2A-Extensions header exceeds safety limit".to_string(),
+                        ));
+                    }
+                    existing.push_str(", ");
+                    existing.push_str(&trimmed_val);
+                }
+                continue;
+            }
         }
         headers.insert(lower, trimmed_val);
     }
@@ -958,7 +1556,7 @@ fn read_bounded_http_request_with_deadline<R: DeadlineConfigurableReader>(
 
     Ok(ParsedHttpRequest {
         method,
-        path,
+        canonical_route,
         headers,
         body,
     })
@@ -1016,7 +1614,28 @@ fn is_loopback_host_str(host_no_port: &str) -> bool {
     matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
-fn validate_loopback_host_header(raw_host: &str) -> Result<(), WebMcpGateError> {
+fn parse_strict_http_port(port_str: &str) -> Result<u16, WebMcpGateError> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(WebMcpGateError::OriginNotAllowed {
+            origin: port_str.to_string(),
+            reason: "invalid or leading-zero port in HTTP Host/Origin header".to_string(),
+        });
+    }
+    port_str
+        .parse::<u16>()
+        .map_err(|_| WebMcpGateError::OriginNotAllowed {
+            origin: port_str.to_string(),
+            reason: "port out of range in HTTP Host/Origin header".to_string(),
+        })
+}
+
+fn validate_loopback_host_header(
+    raw_host: &str,
+    expected_bound_port: Option<u16>,
+) -> Result<(), WebMcpGateError> {
     let trimmed = raw_host.trim();
     if trimmed.is_empty() {
         return Err(WebMcpGateError::OriginNotAllowed {
@@ -1024,39 +1643,45 @@ fn validate_loopback_host_header(raw_host: &str) -> Result<(), WebMcpGateError> 
             reason: "HTTP Host header must be a loopback address".to_string(),
         });
     }
-    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+    let (host_part, explicit_port) = if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((ipv6, after)) = rest.split_once(']') else {
             return Err(WebMcpGateError::OriginNotAllowed {
                 origin: trimmed.to_string(),
                 reason: "malformed IPv6 Host header".to_string(),
             });
         };
-        if !after.is_empty()
-            && !after
-                .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok())
-        {
+        let port_opt = if after.is_empty() {
+            None
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            Some(parse_strict_http_port(p_str)?)
+        } else {
             return Err(WebMcpGateError::OriginNotAllowed {
                 origin: trimmed.to_string(),
                 reason: "invalid port in IPv6 Host header".to_string(),
             });
-        }
-        format!("[{ipv6}]")
+        };
+        (format!("[{ipv6}]"), port_opt)
     } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
-        if port_str.parse::<u16>().is_err() {
-            return Err(WebMcpGateError::OriginNotAllowed {
-                origin: trimmed.to_string(),
-                reason: "invalid port in Host header".to_string(),
-            });
-        }
-        h.to_string()
+        let port = parse_strict_http_port(port_str)?;
+        (h.to_string(), Some(port))
     } else {
-        trimmed.to_string()
+        (trimmed.to_string(), None)
     };
     if !is_loopback_host_str(&host_part) {
         return Err(WebMcpGateError::OriginNotAllowed {
             origin: trimmed.to_string(),
             reason: "non-loopback HTTP Host header rejected (DNS-rebinding defense)".to_string(),
+        });
+    }
+    if let (Some(bound_port), Some(host_port)) = (expected_bound_port, explicit_port)
+        && bound_port != 0
+        && host_port != bound_port
+    {
+        return Err(WebMcpGateError::OriginNotAllowed {
+            origin: trimmed.to_string(),
+            reason: format!(
+                "HTTP Host port {host_port} does not match bound loopback listener port {bound_port} (RT2-18)"
+            ),
         });
     }
     Ok(())
@@ -1077,10 +1702,24 @@ fn validate_loopback_origin_header(raw_origin: &str) -> Result<(), WebMcpGateErr
             reason: "Origin header must not contain path, query, fragment, or userinfo".to_string(),
         });
     }
-    validate_loopback_host_header(rest).map_err(|_| WebMcpGateError::OriginNotAllowed {
+    validate_loopback_host_header(rest, None).map_err(|_| WebMcpGateError::OriginNotAllowed {
         origin: raw_origin.to_string(),
         reason: "non-loopback Origin header rejected on local daemon".to_string(),
     })
+}
+
+fn validate_sec_fetch_site_header(raw_sfs: &str) -> Result<(), WebMcpGateError> {
+    let lower = raw_sfs.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "same-origin" | "same-site" | "none") {
+        Ok(())
+    } else {
+        Err(WebMcpGateError::OriginNotAllowed {
+            origin: raw_sfs.to_string(),
+            reason: format!(
+                "browser Sec-Fetch-Site '{lower}' rejected on loopback daemon (RT2-18)"
+            ),
+        })
+    }
 }
 
 fn require_json_content_type(req: &ParsedHttpRequest) -> Result<(), WebMcpGateError> {
@@ -1101,14 +1740,20 @@ fn require_json_content_type(req: &ParsedHttpRequest) -> Result<(), WebMcpGateEr
 fn route_http_request<B: LoopbackHttpBackend>(
     req: &ParsedHttpRequest,
     config: &HttpServerConfig,
+    bound_port: u16,
+    clean_origin: &str,
     a2a_endpoint_url: &str,
     agent_card_url: &str,
     backend: &mut B,
 ) -> HttpResponse {
-    // Invariant 4a: DNS-rebinding defense — strictly pin the HTTP/1.1 `Host` header to loopback.
+    let now_unix = current_unix_seconds(config.now_unix_override);
+
+    // Invariant 4a: DNS-rebinding defense — strictly pin the HTTP/1.1 `Host` header to loopback
+    // and match the bound listener port when a port is explicitly supplied (`RT2-18`).
     match req.header("host") {
         Some(host) => {
-            if let Err(err) = validate_loopback_host_header(host) {
+            if let Err(err) = validate_loopback_host_header(host, Some(bound_port)) {
+                backend.record_http_security_violation(host, &err, now_unix);
                 return http_error_response(&err, None);
             }
         }
@@ -1123,15 +1768,32 @@ fn route_http_request<B: LoopbackHttpBackend>(
     }
 
     // Invariant 4b: Cross-origin CSRF defense — whenever an `Origin` header is present, require a
-    // strictly loopback origin (never conflate external WebMCP `allowed_https_domains` with local
-    // daemon authorization).
+    // strictly loopback origin, and reject `Sec-Fetch-Site: cross-site` (`RT2-18`).
     if let Some(origin) = req.header("origin")
         && let Err(err) = validate_loopback_origin_header(origin)
     {
+        backend.record_http_security_violation(origin, &err, now_unix);
+        return http_error_response(&err, None);
+    }
+    if let Some(sfs) = req.header("sec-fetch-site")
+        && let Err(err) = validate_sec_fetch_site_header(sfs)
+    {
+        backend.record_http_security_violation(req.path(), &err, now_unix);
         return http_error_response(&err, None);
     }
 
-    let now_unix = current_unix_seconds(config.now_unix_override);
+    // Invariant 4c: Kernel `CanonicalRoutePath` lockdown guard (`/admin`, `/security`, `/auth`,
+    // including percent-encoded `/%61dmin` variants, `RT2-18`, `RT2-36`).
+    if req.canonical_route.is_locked_down() {
+        let err = WebMcpGateError::OriginNotAllowed {
+            origin: req.path().to_string(),
+            reason: "locked-down administrative route rejected by CanonicalRoutePath (RT2-18)"
+                .to_string(),
+        };
+        backend.record_http_security_violation(req.path(), &err, now_unix);
+        return http_error_response(&err, None);
+    }
+
     let agent_card = build_seller_sales_agent_card(
         &config.seller_name,
         &config.seller_origin,
@@ -1140,8 +1802,9 @@ fn route_http_request<B: LoopbackHttpBackend>(
         config.enable_x402,
         &[],
     );
+    let exact_request_target_uri = format!("{clean_origin}{}", req.path());
 
-    match req.path.as_str() {
+    match req.path() {
         "/healthz" => {
             if req.method != "GET" {
                 return http_error_response(
@@ -1152,12 +1815,14 @@ fn route_http_request<B: LoopbackHttpBackend>(
                     Some("GET"),
                 );
             }
+            let emergency_halted = backend.is_emergency_halted();
             let policy = backend.policy();
             let payload = json!({
-                "status": "ok",
+                "status": if emergency_halted { "halted" } else { "ok" },
                 "version": env!("CARGO_PKG_VERSION"),
                 "cdp_endpoint_valid": policy.validate_cdp_endpoint().is_ok(),
                 "forbidden_callers_enforced": !policy.forbidden_callers.is_empty(),
+                "emergency_halted": emergency_halted,
                 "read_only_only_mvp": policy.read_only_only_mvp,
                 "a2a_protocol_version": A2A_PROTOCOL_VERSION_V1,
             });
@@ -1226,6 +1891,7 @@ fn route_http_request<B: LoopbackHttpBackend>(
                 &parsed_body,
                 req.header("x-a2a-extensions"),
                 dpop.as_ref(),
+                &exact_request_target_uri,
                 &agent_card,
                 now_unix,
             ) {
@@ -1259,6 +1925,7 @@ fn route_http_request<B: LoopbackHttpBackend>(
                 &parsed_body,
                 req.header("x-a2a-extensions"),
                 dpop.as_ref(),
+                &exact_request_target_uri,
                 &agent_card,
                 now_unix,
             ) {
@@ -1352,6 +2019,7 @@ fn route_http_request<B: LoopbackHttpBackend>(
                     task_id,
                     req.header("x-a2a-extensions"),
                     dpop.as_ref(),
+                    &exact_request_target_uri,
                     &agent_card,
                     now_unix,
                 ) {
@@ -1496,7 +2164,7 @@ mod tests {
             };
             let parsed = read_bounded_http_request(&mut reader, 1024, 1024, 1000)?;
             assert_eq!(parsed.method, "POST");
-            assert_eq!(parsed.path, "/a2a");
+            assert_eq!(parsed.path(), "/a2a");
             assert_eq!(parsed.body, b"{\"ok\":true  }");
         }
 
@@ -1516,6 +2184,279 @@ mod tests {
             read_bounded_http_request(&mut Cursor::new(combined.as_bytes()), 32, 512, 1000),
             Err(WebMcpGateError::PayloadTooLarge { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rt2_18_rfc9112_rejects_obs_fold_bare_lf_pre_colon_ws_duplicate_headers_and_percent_admin() {
+        // 1. Bare LF (RFC 9112 §2.2)
+        let bare_lf = b"GET /healthz HTTP/1.1\nHost: 127.0.0.1\r\n\r\n";
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(bare_lf), 16384, 1024, 1000),
+            Err(WebMcpGateError::HttpProtocolError(_))
+        ));
+
+        // 2. obs-fold header continuation (RFC 9112 §5.2)
+        let obs_fold = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n folded: value\r\n\r\n";
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(obs_fold), 16384, 1024, 1000),
+            Err(WebMcpGateError::HttpProtocolError(_))
+        ));
+
+        // 3. Pre-colon whitespace in field-name (RFC 9112 §5.1)
+        let pre_colon_ws = b"GET /healthz HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n";
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(pre_colon_ws), 16384, 1024, 1000),
+            Err(WebMcpGateError::HttpProtocolError(_))
+        ));
+
+        // 4. Duplicate singleton security headers (Host, Origin, DPoP)
+        let dup_host = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n";
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(dup_host), 16384, 1024, 1000),
+            Err(WebMcpGateError::HttpProtocolError(_))
+        ));
+        let dup_origin = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n";
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(dup_origin), 16384, 1024, 1000),
+            Err(WebMcpGateError::HttpProtocolError(_))
+        ));
+
+        // 5. Signed/non-digit Content-Length
+        let plus_cl = b"POST /a2a HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\n{}";
+        assert!(matches!(
+            read_bounded_http_request(&mut Cursor::new(plus_cl), 16384, 1024, 1000),
+            Err(WebMcpGateError::HttpProtocolError(_))
+        ));
+
+        // 6. CanonicalRoutePath classification catches percent-encoded `/%61dmin` and rejects matrix `;`
+        let pct_admin = b"GET /%61dmin/keys HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let parsed = read_bounded_http_request(&mut Cursor::new(pct_admin), 16384, 1024, 1000);
+        assert!(parsed.is_ok());
+        if let Ok(req) = parsed {
+            assert_eq!(req.path(), "/admin/keys");
+            assert!(req.canonical_route.is_locked_down());
+        }
+        let matrix_admin = b"GET /admin;v=1/keys HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert!(
+            read_bounded_http_request(&mut Cursor::new(matrix_admin), 16384, 1024, 1000).is_err()
+        );
+    }
+
+    #[test]
+    fn rt2_18_bounded_worker_pool_resists_slowloris_and_enforces_sec_fetch_site_and_corp()
+    -> Result<(), WebMcpGateError> {
+        let policy = WebMcpGatePolicy::default();
+        let signer = Ed25519Identity::from_secret_bytes("rt2-18-signer", [0x18_u8; 32]);
+        let mut runtime = HttpGateRuntime::new(
+            policy.clone(),
+            signer,
+            |_req: &Value, _p: &WebMcpGatePolicy| None,
+        );
+
+        let config = HttpServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            max_concurrent_connections: 4,
+            worker_queue_capacity: 8,
+            read_timeout_ms: 400,
+            total_request_timeout_ms: 500,
+            max_requests: Some(4),
+            now_unix_override: Some(1_790_000_000),
+            ..HttpServerConfig::default()
+        };
+        let server = LoopbackHttpServer::bind(config, &policy)?;
+        let addr = server.local_addr();
+        let handle = std::thread::spawn(move || server.serve(&mut runtime));
+
+        // Connection 1: Slowloris client sends incomplete header and stalls.
+        let mut slow_stream = TcpStream::connect(addr)
+            .map_err(|e| WebMcpGateError::HttpProtocolError(e.to_string()))?;
+        let _ = slow_stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1");
+
+        // Connection 2: Legitimate client MUST complete immediately despite Connection 1 stalling!
+        let mut fast_stream = TcpStream::connect(addr)
+            .map_err(|e| WebMcpGateError::HttpProtocolError(e.to_string()))?;
+        let _ = fast_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = fast_stream.write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        );
+        let mut resp2 = String::new();
+        let _ = fast_stream.read_to_string(&mut resp2);
+        assert!(
+            resp2.starts_with("HTTP/1.1 200 OK\r\n"),
+            "fast request blocked by slowloris: {resp2}"
+        );
+        assert!(
+            resp2.contains("Cross-Origin-Resource-Policy: same-origin\r\n"),
+            "missing CORP header: {resp2}"
+        );
+
+        // Connection 3: `Sec-Fetch-Site: cross-site` MUST be rejected with 403.
+        let mut sfs_stream = TcpStream::connect(addr)
+            .map_err(|e| WebMcpGateError::HttpProtocolError(e.to_string()))?;
+        let _ = sfs_stream.write_all(
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        );
+        let mut resp3 = String::new();
+        let _ = sfs_stream.read_to_string(&mut resp3);
+        assert!(
+            resp3.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for cross-site: {resp3}"
+        );
+
+        // Connection 4: Mismatched explicit Host port MUST be rejected with 403.
+        let wrong_port = if addr.port() == 65000 { 65001 } else { 65000 };
+        let mut port_stream = TcpStream::connect(addr)
+            .map_err(|e| WebMcpGateError::HttpProtocolError(e.to_string()))?;
+        let _ = port_stream.write_all(
+            format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\n\r\n").as_bytes(),
+        );
+        let mut resp4 = String::new();
+        let _ = port_stream.read_to_string(&mut resp4);
+        assert!(
+            resp4.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for wrong Host port: {resp4}"
+        );
+
+        drop(slow_stream);
+        let served = handle.join().map_err(|_| {
+            WebMcpGateError::HttpProtocolError("server thread panicked".to_string())
+        })??;
+        assert_eq!(served, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn rt2_01_rt2_17_http_a2a_enforces_owasp_emergency_halt_and_exact_uri_dpop_htu()
+    -> Result<(), WebMcpGateError> {
+        use std::collections::BTreeSet;
+
+        use crate::attestation::{DpopProofClaims, sign_dpop_proof};
+        use crate::owasp_guard::{OperatorEmergencyCommand, OperatorEmergencyCommandKind};
+        use crate::sales::BuyerKeyRecord;
+        use crate::types::{CompanyId, PrincipalId};
+
+        let mut policy = WebMcpGatePolicy::default();
+        policy
+            .allowed_https_domains
+            .insert("seller.webmcp-gate.example".to_string());
+        let gate_signer = Ed25519Identity::from_secret_bytes("rt2-01-gate", [0x21_u8; 32]);
+        let operator_signer = Ed25519Identity::from_secret_bytes("rt2-01-op", [0x22_u8; 32]);
+        let buyer_signer = Ed25519Identity::from_secret_bytes("rt2-01-buyer-k1", [0x23_u8; 32]);
+
+        let mut runtime = HttpGateRuntime::new(
+            policy.clone(),
+            gate_signer,
+            |_req: &Value, _p: &WebMcpGatePolicy| None,
+        );
+        runtime
+            .sales_policy
+            .register_buyer_key_record(BuyerKeyRecord {
+                kid: "rt2-01-buyer-k1".to_string(),
+                buyer_company_id: CompanyId::parse("acme-buyer")?,
+                allowed_agent_ids: BTreeSet::from([PrincipalId::parse("buyer-agent-1")?]),
+                verifying_key: buyer_signer.verifying_key_bytes(),
+            });
+
+        let now_unix = 1_790_000_000_u64;
+        let card = build_seller_sales_agent_card(
+            "Seller",
+            "https://seller.webmcp-gate.example",
+            "https://seller.webmcp-gate.example/a2a/v1/rpc",
+            true,
+            true,
+            &[],
+        );
+
+        // 1. RT2-17: DPoP proof bound to `/a2a/v1/rpc` MUST be rejected when replayed against `/a2a/stream`!
+        let rpc_uri = "https://seller.webmcp-gate.example/a2a/v1/rpc";
+        let stream_uri = "https://seller.webmcp-gate.example/a2a/stream";
+        let dpop_for_rpc = sign_dpop_proof(
+            &buyer_signer,
+            &DpopProofClaims {
+                htm: "POST".to_string(),
+                htu: rpc_uri.to_string(),
+                iat: now_unix,
+                jti: "dpop-jti-rt2-17-exact-uri-001".to_string(),
+                ath: None,
+                nonce: None,
+            },
+        )?;
+        let bundle = DpopHeaderBundle {
+            dpop_jws: &dpop_for_rpc,
+            caller_id: "buyer-agent-1",
+            company_id: "acme-buyer",
+            signer_kid: "rt2-01-buyer-k1",
+            access_token: None,
+            http_method: "POST",
+        };
+        let ping_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "message/send",
+            "params": { "message": { "role": "user", "parts": [{ "kind": "text", "text": "hi" }] } }
+        });
+
+        // Cross-route replay to `/a2a/stream` fails with DpopVerificationFailed!
+        let replay_err = runtime.handle_a2a_rpc(
+            &ping_req,
+            Some(EXT_UCP_AP2_MANDATE),
+            Some(&bundle),
+            stream_uri,
+            &card,
+            now_unix,
+        );
+        assert!(
+            matches!(replay_err, Err(WebMcpGateError::DpopVerificationFailed(_))),
+            "expected DPoP htu mismatch on /a2a/stream, got {replay_err:?}"
+        );
+
+        // Exact matching URI `/a2a/v1/rpc` succeeds!
+        let ok_resp = runtime.handle_a2a_rpc(
+            &ping_req,
+            Some(EXT_UCP_AP2_MANDATE),
+            Some(&bundle),
+            rpc_uri,
+            &card,
+            now_unix,
+        )?;
+        assert!(ok_resp.get("result").is_some());
+
+        // 2. RT2-01: Signed OperatorEmergencyCommand::Halt latches global emergency halt across HTTP `/a2a*`.
+        let halt_cmd = OperatorEmergencyCommand {
+            command: OperatorEmergencyCommandKind::Halt,
+            operator_id: "sec-ops-1".to_string(),
+            reason: "incident containment".to_string(),
+            scope_key: None,
+            nonce: "op-nonce-http-halt-0001".to_string(),
+            issued_at_unix: now_unix,
+            expires_at_unix: now_unix + 300,
+        }
+        .sign(&operator_signer)?;
+        if let Some(monitor) = runtime.owasp_monitor.as_mut() {
+            monitor.apply_signed_operator_command(
+                &halt_cmd,
+                &[operator_signer.verifying_key_bytes()],
+                now_unix,
+            )?;
+        }
+        assert!(runtime.is_emergency_halted());
+        let halted_err = runtime.handle_a2a_rpc(
+            &ping_req,
+            Some(EXT_UCP_AP2_MANDATE),
+            None,
+            rpc_uri,
+            &card,
+            now_unix,
+        );
+        assert!(
+            halted_err.is_err(),
+            "HTTP /a2a/v1/rpc must fail closed while emergency halt is active"
+        );
         Ok(())
     }
 }

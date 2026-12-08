@@ -1,9 +1,7 @@
 use serde_json::{Value, json};
 
 use webmcp_gate::error::WebMcpGateError;
-use webmcp_gate::gemini_decision::{
-    GeminiDecisionsConfig, resolve_runtime_semantic_classifier,
-};
+use webmcp_gate::gemini_decision::{GeminiDecisionsConfig, resolve_runtime_semantic_classifier};
 use webmcp_gate::negotiation::{
     GeminiAdvisorMove, NegotiationArbiter, NegotiationDecision, NegotiationProposal,
     NegotiationRole, NegotiationSession,
@@ -208,9 +206,14 @@ pub(super) fn handle_negotiate_brief(
             &mut neg_session,
         )?)
     } else if let Some(raw_rationale) = args.get("counterparty_rationale").and_then(Value::as_str) {
-        let _ = webmcp_gate::negotiation::sanitize_inbound_counterparty_rationale(
+        mcp_session.owasp_monitor.require_calibration_healthy()?;
+        let decision_cfg = webmcp_gate::gemini_decision::GeminiDecisionsConfig::from_env();
+        let classifier =
+            webmcp_gate::gemini_decision::resolve_runtime_semantic_classifier(&decision_cfg)?;
+        let _ = webmcp_gate::negotiation::sanitize_inbound_counterparty_rationale_with_classifier(
             "counterparty.rationale",
             raw_rationale,
+            classifier.as_ref(),
         )?;
         neg_session.last_counterparty_proposal.clone()
     } else {

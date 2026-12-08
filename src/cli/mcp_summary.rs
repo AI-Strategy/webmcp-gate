@@ -228,6 +228,23 @@ pub(super) fn render_tool_markdown_summary(tool_name: &str, data: &Value) -> Str
                 "### KYA/ERC-8004 Reputation Evaluation (`{agent}`)\n- **Score:** `{score}/100`\n- **Policy Decision:** `{decision_kind}`"
             )
         }
+        "webmcp_emergency_halt" => {
+            let cmd = data
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let kid = data
+                .get("operator_kid")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let halted = data
+                .get("emergency_halted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            format!(
+                "### Operator Emergency Control (`{cmd}`)\n- **Operator Key:** `{kid}`\n- **Emergency Halted:** `{halted}`"
+            )
+        }
         _ => format!("### `{tool_name}` completed"),
     }
 }
