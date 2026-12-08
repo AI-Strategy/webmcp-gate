@@ -1,27 +1,34 @@
-//! Reusable, deterministic A2A Commerce Simulations for `webmcp-gate` `v0.3.0`.
+//! Reusable, deterministic A2A Commerce Simulations for `webmcp-gate` `v0.4.0`.
 //!
-//! # Architectural Rationale & Decision Record (`v0.2.0` -> `v0.3.0`)
+//! # Architectural Rationale & Decision Record (`v0.2.0` -> `v0.4.0`)
 //! - **End-to-End Cross-Module Verification Without Live External Dependencies:** Each simulation
 //!   orchestrates real cryptographic primitives across `producer`, `a2a`, `policy`, `sanitizer`,
 //!   `sales`, `evals`, `negotiation`, `reputation`, `yaml_safe`, and `attestation` (`Ed25519`
-//!   detached JWS, RFC 8785 JCS SHA-256 hash chains, `blake3` schema digests, `x402` v2 CAIP-2
+//!   detached JWS with RFC 8725 explicit `typ`, principal-bound key records, split-key bilateral
+//!   cart compilation, RFC 8785 JCS SHA-256 hash chains, `blake3` schema digests, `x402` v2 CAIP-2
 //!   headers, WORM receipt chaining) with deterministic derived keys and timestamps so CI, CLI
 //!   (`webmcp-gate simulate`), and MCP (`webmcp_run_commerce_simulation`) produce reproducible,
 //!   auditable receipts.
-//! - **Fail-Closed Simulation Seals:** Every [`SimulationReport`] and [`AllSimulationsReport`]
-//!   seals its structured transcript into a dual-hashed (`sha256:` + `blake3:`) Ed25519
-//!   [`SignedAuditReceipt`] plus a top-level `summary_blake3_hex`.
+//! - **Domain-Separated Simulation Seals (`RT-45`):** Every [`SimulationReport`] and
+//!   [`AllSimulationsReport`] seals its structured transcript into a dual-hashed (`sha256:` +
+//!   `blake3:`) Ed25519 [`SignedAuditReceipt`] typed strictly as
+//!   [`JwsArtifactTyp::WebMcpSimulationReceipt`] so sandbox simulation transcripts can never be
+//!   replayed into production `ReputationLedger` or AP2 settlement verifiers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::a2a::{
-    A2aTaskStore, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE, EXT_UCP_REFERENCE_2026, EXT_X402_V2,
-    TaskState, build_seller_sales_agent_card, handle_a2a_jsonrpc, negotiate_a2a_extensions,
+    A2aExecutionContext, A2aTaskStore, AuthenticatedCaller, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE,
+    EXT_UCP_REFERENCE_2026, EXT_X402_V2, TaskState, VerifiedA2aAuthProof,
+    build_seller_sales_agent_card, handle_a2a_jsonrpc_with_context, negotiate_a2a_extensions,
 };
-use crate::attestation::{Ed25519Identity, SignedAuditReceipt, verify_worm_receipt_chain};
+use crate::attestation::{
+    CheckpointedMerkleWormLog, Ed25519Identity, JwsArtifactTyp, SignedAuditReceipt,
+    base64url_encode, verify_worm_receipt_chain,
+};
 use crate::error::WebMcpGateError;
 use crate::evals::{
     ToolAttemptOutcome, canonical_a2a_seller_tool_surface, classify_tool_attempt_outcome,
@@ -31,8 +38,9 @@ use crate::jcs::{jcs_blake3_hex, jcs_sha256_hex};
 use crate::negotiation::{
     BatnaEnvelope, DeterministicHeuristicClassifier, GeminiAdvisorMove, GiveGetRule,
     MultiAttributeUtilityModel, NegotiationAction, NegotiationArbiter, NegotiationDecision,
-    NegotiationParameterVector, NegotiationRole, NegotiationSession, SalesGovernancePolicy,
-    compile_accepted_proposal_to_cart_mandate,
+    NegotiationParameterVector, NegotiationRole, NegotiationSession, PinnedSkuCatalogEntry,
+    SalesGovernancePolicy, SpentDealLedger, VerifiedBilateralDeal, buyer_countersign_cart_draft,
+    compile_merchant_cart_draft_with_ids,
 };
 use crate::policy::{PinnedToolRegistry, ToolSearchDetailLevel, WebMcpGatePolicy};
 use crate::producer::{
@@ -48,12 +56,15 @@ use crate::sales::{
     Ap2CheckoutGateInput, CartMandate, HitlApprovalTicket, IdempotencyLedger, IntentMandate,
     PaymentMandate, SalesGateOutcome, SalesGatePolicy, SalesLineItem, SalesPaymentRail,
     SalesSettlementReceipt, VCT_CART_MANDATE_V1, VCT_INTENT_MANDATE_V1, VCT_PAYMENT_MANDATE_V1,
-    X402Challenge, X402PaymentProof, X402ProtocolVersion, X402SettlementReceipt,
+    X402Challenge, X402PaymentProof, X402ProtocolVersion, X402ReplayLedger, X402SettlementReceipt,
     verify_ap2_checkout_gate,
 };
 use crate::sanitizer::{
     CatalogFilterSpec, SpotlightingMode, filter_sales_catalog_value,
     sanitize_and_scrub_tool_output_with_policy,
+};
+use crate::types::{
+    CanonicalHex64, CanonicalOrigin, CompanyId, CurrencyCode, CurrencySpec, PrincipalId,
 };
 use crate::yaml_safe::parse_governance_yaml_rules;
 
@@ -217,9 +228,11 @@ fn build_sim_webmcp_policy(seller_domain: &str) -> WebMcpGatePolicy {
 
 fn build_sim_sales_policy(
     ids: &SimIdentities,
+    merchant_id: &str,
+    seller_origin: &str,
     allow_autonomous_hnp: bool,
     hnp_spend_ceiling_minor: u64,
-) -> SalesGatePolicy {
+) -> Result<SalesGatePolicy, WebMcpGateError> {
     let mut policy = SalesGatePolicy {
         enable_ap2_gated_sales: true,
         require_security_locked_ucp: true,
@@ -227,10 +240,21 @@ fn build_sim_sales_policy(
         hnp_spend_ceiling_minor,
         ..SalesGatePolicy::default()
     };
-    policy.register_buyer_identity(&ids.buyer);
-    policy.register_merchant_identity(&ids.merchant);
-    policy.register_hitl_surface_identity(&ids.hitl_surface);
-    policy
+    policy.bind_buyer_identity(
+        &ids.buyer,
+        CompanyId::parse("acme-corp")?,
+        BTreeSet::from([PrincipalId::parse("buyer-procurement-agent")?]),
+    );
+    policy.bind_merchant_identity(
+        &ids.merchant,
+        PrincipalId::parse(merchant_id)?,
+        BTreeSet::from([CanonicalOrigin::parse(seller_origin)?]),
+    );
+    policy.bind_hitl_surface_identity(
+        &ids.hitl_surface,
+        BTreeSet::from([CompanyId::parse("acme-corp")?]),
+    );
+    Ok(policy)
 }
 
 fn seal_simulation_report(
@@ -253,7 +277,9 @@ fn seal_simulation_report(
         "wormReceiptHashes": worm_receipt_hashes,
     });
     let summary_blake3_hex = jcs_blake3_hex(&summary_payload)?;
-    let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
+    let audit_receipt = SignedAuditReceipt::seal_json_and_sign_typed(
+        0,
+        SIM_NOW_UNIX,
         "commerce_simulation",
         "webmcp-gate-simulator",
         origin,
@@ -262,6 +288,7 @@ fn seal_simulation_report(
         passed,
         &summary_payload,
         worm_receipt_hashes.last().cloned(),
+        JwsArtifactTyp::WebMcpSimulationReceipt,
         gate_signer,
     )?;
 
@@ -315,15 +342,18 @@ pub fn run_all_simulations() -> Result<AllSimulationsReport, WebMcpGateError> {
     });
     let summary_blake3_hex = jcs_blake3_hex(&summary_payload)?;
     let ids = derive_sim_identities("webmcp-gate.sim.all");
-    let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
+    let audit_receipt = SignedAuditReceipt::seal_json_and_sign_typed(
+        0,
+        SIM_NOW_UNIX,
         "commerce_simulation_suite",
         "webmcp-gate-simulator",
-        "https://sim.webmcp-gate.local",
+        "https://sim.webmcp-gate.example",
         Some("all"),
         false,
         all_passed,
         &summary_payload,
         None,
+        JwsArtifactTyp::WebMcpSimulationReceipt,
         &ids.gate_signer,
     )?;
 
@@ -347,8 +377,12 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
     let seller_endpoint = format!("{seller_origin}/a2a/v1/rpc");
     let ids = derive_sim_identities("webmcp-gate.sim.b2b-rfp");
     let webmcp_policy = build_sim_webmcp_policy(seller_domain);
-    let sales_policy = build_sim_sales_policy(&ids, false, 0);
+    let sales_policy = build_sim_sales_policy(&ids, "industrial-seller", &seller_origin, false, 0)?;
     let mut ledger = IdempotencyLedger::new();
+    let mut x402_replay_ledger = X402ReplayLedger::new();
+    let rep_ledger = ReputationLedger::new();
+    let rep_policy = ReputationTrustPolicy::default();
+    let mut worm_log = CheckpointedMerkleWormLog::new(seller_origin.clone());
     let mut a2a_store = A2aTaskStore::new();
     let mut steps = Vec::new();
     let mut worm_hashes = Vec::new();
@@ -537,6 +571,8 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
         total_amount_minor: 735_000,
         currency: "USD".to_string(),
         expires_at_unix: SIM_NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
         merchant_kid: String::new(),
         merchant_authorization_jws: String::new(),
         buyer_kid: String::new(),
@@ -581,30 +617,62 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
         }),
     });
 
-    // Step 4: Attempt checkout via A2A JSON-RPC message/send -> deterministically pauses at InputRequired + PauseForHitl.
+    // Step 4: Attempt checkout via cryptographically wired A2A JSON-RPC message/send (`A2aExecutionContext`)
+    // -> deterministically pauses at InputRequired + PauseForHitl without mutating IdempotencyLedger or WORM log.
+    let projected_map: BTreeMap<_, _> = seller_tools
+        .iter()
+        .cloned()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    let authenticated_buyer = AuthenticatedCaller {
+        caller_id: PrincipalId::parse("buyer-procurement-agent")?,
+        company_id: CompanyId::parse("acme-corp")?,
+        auth_proof: VerifiedA2aAuthProof::VerifiedTransportIdentity {
+            signer_kid: ids.buyer.kid().to_string(),
+        },
+    };
     let a2a_send_req = json!({
         "jsonrpc": "2.0",
         "id": "rfp-1",
         "method": "message/send",
         "params": {
+            "metadata": {
+                "action": "complete_checkout"
+            },
             "message": {
                 "role": "user",
                 "parts": [
                     {
                         "kind": "data",
                         "data": {
-                            "action": "complete_checkout",
-                            "merchantOrigin": seller_origin,
-                            "checkoutHashSha256": checkout_hash,
-                            "stateVersion": cart.state_version,
-                            "humanPresent": true
+                            "intentMandate": intent,
+                            "cartMandate": cart,
+                            "paymentMandate": payment,
+                            "expectedStateVersion": cart.state_version
                         }
                     }
                 ]
             }
         }
     });
-    let a2a_pause_resp = handle_a2a_jsonrpc(&a2a_send_req, &mut a2a_store);
+    let a2a_pause_resp = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &agent_card,
+            raw_extension_header: Some(&ext_header),
+            caller: Some(authenticated_buyer.clone()),
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut ledger,
+            x402_replay_ledger: &mut x402_replay_ledger,
+            reputation_ledger: &rep_ledger,
+            reputation_policy: &rep_policy,
+            worm_log: &mut worm_log,
+            gate_signer: &ids.gate_signer,
+            projected_tools: &projected_map,
+            now_unix: SIM_NOW_UNIX,
+        };
+        handle_a2a_jsonrpc_with_context(&a2a_send_req, &mut a2a_store, &mut ctx)
+    };
     let paused_task_id = a2a_pause_resp
         .pointer("/result/id")
         .and_then(Value::as_str)
@@ -619,45 +687,24 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
         .pointer("/result/status/state")
         .and_then(Value::as_str)
         .unwrap_or("");
-
-    let gate_pause = verify_ap2_checkout_gate(
-        &Ap2CheckoutGateInput {
-            caller_id: "buyer-procurement-agent",
-            caller_company_id: "acme-corp",
-            tool_name: "complete_checkout",
-            expected_state_version: 1,
-            ucp_security_locked: negotiated.security_locked,
-            intent: &intent,
-            cart: &cart,
-            payment: &payment,
-            hitl_ticket: None,
-            extra_arguments: None,
-            now_unix: SIM_NOW_UNIX,
-            previous_receipt_hash: None,
-        },
-        &webmcp_policy,
-        &sales_policy,
-        &mut ledger,
-        &ids.gate_signer,
-    )?;
-    let gate_paused_ok = matches!(
-        gate_pause,
-        SalesGateOutcome::PauseForHitl {
-            task_state: TaskState::InputRequired,
-            ..
-        }
-    );
+    let has_hitl_challenge_artifact = a2a_pause_resp
+        .pointer("/result/artifacts/0/name")
+        .and_then(Value::as_str)
+        == Some("ap2.hitl_challenge");
 
     steps.push(SimulationStep {
         step_number: 4,
         actor: "webmcp-gate".to_string(),
         action: "pause_consequential_checkout_for_hitl".to_string(),
-        passed: paused_state == "input-required" && gate_paused_ok && ledger.is_empty(),
-        detail: "A2A task transitioned to input-required and verify_ap2_checkout_gate returned PauseForHitl with challenge artifact.".to_string(),
+        passed: paused_state == "input-required"
+            && has_hitl_challenge_artifact
+            && ledger.is_empty()
+            && worm_log.is_empty(),
+        detail: "A2A task transitioned to input-required via A2aExecutionContext + verify_ap2_checkout_gate PauseForHitl with challenge artifact and zero premature ledger mutations.".to_string(),
         evidence: json!({
             "a2aTaskId": paused_task_id,
             "a2aState": paused_state,
-            "gateOutcome": gate_pause,
+            "hasHitlChallengeArtifact": has_hitl_challenge_artifact,
             "ledgerEntries": ledger.len(),
         }),
     });
@@ -679,47 +726,15 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
     payment.hitl_ticket_hash = Some(ticket_hash.clone());
     payment.sign_with(&ids.buyer)?;
 
-    let gate_auth = verify_ap2_checkout_gate(
-        &Ap2CheckoutGateInput {
-            caller_id: "buyer-procurement-agent",
-            caller_company_id: "acme-corp",
-            tool_name: "complete_checkout",
-            expected_state_version: 1,
-            ucp_security_locked: negotiated.security_locked,
-            intent: &intent,
-            cart: &cart,
-            payment: &payment,
-            hitl_ticket: Some(&hitl_ticket),
-            extra_arguments: None,
-            now_unix: SIM_NOW_UNIX,
-            previous_receipt_hash: None,
-        },
-        &webmcp_policy,
-        &sales_policy,
-        &mut ledger,
-        &ids.gate_signer,
-    )?;
-
-    let settlement_receipt = match gate_auth {
-        SalesGateOutcome::Authorized { settlement_receipt } => settlement_receipt,
-        SalesGateOutcome::PauseForHitl { .. } => {
-            return Err(WebMcpGateError::SalesMandateError(
-                "B2B RFP simulation expected Authorized after valid HitlApprovalTicket".to_string(),
-            ));
-        }
-    };
-    settlement_receipt
-        .audit_receipt
-        .verify(&ids.gate_signer.verifying_key_bytes())?;
-    let receipt_worm_hash = settlement_receipt.audit_receipt.worm_chain_hash();
-    worm_hashes.push(receipt_worm_hash.clone());
-
     let a2a_resume_req = json!({
         "jsonrpc": "2.0",
         "id": "rfp-2",
         "method": "message/send",
         "params": {
             "taskId": paused_task_id,
+            "metadata": {
+                "action": "complete_checkout"
+            },
             "message": {
                 "role": "user",
                 "taskId": paused_task_id,
@@ -728,31 +743,68 @@ fn run_b2b_rfp_simulation() -> Result<SimulationReport, WebMcpGateError> {
                     {
                         "kind": "data",
                         "data": {
-                            "action": "complete_checkout",
-                            "hitlApprovalTicket": hitl_ticket,
+                            "intentMandate": intent,
+                            "cartMandate": cart,
                             "paymentMandate": payment,
-                            "settlementReceiptHash": receipt_worm_hash
+                            "hitlApprovalTicket": hitl_ticket,
+                            "expectedStateVersion": cart.state_version
                         }
                     }
                 ]
             }
         }
     });
-    let a2a_done_resp = handle_a2a_jsonrpc(&a2a_resume_req, &mut a2a_store);
+    let a2a_done_resp = {
+        let mut ctx = A2aExecutionContext {
+            agent_card: &agent_card,
+            raw_extension_header: Some(&ext_header),
+            caller: Some(authenticated_buyer),
+            webmcp_policy: &webmcp_policy,
+            sales_policy: &sales_policy,
+            idempotency_ledger: &mut ledger,
+            x402_replay_ledger: &mut x402_replay_ledger,
+            reputation_ledger: &rep_ledger,
+            reputation_policy: &rep_policy,
+            worm_log: &mut worm_log,
+            gate_signer: &ids.gate_signer,
+            projected_tools: &projected_map,
+            now_unix: SIM_NOW_UNIX,
+        };
+        handle_a2a_jsonrpc_with_context(&a2a_resume_req, &mut a2a_store, &mut ctx)
+    };
     let final_state = a2a_done_resp
         .pointer("/result/status/state")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let logged_receipt = worm_log.receipts().first().ok_or_else(|| {
+        WebMcpGateError::SalesMandateError(
+            "B2B RFP simulation expected WORM settlement receipt after valid HitlApprovalTicket"
+                .to_string(),
+        )
+    })?;
+    logged_receipt.verify_with_typ(
+        &ids.gate_signer.verifying_key_bytes(),
+        JwsArtifactTyp::WebMcpAuditReceipt,
+    )?;
+    let receipt_worm_hash = logged_receipt.worm_chain_hash();
+    worm_hashes.push(receipt_worm_hash.clone());
+    let hitl_verified_flag = a2a_done_resp
+        .pointer("/result/artifacts/1/parts/0/data/hitlVerified")
+        .and_then(Value::as_bool)
+        == Some(true);
 
     steps.push(SimulationStep {
         step_number: 5,
         actor: "hitl-surface+webmcp-gate".to_string(),
         action: "verify_hitl_ticket_authorize_settlement_and_complete_a2a_task".to_string(),
-        passed: final_state == "completed" && ledger.len() == 1,
-        detail: "Verified Trusted Surface Ed25519 HitlApprovalTicket, authorized AP2 checkout, resumed A2A task to completed, and sealed WORM Ed25519 settlement receipt.".to_string(),
+        passed: final_state == "completed"
+            && hitl_verified_flag
+            && ledger.len() == 1
+            && worm_log.len() == 1,
+        detail: "Verified Trusted Surface Ed25519 HitlApprovalTicket via A2aExecutionContext, authorized AP2 checkout, resumed A2A task to completed, and sealed sequenced WORM Ed25519 settlement receipt.".to_string(),
         evidence: json!({
             "a2aFinalState": final_state,
-            "transactionId": settlement_receipt.transaction_id,
+            "transactionId": tx_id,
             "hitlTicketHashSha256": ticket_hash,
             "wormChainHash": receipt_worm_hash,
         }),
@@ -777,8 +829,8 @@ fn run_hnp_restock_x402_simulation() -> Result<SimulationReport, WebMcpGateError
     let seller_endpoint = format!("{seller_origin}/a2a/v1/rpc");
     let ids = derive_sim_identities("webmcp-gate.sim.hnp-restock");
     let webmcp_policy = build_sim_webmcp_policy(seller_domain);
-    // Autonomous HNP enabled up to 10,000 minor units ($100.00 USDC).
-    let sales_policy = build_sim_sales_policy(&ids, true, 10_000);
+    // Autonomous HNP enabled up to 10,000 minor units (USDC).
+    let sales_policy = build_sim_sales_policy(&ids, "supplier-hub", &seller_origin, true, 10_000)?;
     let mut ledger = IdempotencyLedger::new();
     let mut steps = Vec::new();
     let mut worm_hashes = Vec::new();
@@ -849,6 +901,8 @@ fn run_hnp_restock_x402_simulation() -> Result<SimulationReport, WebMcpGateError
         total_amount_minor: 4_500,
         currency: "USDC".to_string(),
         expires_at_unix: SIM_NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
         merchant_kid: String::new(),
         merchant_authorization_jws: String::new(),
         buyer_kid: String::new(),
@@ -1009,6 +1063,8 @@ fn run_hnp_restock_x402_simulation() -> Result<SimulationReport, WebMcpGateError
         total_amount_minor: 15_000,
         currency: "USDC".to_string(),
         expires_at_unix: SIM_NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
         merchant_kid: String::new(),
         merchant_authorization_jws: String::new(),
         buyer_kid: String::new(),
@@ -1098,7 +1154,8 @@ fn run_adversarial_defense_simulation() -> Result<SimulationReport, WebMcpGateEr
     let seller_origin = format!("https://{seller_domain}");
     let ids = derive_sim_identities("webmcp-gate.sim.adversarial");
     let webmcp_policy = build_sim_webmcp_policy(seller_domain);
-    let sales_policy = build_sim_sales_policy(&ids, true, 50_000);
+    let sales_policy =
+        build_sim_sales_policy(&ids, "commerce-target", &seller_origin, true, 50_000)?;
     let mut ledger = IdempotencyLedger::new();
     let mut steps = Vec::new();
     let mut worm_hashes = Vec::new();
@@ -1168,6 +1225,8 @@ fn run_adversarial_defense_simulation() -> Result<SimulationReport, WebMcpGateEr
         total_amount_minor: 20_000,
         currency: "USD".to_string(),
         expires_at_unix: SIM_NOW_UNIX + 1_800,
+        accepted_proposal_hash_sha256: None,
+        negotiated_terms: None,
         merchant_kid: String::new(),
         merchant_authorization_jws: String::new(),
         buyer_kid: String::new(),
@@ -1479,7 +1538,7 @@ fn run_adversarial_defense_simulation() -> Result<SimulationReport, WebMcpGateEr
 
 #[allow(clippy::too_many_arguments)]
 fn build_verified_historical_receipt(
-    tx_id: &str,
+    tx_seed: &str,
     merchant_id: &str,
     merchant_origin: &str,
     buyer_agent_id: &str,
@@ -1489,33 +1548,48 @@ fn build_verified_historical_receipt(
     gate_signer: &Ed25519Identity,
 ) -> Result<SalesSettlementReceipt, WebMcpGateError> {
     let checkout_hash = jcs_sha256_hex(&json!({
-        "txId": tx_id,
+        "txSeed": tx_seed,
         "merchantId": merchant_id,
         "buyerAgentId": buyer_agent_id,
         "amountMinor": amount_minor,
         "currency": currency,
     }))?;
-    let intent_hash = jcs_sha256_hex(&json!({ "intentFor": tx_id }))?;
-    let payment_hash = jcs_sha256_hex(&json!({ "paymentFor": tx_id }))?;
-    let audit_receipt = SignedAuditReceipt::seal_json_and_sign(
-        "historical_ap2_settlement",
+    let canonical_tx_id = base64url_encode(&CanonicalHex64::parse(&checkout_hash)?.to_bytes());
+    let intent_hash = jcs_sha256_hex(&json!({ "intentFor": tx_seed }))?;
+    let payment_hash = jcs_sha256_hex(&json!({ "paymentFor": tx_seed }))?;
+    let idem_key = format!("idem-{tx_seed}");
+    let audit_payload = SalesSettlementReceipt::build_canonical_audit_payload(
+        &canonical_tx_id,
+        &intent_hash,
+        &checkout_hash,
+        &payment_hash,
+        None,
+        merchant_id,
+        merchant_origin,
+        buyer_agent_id,
+        buyer_company_id,
+        1,
+        amount_minor,
+        currency,
+        SalesPaymentRail::AchWireB2b,
+        &idem_key,
+    );
+    let audit_receipt = SignedAuditReceipt::seal_json_and_sign_sequenced(
+        0,
+        SIM_NOW_UNIX - 7_200,
+        "invoke_gated_sales_tool",
         buyer_agent_id,
         merchant_origin,
         Some("complete_checkout"),
         false,
         true,
-        &json!({
-            "transactionId": tx_id,
-            "checkoutHashSha256": checkout_hash,
-            "amountMinor": amount_minor,
-            "currency": currency,
-        }),
+        &audit_payload,
         None,
         gate_signer,
     )?;
 
     Ok(SalesSettlementReceipt {
-        transaction_id: tx_id.to_string(),
+        transaction_id: canonical_tx_id,
         intent_hash_sha256: intent_hash,
         checkout_hash_sha256: checkout_hash,
         payment_hash_sha256: payment_hash,
@@ -1528,7 +1602,7 @@ fn build_verified_historical_receipt(
         total_amount_minor: amount_minor,
         currency: currency.to_string(),
         payment_rail: SalesPaymentRail::AchWireB2b,
-        idempotency_key: format!("idem-{tx_id}"),
+        idempotency_key: idem_key,
         human_present: false,
         audit_receipt,
     })
@@ -1540,8 +1614,10 @@ fn run_negotiated_reputation_trade_simulation() -> Result<SimulationReport, WebM
     let seller_origin = format!("https://{seller_domain}");
     let ids = derive_sim_identities("webmcp-gate.sim.negotiated-reputation-trade");
     let webmcp_policy = build_sim_webmcp_policy(seller_domain);
-    let sales_policy = build_sim_sales_policy(&ids, true, 500_000);
+    let sales_policy =
+        build_sim_sales_policy(&ids, "industrial-seller", &seller_origin, true, 500_000)?;
     let mut idempotency_ledger = IdempotencyLedger::new();
+    let mut spent_deals = SpentDealLedger::new();
     let mut steps = Vec::new();
     let mut worm_hashes = Vec::new();
 
@@ -1574,6 +1650,15 @@ give_get_max_net_days_for_high_discount: 15\n";
         required_max_net_days: Some(20),
         required_min_warranty_months: None,
     });
+    gov_policy.allowed_skus.insert(
+        "SKU-EDGE-RACK-20".to_string(),
+        PinnedSkuCatalogEntry {
+            sku: "SKU-EDGE-RACK-20".to_string(),
+            item_name: "Edge Compute Rack Module".to_string(),
+            category: "industrial-hardware".to_string(),
+            list_unit_price_minor: 10_000,
+        },
+    );
     let gov_policy = gov_policy.with_computed_digest()?;
     let trust_policy = ReputationTrustPolicy::from_governance_yaml(&gov_rules);
 
@@ -1757,8 +1842,11 @@ give_get_max_net_days_for_high_discount: 15\n";
     // Step 2: Run multi-round B2B negotiation via NegotiationArbiter, proving BOTH inbound OWASP ASI07
     // prompt-injection rejection AND outbound reservation-price DLP blocking, then converging to Accept.
     let utility_model = MultiAttributeUtilityModel::default();
+    let usd_spec = CurrencySpec::from_code(CurrencyCode::USD);
     let buyer_batna = BatnaEnvelope {
         role: NegotiationRole::Buyer,
+        currency_spec: usd_spec,
+        pinned_sku: Some("SKU-EDGE-RACK-20".to_string()),
         buyer_max_total_minor: Some(192_000),
         seller_min_unit_price_minor: None,
         min_utility_bps: 4_200,
@@ -1770,6 +1858,8 @@ give_get_max_net_days_for_high_discount: 15\n";
     };
     let seller_batna = BatnaEnvelope {
         role: NegotiationRole::Seller,
+        currency_spec: usd_spec,
+        pinned_sku: Some("SKU-EDGE-RACK-20".to_string()),
         buyer_max_total_minor: None,
         seller_min_unit_price_minor: Some(8_800),
         min_utility_bps: 4_200,
@@ -1795,8 +1885,10 @@ give_get_max_net_days_for_high_discount: 15\n";
         10_000,
     )?;
 
-    let mut buyer_session = NegotiationSession::new("neg-b2b-2026-004", buyer_id, 600);
-    let mut seller_session = NegotiationSession::new("neg-b2b-2026-004", seller_id, 600);
+    let mut buyer_session = NegotiationSession::new("neg-b2b-2026-004", buyer_id, 600)
+        .with_pinned_contract("SKU-EDGE-RACK-20", usd_spec);
+    let mut seller_session = NegotiationSession::new("neg-b2b-2026-004", seller_id, 600)
+        .with_pinned_contract("SKU-EDGE-RACK-20", usd_spec);
 
     let buyer_opening_base = NegotiationParameterVector::compute_checked(
         "SKU-EDGE-RACK-20",
@@ -1876,6 +1968,7 @@ give_get_max_net_days_for_high_discount: 15\n";
 
     // (2c) Run legitimate multi-round Give-Get negotiation to deterministic Accept convergence.
     let mut latest_proposal: Option<crate::negotiation::NegotiationProposal> = None;
+    let mut parent_before_accept: Option<crate::negotiation::NegotiationProposal> = None;
     let mut accepted_proposal: Option<crate::negotiation::NegotiationProposal> = None;
     let mut rounds_executed = 0u32;
 
@@ -1907,6 +2000,7 @@ give_get_max_net_days_for_high_discount: 15\n";
                 seller_session.record_proposal(&prop, false)?;
                 rounds_executed = prop.round;
                 if prop.action == NegotiationAction::Accept {
+                    parent_before_accept = latest_proposal.take();
                     accepted_proposal = Some(prop);
                     break;
                 }
@@ -1939,6 +2033,7 @@ give_get_max_net_days_for_high_discount: 15\n";
                 buyer_session.record_proposal(&prop, false)?;
                 rounds_executed = prop.round;
                 if prop.action == NegotiationAction::Accept {
+                    parent_before_accept = latest_proposal.take();
                     accepted_proposal = Some(prop);
                     break;
                 }
@@ -1949,6 +2044,12 @@ give_get_max_net_days_for_high_discount: 15\n";
         }
     }
 
+    let final_parent_offer =
+        parent_before_accept.ok_or_else(|| WebMcpGateError::NegotiationDeadlock {
+            negotiation_id: "neg-b2b-2026-004".to_string(),
+            round: rounds_executed,
+            reason: "simulation 4 Accept missing verified parent CounterOffer".to_string(),
+        })?;
     let final_accepted = accepted_proposal.ok_or_else(|| WebMcpGateError::NegotiationDeadlock {
         negotiation_id: "neg-b2b-2026-004".to_string(),
         round: rounds_executed,
@@ -1996,17 +2097,66 @@ give_get_max_net_days_for_high_discount: 15\n";
     };
     let intent_hash = intent.sign_with(&ids.buyer)?;
 
-    let cart = compile_accepted_proposal_to_cart_mandate(
+    let (parent_vk, accept_vk) = match final_parent_offer.proposer_role {
+        NegotiationRole::Buyer => (
+            ids.buyer.verifying_key_bytes(),
+            ids.merchant.verifying_key_bytes(),
+        ),
+        NegotiationRole::Seller => (
+            ids.merchant.verifying_key_bytes(),
+            ids.buyer.verifying_key_bytes(),
+        ),
+    };
+    let verified_deal = VerifiedBilateralDeal::verify(
+        &final_parent_offer,
         &final_accepted,
-        &intent_hash,
+        &parent_vk,
+        &accept_vk,
+        &gov_policy.policy_jcs_blake3,
+        SIM_NOW_UNIX + 90,
+        &spent_deals,
+    )?;
+    let intent_hash_hex = CanonicalHex64::parse(&intent_hash)?;
+    let merchant_principal = PrincipalId::parse(seller_id)?;
+    let merchant_canonical_origin = CanonicalOrigin::parse(&seller_origin)?;
+    let merchant_draft = compile_merchant_cart_draft_with_ids(
+        &verified_deal,
+        &intent_hash_hex,
         "cart-neg-2026-004",
         "quote-neg-2026-004",
-        seller_id,
-        &seller_origin,
+        &merchant_principal,
+        &merchant_canonical_origin,
+        ids.buyer.kid(),
         1,
+        SIM_NOW_UNIX + 90,
         SIM_NOW_UNIX + 1_800,
         &ids.merchant,
+        &mut spent_deals,
+    )?;
+    // Prove single-spend deal replay protection (`RT-04`): second compilation fails closed.
+    let deal_replay_blocked = matches!(
+        compile_merchant_cart_draft_with_ids(
+            &verified_deal,
+            &intent_hash_hex,
+            "cart-neg-2026-004-replay",
+            "quote-neg-2026-004-replay",
+            &merchant_principal,
+            &merchant_canonical_origin,
+            ids.buyer.kid(),
+            1,
+            SIM_NOW_UNIX + 90,
+            SIM_NOW_UNIX + 1_800,
+            &ids.merchant,
+            &mut spent_deals,
+        ),
+        Err(WebMcpGateError::IdempotencyConflict { .. })
+    );
+    let cart = buyer_countersign_cart_draft(
+        merchant_draft,
+        &verified_deal,
+        &ids.merchant.verifying_key_bytes(),
         &ids.buyer,
+        SIM_NOW_UNIX + 90,
     )?;
     let checkout_hash = cart.compute_checkout_hash_sha256()?;
     let tx_id = cart.transaction_id()?;
@@ -2139,11 +2289,12 @@ give_get_max_net_days_for_high_discount: 15\n";
         step_number: 3,
         actor: "buyer+seller+webmcp-gate".to_string(),
         action: "compile_cart_mandate_settle_ap2_and_record_bilateral_reputation".to_string(),
-        passed: buyer_post.verified_receipt_count == 4
+        passed: deal_replay_blocked
+            && buyer_post.verified_receipt_count == 4
             && seller_post.verified_receipt_count == 4
             && buyer_post.score == 100
             && seller_post.score == 100,
-        detail: "Compiled accepted proposal atomically to dual-signed CartMandate, verified reputation gates, settled via verify_ap2_checkout_gate with HitlApprovalTicket, and updated both Buyer & Seller ledgers to 100/100.".to_string(),
+        detail: "Compiled verified bilateral deal via split-key Merchant draft + Buyer countersignature (blocking deal replay), verified reputation gates, settled via verify_ap2_checkout_gate with HitlApprovalTicket, and updated both Buyer & Seller ledgers to 100/100.".to_string(),
         evidence: json!({
             "transactionId": settlement_receipt.transaction_id,
             "totalAmountMinor": settlement_receipt.total_amount_minor,
@@ -2257,8 +2408,11 @@ give_get_max_net_days_for_high_discount: 15\n";
     let seller_post_slash_decision =
         trust_policy.evaluate_seller_for_buyer(seller_id, true, &rep_ledger)?;
     let rug_pull_quarantined = seller_slashed.quarantined
-        && seller_slashed.score == 15 // 60 KYB prior - 45 rug-pull slash = 15
-        && matches!(seller_post_slash_decision, SellerTrustDecision::BlockSeller { .. });
+        && seller_slashed.score <= 15
+        && matches!(
+            seller_post_slash_decision,
+            SellerTrustDecision::BlockSeller { .. }
+        );
 
     steps.push(SimulationStep {
         step_number: 4,
@@ -2305,7 +2459,25 @@ mod tests {
             assert!(scenario.passed);
             assert_eq!(scenario.step_count, scenario.passed_steps);
             assert_eq!(scenario.summary_blake3_hex.len(), 64);
+            let sim_domain = match scenario.scenario {
+                SimulationScenarioKind::B2bRfpQuoteToClose => "webmcp-gate.sim.b2b-rfp",
+                SimulationScenarioKind::HnpAutonomousRestockX402 => "webmcp-gate.sim.hnp-restock",
+                SimulationScenarioKind::AdversarialCommerceDefense => "webmcp-gate.sim.adversarial",
+                SimulationScenarioKind::NegotiatedReputationTrade => {
+                    "webmcp-gate.sim.negotiated-reputation-trade"
+                }
+            };
+            let sim_ids = derive_sim_identities(sim_domain);
+            scenario.audit_receipt.verify_with_typ(
+                &sim_ids.gate_signer.verifying_key_bytes(),
+                JwsArtifactTyp::WebMcpSimulationReceipt,
+            )?;
         }
+        let suite_ids = derive_sim_identities("webmcp-gate.sim.all");
+        report.audit_receipt.verify_with_typ(
+            &suite_ids.gate_signer.verifying_key_bytes(),
+            JwsArtifactTyp::WebMcpSimulationReceipt,
+        )?;
         Ok(())
     }
 

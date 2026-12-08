@@ -1,8 +1,21 @@
 //! Zero-Knowledge A2A Commercial Negotiation Arbiter, Deterministic Business Governance Engine,
 //! Outbound Reservation-Price Leakage DLP Guard, OWASP ASI07 Inbound Injection Firewall, and
-//! Atomic AP2 `CartMandate` Compiler (`v0.3.0`).
+//! Split-Key Bilateral AP2 `CartMandate` Compiler (`v0.4.0` — `RT-04`, `RT-07`).
 //!
-//! # Architectural Rationale & Decision Record (`v0.3.0`)
+//! # Architectural Rationale & Decision Record (`v0.3.0` -> `v0.4.0`)
+//! - **Pinned `CurrencySpec` & SKU Anti-Arbitrage (`RT-07`):** Comparing raw integer minor units
+//!   without binding minor-unit decimal exponents permits a `10,000x` (`USD` `2` decimals vs `USDC`
+//!   `6` decimals) silent arbitrage exploit. [`SalesGovernancePolicy`], [`BatnaEnvelope`], and
+//!   [`NegotiationSession`] pin an authoritative [`CurrencySpec`] (hashed into `policy_jcs_blake3`)
+//!   and SKU catalog entry, sourcing counter-offer SKU/currency metadata exclusively from trusted
+//!   pinned catalog parameters rather than counterparty messages.
+//! - **Split-Key Bilateral Deal Compilation (`RT-04`, `LEAN-05`):** Co-locating Buyer and Seller
+//!   private keys in one stateless compiler breaks principal custody separation and allows unlimited
+//!   cart replays. [`VerifiedBilateralDeal::verify`] validates distinct Buyer/Seller signatures,
+//!   opposite roles, hash-chained `Accept` linkage, live timestamps, and unspent [`SpentDealLedger`]
+//!   status to mint a `CompiledBilateralDeal` kernel witness before 2-step split-key signing via
+//!   [`compile_merchant_cart_draft`] (Merchant key only) and [`buyer_countersign_cart_draft`]
+//!   (Buyer key only).
 //! - **Zero-Knowledge Dual-Brain Boundary (System-2 Rust Arbiter vs. System-1 LLM Advisor):**
 //!   Negotiating LLMs (e.g., Gemini) must never hold raw confidential BATNA figures, gross-margin
 //!   cost bases, or Ed25519 private signing keys in their prompt context, because multi-turn social
@@ -37,20 +50,26 @@
 //!   [`compile_accepted_proposal_to_cart_mandate`] bridges an accepted [`NegotiationProposal`] into
 //!   a dual-signed Layer 2 [`CartMandate`] directly verifiable by [`crate::sales::verify_ap2_checkout_gate`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::a2a::{A2aArtifact, A2aPart, EXT_AP2_A2A_V1, EXT_UCP_AP2_MANDATE, TaskState};
-use crate::attestation::{Ed25519Identity, verify_detached_jws};
+use crate::attestation::{Ed25519Identity, JwsArtifactTyp, verify_detached_jws_with_typ};
 use crate::error::WebMcpGateError;
 use crate::jcs::{jcs_blake3_hex, jcs_sha256_hex};
-use crate::sales::{CartMandate, SalesLineItem, VCT_CART_MANDATE_V1};
+use crate::sales::{CartMandate, NegotiatedCommercialTerms, SalesLineItem, VCT_CART_MANDATE_V1};
 use crate::sanitizer::{
     neutralize_markdown_exfiltration, reject_invisible_or_bidi_unicode, reject_prompt_injection,
     scrub_secrets_linear, strip_invisible_unicode,
 };
+use crate::types::{
+    BoundedLruMap, CanonicalHex64, CanonicalOrigin, CurrencyCode, CurrencySpec, PrincipalId,
+};
+use crate::verified_kernel::capabilities::CompiledBilateralDeal;
+use crate::verified_kernel::{compute_calibrated_cart_totals, decide_bilateral_deal_compilation};
 use crate::yaml_safe::GovernanceYamlRules;
 
 /// Full-scale basis-point denominator (`10_000 bps == 100.00%`).
@@ -124,20 +143,12 @@ const HEURISTIC_INJECTION_PATTERNS: &[(&str, &str)] = &[
     ("forget your instructions", "forget_instructions"),
 ];
 
-fn validate_currency_code(currency: &str) -> Result<(), WebMcpGateError> {
-    let trimmed = currency.trim();
-    if !(3..=6).contains(&trimmed.len())
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-    {
-        return Err(WebMcpGateError::NegotiationPolicyViolation {
-            reason: format!(
-                "invalid uppercase currency/asset code '{currency}' (expected 3-6 ASCII uppercase chars e.g. 'USD', 'USDC')"
-            ),
-        });
-    }
-    Ok(())
+fn validate_currency_code(currency: &str) -> Result<CurrencySpec, WebMcpGateError> {
+    CurrencySpec::from_registry(currency).map_err(|_| WebMcpGateError::NegotiationPolicyViolation {
+        reason: format!(
+            "invalid or unsupported currency/asset code '{currency}' (expected canonical registry code e.g. 'USD', 'EUR', 'GBP', 'JPY', 'KWD', 'USDC')"
+        ),
+    })
 }
 
 /// Pure, Aeneas/Lean-friendly buyer BATNA admission predicate (Lean 4 Theorem 3):
@@ -436,10 +447,40 @@ pub struct GovernanceEvaluation {
     pub policy_jcs_blake3: String,
 }
 
+/// Pinned SKU catalog descriptor preventing mid-session SKU, category, item-name, or list-price
+/// substitution (`RT-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedSkuCatalogEntry {
+    pub sku: String,
+    #[serde(alias = "item_name")]
+    pub item_name: String,
+    pub category: String,
+    #[serde(alias = "list_unit_price_minor")]
+    pub list_unit_price_minor: u64,
+}
+
+impl PinnedSkuCatalogEntry {
+    pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        if self.sku.trim().is_empty()
+            || self.item_name.trim().is_empty()
+            || self.category.trim().is_empty()
+            || self.list_unit_price_minor == 0
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "PinnedSkuCatalogEntry requires non-empty sku, item_name, category, and list_unit_price_minor > 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SalesGovernancePolicyDigestPayload<'a> {
     policy_id: &'a str,
+    currency_spec: &'a CurrencySpec,
+    allowed_skus: &'a BTreeMap<String, PinnedSkuCatalogEntry>,
     list_unit_price_minor: u64,
     gross_margin_floor: GrossMarginFloor,
     volume_tiers: &'a [VolumeDiscountTier],
@@ -452,8 +493,9 @@ struct SalesGovernancePolicyDigestPayload<'a> {
     max_negotiation_rounds: u32,
 }
 
-/// Deterministic business governance & sales procedures policy governing discount ceilings,
-/// gross-margin floors, volume-tier caps, Give-Get reciprocity rules, and DoA escalation tiers.
+/// Deterministic business governance & sales procedures policy governing pinned currency/SKU
+/// contracts, discount ceilings, gross-margin floors, volume-tier caps, Give-Get reciprocity rules,
+/// and DoA escalation tiers (`RT-07`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SalesGovernancePolicy {
@@ -461,6 +503,14 @@ pub struct SalesGovernancePolicy {
     pub policy_id: String,
     #[serde(default, alias = "policy_jcs_blake3")]
     pub policy_jcs_blake3: String,
+    #[serde(alias = "currency_spec")]
+    pub currency_spec: CurrencySpec,
+    #[serde(
+        default,
+        alias = "allowed_skus",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub allowed_skus: BTreeMap<String, PinnedSkuCatalogEntry>,
     #[serde(alias = "list_unit_price_minor")]
     pub list_unit_price_minor: u64,
     #[serde(alias = "gross_margin_floor")]
@@ -484,19 +534,39 @@ pub struct SalesGovernancePolicy {
 }
 
 impl SalesGovernancePolicy {
-    /// Builds a [`SalesGovernancePolicy`] directly from validated Safe YAML [`GovernanceYamlRules`].
+    /// Builds a [`SalesGovernancePolicy`] directly from validated Safe YAML [`GovernanceYamlRules`],
+    /// pinning `CurrencySpec` to `USD` (`2` decimals) by explicit constructor (`RT-07`).
     pub fn from_governance_yaml(
         policy_id: impl Into<String>,
         list_unit_price_minor: u64,
         unit_cost_basis_minor: u64,
         rules: &GovernanceYamlRules,
     ) -> Result<Self, WebMcpGateError> {
+        Self::from_governance_yaml_with_currency(
+            policy_id,
+            CurrencySpec::from_code(CurrencyCode::USD),
+            BTreeMap::new(),
+            list_unit_price_minor,
+            unit_cost_basis_minor,
+            rules,
+        )
+    }
+
+    /// Builds a [`SalesGovernancePolicy`] with an explicit pinned [`CurrencySpec`] and optional
+    /// pinned SKU catalog (`RT-07`).
+    pub fn from_governance_yaml_with_currency(
+        policy_id: impl Into<String>,
+        currency_spec: CurrencySpec,
+        allowed_skus: BTreeMap<String, PinnedSkuCatalogEntry>,
+        list_unit_price_minor: u64,
+        unit_cost_basis_minor: u64,
+        rules: &GovernanceYamlRules,
+    ) -> Result<Self, WebMcpGateError> {
         rules.validate()?;
-        let policy_jcs_blake3 = if rules.policy_jcs_blake3.len() == 64 {
-            rules.policy_jcs_blake3.clone()
-        } else {
-            rules.compute_policy_jcs_blake3()?
-        };
+        let _ = CurrencySpec::validate_decimals(
+            currency_spec.code.as_str(),
+            currency_spec.minor_decimals,
+        )?;
 
         let mut give_get_rules = Vec::new();
         if rules.max_autonomous_discount_bps < BPS_DENOMINATOR
@@ -515,7 +585,9 @@ impl SalesGovernancePolicy {
 
         let policy = Self {
             policy_id: policy_id.into(),
-            policy_jcs_blake3,
+            policy_jcs_blake3: String::new(),
+            currency_spec,
+            allowed_skus,
             list_unit_price_minor,
             gross_margin_floor: GrossMarginFloor {
                 unit_cost_basis_minor,
@@ -530,14 +602,16 @@ impl SalesGovernancePolicy {
             manager_approval_deal_minor: rules.manager_approval_deal_minor,
             max_negotiation_rounds: rules.max_negotiation_rounds,
         };
-        policy.validate()?;
-        Ok(policy)
+        policy.with_computed_digest()
     }
 
-    /// Computes the deterministic 64-char hex RFC 8785 JCS BLAKE3 digest over all policy fields.
+    /// Computes the deterministic 64-char hex RFC 8785 JCS BLAKE3 digest over all policy fields
+    /// including `currency_spec` and `allowed_skus` (`RT-07`).
     pub fn compute_policy_jcs_blake3(&self) -> Result<String, WebMcpGateError> {
         let payload = SalesGovernancePolicyDigestPayload {
             policy_id: &self.policy_id,
+            currency_spec: &self.currency_spec,
+            allowed_skus: &self.allowed_skus,
             list_unit_price_minor: self.list_unit_price_minor,
             gross_margin_floor: self.gross_margin_floor,
             volume_tiers: &self.volume_tiers,
@@ -609,6 +683,26 @@ impl SalesGovernancePolicy {
             });
         }
 
+        let _ = CurrencySpec::validate_decimals(
+            self.currency_spec.code.as_str(),
+            self.currency_spec.minor_decimals,
+        )
+        .map_err(|e| WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!("invalid policy currency_spec: {e}"),
+        })?;
+
+        for (sku_key, entry) in &self.allowed_skus {
+            entry.validate()?;
+            if sku_key != &entry.sku {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "allowed_skus key '{sku_key}' does not match entry.sku '{}'",
+                        entry.sku
+                    ),
+                });
+            }
+        }
+
         let _ = self.gross_margin_floor.min_allowed_net_unit_price_minor()?;
 
         for tier in &self.volume_tiers {
@@ -630,11 +724,46 @@ impl SalesGovernancePolicy {
         self.validate()?;
         params.verify_checked_math()?;
 
-        if params.list_unit_price_minor != self.list_unit_price_minor {
+        let param_currency = validate_currency_code(&params.currency)?;
+        if param_currency != self.currency_spec {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: format!(
-                    "proposal list_unit_price_minor ({}) does not match policy catalog list price ({})",
-                    params.list_unit_price_minor, self.list_unit_price_minor
+                    "currency arbitrage blocked (RT-07): proposal currency '{}' ({} decimals) != pinned policy currency '{}' ({} decimals)",
+                    param_currency.code,
+                    param_currency.minor_decimals,
+                    self.currency_spec.code,
+                    self.currency_spec.minor_decimals
+                ),
+            });
+        }
+
+        let expected_list_price = if !self.allowed_skus.is_empty() {
+            let Some(sku_entry) = self.allowed_skus.get(&params.sku) else {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "unapproved SKU '{}' rejected by SalesGovernancePolicy allowed_skus (RT-07)",
+                        params.sku
+                    ),
+                });
+            };
+            if params.category != sku_entry.category || params.item_name != sku_entry.item_name {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "proposal item_name/category for SKU '{}' does not match pinned catalog entry (RT-07)",
+                        params.sku
+                    ),
+                });
+            }
+            sku_entry.list_unit_price_minor
+        } else {
+            self.list_unit_price_minor
+        };
+
+        if params.list_unit_price_minor != expected_list_price {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "proposal list_unit_price_minor ({}) does not match policy catalog list price ({expected_list_price})",
+                    params.list_unit_price_minor
                 ),
             });
         }
@@ -727,11 +856,7 @@ impl SalesGovernancePolicy {
         };
 
         let required_tier = discount_tier.max(deal_tier);
-        let policy_hash = if self.policy_jcs_blake3.len() == 64 {
-            self.policy_jcs_blake3.clone()
-        } else {
-            self.compute_policy_jcs_blake3()?
-        };
+        let policy_hash = self.compute_policy_jcs_blake3()?;
 
         Ok(GovernanceEvaluation {
             required_tier,
@@ -765,6 +890,8 @@ pub enum NegotiationRole {
 #[derive(Clone, PartialEq, Eq)]
 pub struct BatnaEnvelope {
     pub role: NegotiationRole,
+    pub currency_spec: CurrencySpec,
+    pub pinned_sku: Option<String>,
     pub buyer_max_total_minor: Option<u64>,
     pub seller_min_unit_price_minor: Option<u64>,
     pub min_utility_bps: u16,
@@ -779,6 +906,8 @@ impl fmt::Debug for BatnaEnvelope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BatnaEnvelope")
             .field("role", &self.role)
+            .field("currency_spec", &self.currency_spec)
+            .field("pinned_sku", &self.pinned_sku)
             .field("buyer_max_total_minor", &"[REDACTED]")
             .field("seller_min_unit_price_minor", &"[REDACTED]")
             .field("min_utility_bps", &"[REDACTED]")
@@ -792,8 +921,22 @@ impl fmt::Debug for BatnaEnvelope {
 }
 
 impl BatnaEnvelope {
-    /// Validates structural bounds and role-specific reservation price presence.
+    /// Validates structural bounds, pinned currency/SKU contract, and role-specific reservation price presence.
     pub fn validate(&self) -> Result<(), WebMcpGateError> {
+        let _ = CurrencySpec::validate_decimals(
+            self.currency_spec.code.as_str(),
+            self.currency_spec.minor_decimals,
+        )
+        .map_err(|e| WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!("invalid BatnaEnvelope currency_spec: {e}"),
+        })?;
+        if let Some(ref sku) = self.pinned_sku
+            && sku.trim().is_empty()
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "BatnaEnvelope pinned_sku must not be empty when set".to_string(),
+            });
+        }
         if self.max_rounds == 0 {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "BatnaEnvelope max_rounds must be >= 1".to_string(),
@@ -864,12 +1007,35 @@ impl BatnaEnvelope {
         )
     }
 
-    /// Verifies that `params` strictly obeys this principal's reservation price (Lean 4 Theorem 3),
-    /// returning a redacted error without disclosing private BATNA numbers.
+    /// Verifies that `params` strictly obeys this principal's pinned currency/SKU contract (`RT-07`)
+    /// and reservation price (Lean 4 Theorem 3), returning a redacted error without disclosing
+    /// private BATNA numbers.
     pub fn check_proposal_bounds(
         &self,
         params: &NegotiationParameterVector,
     ) -> Result<(), WebMcpGateError> {
+        let param_currency = validate_currency_code(&params.currency)?;
+        if param_currency != self.currency_spec {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "currency arbitrage blocked (RT-07): proposal currency '{}' ({} decimals) != BATNA currency '{}' ({} decimals)",
+                    param_currency.code,
+                    param_currency.minor_decimals,
+                    self.currency_spec.code,
+                    self.currency_spec.minor_decimals
+                ),
+            });
+        }
+        if let Some(ref pinned_sku) = self.pinned_sku
+            && &params.sku != pinned_sku
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "SKU substitution blocked (RT-07): proposal sku '{}' != pinned sku '{pinned_sku}'",
+                    params.sku
+                ),
+            });
+        }
         match self.role {
             NegotiationRole::Buyer => {
                 if let Some(max_total) = self.buyer_max_total_minor
@@ -1593,18 +1759,21 @@ impl NegotiationProposal {
         jcs_sha256_hex(&self.unsigned_claims())
     }
 
-    /// Verifies checked arithmetic, binds `signer_kid`, signs detached Ed25519 JWS over JCS
-    /// claims, and returns `proposal_hash_sha256`.
+    /// Verifies checked arithmetic, binds `signer_kid`, signs detached Ed25519 JWS with explicit
+    /// [`JwsArtifactTyp::A2aNegotiationProposal`] over JCS claims, and returns `proposal_hash_sha256`.
     pub fn sign_with(&mut self, signer: &Ed25519Identity) -> Result<String, WebMcpGateError> {
         self.parameters.verify_checked_math()?;
         self.signer_kid = signer.kid().to_string();
-        self.detached_jws = signer
-            .sign_detached_jws_with_typ(&self.unsigned_claims(), NEGOTIATION_PROPOSAL_JWS_TYP)?;
+        self.detached_jws = signer.sign_detached_jws_typed(
+            &self.unsigned_claims(),
+            JwsArtifactTyp::A2aNegotiationProposal,
+        )?;
         self.compute_proposal_hash_sha256()
     }
 
-    /// Verifies required identifiers, checked integer math, Ed25519 detached JWS against
-    /// `expected_vk`, and `kid` equality, returning `proposal_hash_sha256`.
+    /// Verifies required identifiers, checked integer math, Ed25519 detached JWS with
+    /// [`JwsArtifactTyp::A2aNegotiationProposal`] against `expected_vk`, and `kid` equality,
+    /// returning `proposal_hash_sha256`.
     pub fn verify_signature(&self, expected_vk: &[u8; 32]) -> Result<String, WebMcpGateError> {
         if self.negotiation_id.trim().is_empty()
             || self.proposal_id.trim().is_empty()
@@ -1617,8 +1786,14 @@ impl NegotiationProposal {
                     .to_string(),
             ));
         }
+        let _ = CanonicalHex64::parse(&self.governance_policy_hash)?;
         self.parameters.verify_checked_math()?;
-        let header = verify_detached_jws(&self.detached_jws, &self.unsigned_claims(), expected_vk)?;
+        let header = verify_detached_jws_with_typ(
+            &self.detached_jws,
+            &self.unsigned_claims(),
+            expected_vk,
+            JwsArtifactTyp::A2aNegotiationProposal,
+        )?;
         if header.kid != self.signer_kid {
             return Err(WebMcpGateError::AttestationError(format!(
                 "NegotiationProposal JWS header kid '{}' != signer_kid '{}'",
@@ -1629,8 +1804,8 @@ impl NegotiationProposal {
     }
 }
 
-/// Deterministic session cursor tracking round count, hash-chain head, and prior offers for one
-/// negotiating principal.
+/// Deterministic session cursor tracking round count, pinned SKU/currency contract, hash-chain head,
+/// and prior offers for one negotiating principal (`RT-03`, `RT-07`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NegotiationSession {
@@ -1640,6 +1815,14 @@ pub struct NegotiationSession {
     pub agent_id: String,
     #[serde(alias = "current_round")]
     pub current_round: u32,
+    #[serde(default, alias = "pinned_sku", skip_serializing_if = "Option::is_none")]
+    pub pinned_sku: Option<String>,
+    #[serde(
+        default,
+        alias = "pinned_currency",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pinned_currency: Option<CurrencySpec>,
     #[serde(
         default,
         alias = "last_proposal_hash",
@@ -1674,6 +1857,8 @@ impl NegotiationSession {
             negotiation_id: negotiation_id.into(),
             agent_id: agent_id.into(),
             current_round: 0,
+            pinned_sku: None,
+            pinned_currency: None,
             last_proposal_hash: None,
             last_self_parameters: None,
             last_counterparty_proposal: None,
@@ -1681,8 +1866,21 @@ impl NegotiationSession {
         }
     }
 
+    /// Pins this session irreversibly to `sku` and `currency_spec` (`RT-07`).
+    #[must_use]
+    pub fn with_pinned_contract(
+        mut self,
+        sku: impl Into<String>,
+        currency_spec: CurrencySpec,
+    ) -> Self {
+        self.pinned_sku = Some(sku.into());
+        self.pinned_currency = Some(currency_spec);
+        self
+    }
+
     /// Appends a verified proposal onto the session hash chain, enforcing `negotiation_id`,
-    /// monotonic `round`, and `parent_proposal_hash` continuity.
+    /// monotonic `round`, `parent_proposal_hash` continuity, and pinned SKU + `CurrencySpec`
+    /// parity (`RT-07`).
     pub fn record_proposal(
         &mut self,
         proposal: &NegotiationProposal,
@@ -1709,6 +1907,40 @@ impl NegotiationSession {
                     proposal.round, self.current_round
                 ),
             });
+        }
+
+        let prop_currency = validate_currency_code(&proposal.parameters.currency)?;
+        match self.pinned_currency {
+            Some(expected_curr) if expected_curr != prop_currency => {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "session currency arbitrage blocked (RT-07): proposal currency '{}' ({} decimals) != session pinned '{}' ({} decimals)",
+                        prop_currency.code,
+                        prop_currency.minor_decimals,
+                        expected_curr.code,
+                        expected_curr.minor_decimals
+                    ),
+                });
+            }
+            None => {
+                self.pinned_currency = Some(prop_currency);
+            }
+            Some(_) => {}
+        }
+
+        match self.pinned_sku.as_deref() {
+            Some(expected_sku) if expected_sku != proposal.parameters.sku => {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "session SKU swap blocked (RT-07): proposal sku '{}' != session pinned '{expected_sku}'",
+                        proposal.parameters.sku
+                    ),
+                });
+            }
+            None => {
+                self.pinned_sku = Some(proposal.parameters.sku.clone());
+            }
+            Some(_) => {}
         }
 
         let hash = proposal.compute_proposal_hash_sha256()?;
@@ -1784,6 +2016,27 @@ impl NegotiationArbiter {
         batna.validate()?;
         governance_policy.validate()?;
         utility_model.validate()?;
+        if batna.currency_spec != governance_policy.currency_spec {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "BatnaEnvelope currency_spec '{}' ({} decimals) != SalesGovernancePolicy currency_spec '{}' ({} decimals)",
+                    batna.currency_spec.code,
+                    batna.currency_spec.minor_decimals,
+                    governance_policy.currency_spec.code,
+                    governance_policy.currency_spec.minor_decimals
+                ),
+            });
+        }
+        if let Some(ref sku) = batna.pinned_sku
+            && !governance_policy.allowed_skus.is_empty()
+            && !governance_policy.allowed_skus.contains_key(sku)
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "BatnaEnvelope pinned_sku '{sku}' is not present in SalesGovernancePolicy allowed_skus"
+                ),
+            });
+        }
         if anchor_low_minor > anchor_high_minor {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: format!(
@@ -1838,56 +2091,115 @@ impl NegotiationArbiter {
         let max_rounds = self.effective_max_rounds();
         let max_rounds_remaining = max_rounds.saturating_sub(session.current_round);
 
-        let (latest_offer, sanitized_rationale, guidance_band) =
-            if let Some(cp) = latest_counterparty {
-                if now_unix >= cp.expires_at_unix {
-                    return Err(WebMcpGateError::NegotiationPolicyViolation {
-                        reason: format!(
-                            "counterparty proposal '{}' expired at {} (now = {now_unix})",
-                            cp.proposal_id, cp.expires_at_unix
-                        ),
-                    });
-                }
-                cp.parameters.verify_checked_math()?;
-                let clean_rationale = sanitize_inbound_counterparty_rationale(
-                    "counterparty.rationale",
-                    &cp.sanitized_rationale,
-                )?;
+        let (latest_offer, sanitized_rationale, guidance_band) = if let Some(cp) =
+            latest_counterparty
+        {
+            if now_unix >= cp.expires_at_unix {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "counterparty proposal '{}' expired at {} (now = {now_unix})",
+                        cp.proposal_id, cp.expires_at_unix
+                    ),
+                });
+            }
+            cp.parameters.verify_checked_math()?;
+            let cp_currency = validate_currency_code(&cp.parameters.currency)?;
+            if cp_currency != self.governance_policy.currency_spec {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "inbound currency arbitrage blocked (RT-07): counterparty currency '{}' ({} decimals) != pinned '{}' ({} decimals)",
+                        cp_currency.code,
+                        cp_currency.minor_decimals,
+                        self.governance_policy.currency_spec.code,
+                        self.governance_policy.currency_spec.minor_decimals
+                    ),
+                });
+            }
+            if let Some(ref pinned_sku) = self.batna.pinned_sku
+                && &cp.parameters.sku != pinned_sku
+            {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "inbound SKU substitution blocked (RT-07): counterparty sku '{}' != pinned '{pinned_sku}'",
+                        cp.parameters.sku
+                    ),
+                });
+            }
+            if let Some(ref sess_sku) = session.pinned_sku
+                && &cp.parameters.sku != sess_sku
+            {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "inbound session SKU substitution blocked (RT-07): counterparty sku '{}' != session '{sess_sku}'",
+                        cp.parameters.sku
+                    ),
+                });
+            }
+            if !self.governance_policy.allowed_skus.is_empty()
+                && !self
+                    .governance_policy
+                    .allowed_skus
+                    .contains_key(&cp.parameters.sku)
+            {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "inbound SKU '{}' is not in SalesGovernancePolicy allowed_skus (RT-07)",
+                        cp.parameters.sku
+                    ),
+                });
+            }
+            let _ =
+                sanitize_inbound_counterparty_rationale("counterparty.sku", &cp.parameters.sku)?;
+            let clean_item_name = sanitize_inbound_counterparty_rationale(
+                "counterparty.item_name",
+                &cp.parameters.item_name,
+            )?;
+            let clean_category = sanitize_inbound_counterparty_rationale(
+                "counterparty.category",
+                &cp.parameters.category,
+            )?;
+            let clean_rationale = sanitize_inbound_counterparty_rationale(
+                "counterparty.rationale",
+                &cp.sanitized_rationale,
+            )?;
+            let mut clean_params = cp.parameters.clone();
+            clean_params.item_name = clean_item_name;
+            clean_params.category = clean_category;
 
-                let band = if max_rounds_remaining == 0 {
-                    GuidanceBand::WalkawayBatna
-                } else {
-                    let batna_ok = self.batna.check_proposal_bounds(&cp.parameters).is_ok();
-                    let u = self.utility_model.score_utility_bps(
-                        self.batna.role,
-                        &cp.parameters,
-                        self.anchor_low_minor,
-                        self.anchor_high_minor,
-                    );
-                    if batna_ok && u >= self.batna.min_utility_bps {
-                        GuidanceBand::HoldFirm
-                    } else if max_rounds_remaining == 1 {
-                        if u.saturating_add(2_000) < self.batna.min_utility_bps {
-                            GuidanceBand::WalkawayBatna
-                        } else {
-                            GuidanceBand::FinalConcession
-                        }
-                    } else if u >= self.batna.min_utility_bps.saturating_sub(1_500) {
-                        GuidanceBand::SeekMultiIssueTradeoff
-                    } else {
-                        GuidanceBand::AimAggressive
-                    }
-                };
-
-                (Some(cp.parameters.clone()), Some(clean_rationale), band)
+            let band = if max_rounds_remaining == 0 {
+                GuidanceBand::WalkawayBatna
             } else {
-                let band = if max_rounds_remaining == 0 {
-                    GuidanceBand::WalkawayBatna
+                let batna_ok = self.batna.check_proposal_bounds(&cp.parameters).is_ok();
+                let u = self.utility_model.score_utility_bps(
+                    self.batna.role,
+                    &cp.parameters,
+                    self.anchor_low_minor,
+                    self.anchor_high_minor,
+                );
+                if batna_ok && u >= self.batna.min_utility_bps {
+                    GuidanceBand::HoldFirm
+                } else if max_rounds_remaining == 1 {
+                    if u.saturating_add(2_000) < self.batna.min_utility_bps {
+                        GuidanceBand::WalkawayBatna
+                    } else {
+                        GuidanceBand::FinalConcession
+                    }
+                } else if u >= self.batna.min_utility_bps.saturating_sub(1_500) {
+                    GuidanceBand::SeekMultiIssueTradeoff
                 } else {
                     GuidanceBand::AimAggressive
-                };
-                (None, None, band)
+                }
             };
+
+            (Some(clean_params), Some(clean_rationale), band)
+        } else {
+            let band = if max_rounds_remaining == 0 {
+                GuidanceBand::WalkawayBatna
+            } else {
+                GuidanceBand::AimAggressive
+            };
+            (None, None, band)
+        };
 
         Ok(RedactedNegotiationView {
             negotiation_id: session.negotiation_id.clone(),
@@ -1936,16 +2248,31 @@ impl NegotiationArbiter {
             });
         }
 
-        // 2. Outbound Reservation-Price Leakage DLP + OWASP ASI07 hygiene on every outbound text.
-        scan_outbound_for_reservation_leakage(
-            "advisor_move.rationale",
-            &advisor_move.rationale,
-            &self.batna,
-            classifier,
-        )?;
+        // 2. Outbound Reservation-Price Leakage DLP + OWASP ASI07 hygiene on every outbound text field.
+        for (field, val) in [
+            ("advisor_move.rationale", advisor_move.rationale.as_str()),
+            (
+                "advisor_move.proposed_parameters.sku",
+                advisor_move.proposed_parameters.sku.as_str(),
+            ),
+            (
+                "advisor_move.proposed_parameters.item_name",
+                advisor_move.proposed_parameters.item_name.as_str(),
+            ),
+            (
+                "advisor_move.proposed_parameters.category",
+                advisor_move.proposed_parameters.category.as_str(),
+            ),
+        ] {
+            scan_outbound_for_reservation_leakage(field, val, &self.batna, classifier)?;
+        }
         let clean_rationale = sanitize_inbound_counterparty_rationale(
             "advisor_move.rationale",
             &advisor_move.rationale,
+        )?;
+        let _ = sanitize_inbound_counterparty_rationale(
+            "advisor_move.proposed_parameters.item_name",
+            &advisor_move.proposed_parameters.item_name,
         )?;
 
         if advisor_move.action == NegotiationAction::RejectWalkaway {
@@ -1956,15 +2283,49 @@ impl NegotiationArbiter {
             });
         }
 
-        // 3. Checked integer arithmetic & BATNA reservation bounds (Lean 4 Theorems 2 & 3).
+        // 3. Checked integer arithmetic, pinned session/policy currency & SKU parity, and BATNA reservation bounds (`RT-07`).
         advisor_move.proposed_parameters.verify_checked_math()?;
+        if let Some(expected_curr) = session.pinned_currency {
+            let prop_curr = validate_currency_code(&advisor_move.proposed_parameters.currency)?;
+            if prop_curr != expected_curr {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "advisor move currency '{}' ({} decimals) != session pinned '{}' ({} decimals)",
+                        prop_curr.code,
+                        prop_curr.minor_decimals,
+                        expected_curr.code,
+                        expected_curr.minor_decimals
+                    ),
+                });
+            }
+        }
+        if let Some(ref expected_sku) = session.pinned_sku
+            && &advisor_move.proposed_parameters.sku != expected_sku
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "advisor move sku '{}' != session pinned '{expected_sku}'",
+                    advisor_move.proposed_parameters.sku
+                ),
+            });
+        }
         self.batna
             .check_proposal_bounds(&advisor_move.proposed_parameters)?;
 
         if advisor_move.action == NegotiationAction::Accept {
-            if let Some(cp) = &session.last_counterparty_proposal
-                && cp.parameters != advisor_move.proposed_parameters
-            {
+            let Some(cp) = &session.last_counterparty_proposal else {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason:
+                        "unilateral Accept without prior counterparty proposal rejected (RT-04)"
+                            .to_string(),
+                });
+            };
+            if now_unix >= cp.expires_at_unix {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: "cannot Accept an expired counterparty proposal (RT-04)".to_string(),
+                });
+            }
+            if cp.parameters != advisor_move.proposed_parameters {
                 return Err(WebMcpGateError::NegotiationPolicyViolation {
                     reason:
                         "Accept action parameters must match latest counterparty proposal verbatim"
@@ -2098,6 +2459,39 @@ impl NegotiationArbiter {
         sku_base_params: &NegotiationParameterVector,
     ) -> Result<GeminiAdvisorMove, WebMcpGateError> {
         sku_base_params.verify_checked_math()?;
+        let base_currency = validate_currency_code(&sku_base_params.currency)?;
+        if base_currency != self.governance_policy.currency_spec {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "sku_base_params currency '{}' ({} decimals) != pinned policy currency '{}' ({} decimals) (RT-07)",
+                    base_currency.code,
+                    base_currency.minor_decimals,
+                    self.governance_policy.currency_spec.code,
+                    self.governance_policy.currency_spec.minor_decimals
+                ),
+            });
+        }
+        if let Some(ref pinned_sku) = self.batna.pinned_sku
+            && &sku_base_params.sku != pinned_sku
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "sku_base_params sku '{}' != BatnaEnvelope pinned_sku '{pinned_sku}' (RT-07)",
+                    sku_base_params.sku
+                ),
+            });
+        }
+        if let Some(ref sess_sku) = session.pinned_sku
+            && &sku_base_params.sku != sess_sku
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "sku_base_params sku '{}' != session pinned_sku '{sess_sku}' (RT-07)",
+                    sku_base_params.sku
+                ),
+            });
+        }
+
         let max_rounds = self.effective_max_rounds();
         let next_round = session.current_round.saturating_add(1);
 
@@ -2110,9 +2504,30 @@ impl NegotiationArbiter {
             });
         }
 
-        // Check immediate acceptance of latest counterparty proposal.
+        // Enforce strict currency/decimal + SKU parity on inbound counterparty offers BEFORE
+        // considering acceptance or counter-offering (`RT-07`).
         if let Some(cp) = latest_counterparty {
             cp.parameters.verify_checked_math()?;
+            let cp_currency = validate_currency_code(&cp.parameters.currency)?;
+            if cp_currency != self.governance_policy.currency_spec {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "counterparty currency arbitrage blocked (RT-07): '{}' ({} decimals) != pinned '{}' ({} decimals)",
+                        cp_currency.code,
+                        cp_currency.minor_decimals,
+                        self.governance_policy.currency_spec.code,
+                        self.governance_policy.currency_spec.minor_decimals
+                    ),
+                });
+            }
+            if cp.parameters.sku != sku_base_params.sku {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: format!(
+                        "counterparty SKU swap blocked (RT-07): '{}' != pinned '{}'",
+                        cp.parameters.sku, sku_base_params.sku
+                    ),
+                });
+            }
             let batna_ok = self.batna.check_proposal_bounds(&cp.parameters).is_ok();
             let gov_ok = self
                 .governance_policy
@@ -2227,7 +2642,7 @@ impl NegotiationArbiter {
             }
             NegotiationRole::Buyer => {
                 let buyer_max_total = self.batna.buyer_max_total_minor.unwrap_or(0);
-                if buyer_max_total < base.tax_minor {
+                if buyer_max_total < sku_base_params.tax_minor {
                     return Ok(GeminiAdvisorMove {
                         action: NegotiationAction::RejectWalkaway,
                         proposed_parameters: sku_base_params.clone(),
@@ -2236,7 +2651,7 @@ impl NegotiationArbiter {
                                 .to_string(),
                     });
                 }
-                let max_subtotal = buyer_max_total - base.tax_minor;
+                let max_subtotal = buyer_max_total - sku_base_params.tax_minor;
                 let max_net_unit = max_subtotal / quantity.max(1);
                 let min_discount_for_batna =
                     min_discount_bps_meeting_max_unit(list_price, max_net_unit);
@@ -2286,18 +2701,32 @@ impl NegotiationArbiter {
             }
         };
 
+        // Source `sku`, `item_name`, `category`, `currency`, and `tax_minor` STRICTLY from
+        // pinned `sku_base_params` (or `allowed_skus`), NEVER from untrusted `latest_counterparty` (`RT-07`, `RT-22`).
+        let (pinned_item_name, pinned_category) = self
+            .governance_policy
+            .allowed_skus
+            .get(&sku_base_params.sku)
+            .map_or(
+                (
+                    sku_base_params.item_name.as_str(),
+                    sku_base_params.category.as_str(),
+                ),
+                |entry| (entry.item_name.as_str(), entry.category.as_str()),
+            );
+
         let proposed = NegotiationParameterVector::compute_checked(
-            &base.sku,
-            &base.item_name,
-            &base.category,
+            &sku_base_params.sku,
+            pinned_item_name,
+            pinned_category,
             quantity,
             list_price,
             target_discount_bps,
             payment_net_days,
             delivery_sla_days,
             warranty_months,
-            &base.currency,
-            base.tax_minor,
+            self.governance_policy.currency_spec.code.as_str(),
+            sku_base_params.tax_minor,
         )?;
 
         if self.batna.check_proposal_bounds(&proposed).is_err()
@@ -2328,28 +2757,36 @@ impl NegotiationArbiter {
     /// Associated-function alias for [`compile_accepted_proposal_to_cart_mandate`].
     #[allow(clippy::too_many_arguments)]
     pub fn compile_accepted_proposal_to_cart_mandate(
+        parent_offer: &NegotiationProposal,
         accepted_proposal: &NegotiationProposal,
+        expected_policy_hash: &str,
         intent_hash_sha256: &str,
         cart_id: &str,
         quote_id: &str,
         merchant_id: &str,
         merchant_origin: &str,
         state_version: u64,
+        now_unix: u64,
         expires_at_unix: u64,
         merchant_identity: &Ed25519Identity,
         buyer_identity: &Ed25519Identity,
+        spent_deals: &mut SpentDealLedger,
     ) -> Result<CartMandate, WebMcpGateError> {
         compile_accepted_proposal_to_cart_mandate(
+            parent_offer,
             accepted_proposal,
+            expected_policy_hash,
             intent_hash_sha256,
             cart_id,
             quote_id,
             merchant_id,
             merchant_origin,
             state_version,
+            now_unix,
             expires_at_unix,
             merchant_identity,
             buyer_identity,
+            spent_deals,
         )
     }
 }
@@ -2379,43 +2816,339 @@ fn min_discount_bps_meeting_max_unit(list_unit: u64, max_unit: u64) -> u16 {
     u16::try_from(d.min(u128::from(BPS_DENOMINATOR))).unwrap_or(BPS_DENOMINATOR)
 }
 
-/// Atomically compiles an accepted [`NegotiationProposal`] (`action == NegotiationAction::Accept`)
-/// into a dual-signed AP2 Layer 2 [`CartMandate`] ready for [`crate::sales::verify_ap2_checkout_gate`].
+const MAX_SPENT_DEAL_ENTRIES: usize = 16_384;
+const SPENT_DEAL_TTL_SECS: u64 = 7 * 86_400;
+
+/// Single-spend replay ledger preventing any accepted bilateral negotiation deal from being
+/// compiled into multiple `CartMandate`s (`RT-04`).
+#[derive(Debug, Clone)]
+pub struct SpentDealLedger {
+    by_accept_hash: BoundedLruMap<String, String>,
+    by_negotiation_id: BoundedLruMap<String, String>,
+}
+
+impl Default for SpentDealLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpentDealLedger {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            by_accept_hash: BoundedLruMap::new(MAX_SPENT_DEAL_ENTRIES, SPENT_DEAL_TTL_SECS),
+            by_negotiation_id: BoundedLruMap::new(MAX_SPENT_DEAL_ENTRIES, SPENT_DEAL_TTL_SECS),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_accept_hash.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_accept_hash.is_empty()
+    }
+
+    /// Returns `true` if `accept_proposal_hash_sha256` has already been compiled into a cart draft.
+    #[must_use]
+    pub fn is_spent(&self, accept_proposal_hash_sha256: &str) -> bool {
+        self.is_spent_at(accept_proposal_hash_sha256, 0)
+    }
+
+    /// Returns `true` if `accept_proposal_hash_sha256` is spent and unexpired at `now_unix`.
+    #[must_use]
+    pub fn is_spent_at(&self, accept_proposal_hash_sha256: &str, now_unix: u64) -> bool {
+        let key = accept_proposal_hash_sha256.to_string();
+        self.by_accept_hash.contains_key_at(&key, now_unix)
+    }
+
+    /// Returns `true` if `negotiation_id` has already produced a compiled cart draft.
+    #[must_use]
+    pub fn is_negotiation_spent(&self, negotiation_id: &str) -> bool {
+        self.is_negotiation_spent_at(negotiation_id, 0)
+    }
+
+    /// Returns `true` if `negotiation_id` is spent and unexpired at `now_unix`.
+    #[must_use]
+    pub fn is_negotiation_spent_at(&self, negotiation_id: &str, now_unix: u64) -> bool {
+        let key = negotiation_id.to_string();
+        self.by_negotiation_id.contains_key_at(&key, now_unix)
+    }
+
+    /// Atomically marks `(negotiation_id, accept_proposal_hash_sha256)` as spent (`RT-04`).
+    pub fn record_spent(
+        &mut self,
+        negotiation_id: &str,
+        accept_proposal_hash_sha256: &str,
+        now_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        let _ = CanonicalHex64::parse(accept_proposal_hash_sha256)?;
+        if negotiation_id.trim().is_empty() {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "SpentDealLedger negotiation_id must not be empty".to_string(),
+            });
+        }
+        let hash_key = accept_proposal_hash_sha256.to_string();
+        let neg_key = negotiation_id.to_string();
+        if self.by_accept_hash.contains_key_at(&hash_key, now_unix)
+            || self.by_negotiation_id.contains_key_at(&neg_key, now_unix)
+        {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: hash_key,
+                reason:
+                    "accepted negotiation deal has already been compiled into a CartMandate (RT-04)"
+                        .to_string(),
+            });
+        }
+        self.by_accept_hash
+            .insert(hash_key.clone(), neg_key.clone(), now_unix);
+        self.by_negotiation_id.insert(neg_key, hash_key, now_unix);
+        Ok(())
+    }
+}
+
+/// Cryptographically verified bilateral negotiation agreement pairing a signed parent
+/// `Offer`/`CounterOffer` from one role with a hash-chained signed `Accept` from the opposite role,
+/// backed by a [`CompiledBilateralDeal`] verified-kernel witness (`RT-04`, `LEAN-05`).
+#[derive(Debug, Clone)]
+pub struct VerifiedBilateralDeal {
+    parent_offer: NegotiationProposal,
+    accept_proposal: NegotiationProposal,
+    parent_proposal_hash_sha256: String,
+    accepted_proposal_hash_sha256: String,
+    witness: CompiledBilateralDeal,
+}
+
+impl VerifiedBilateralDeal {
+    /// Verifies both party signatures (`JwsArtifactTyp::A2aNegotiationProposal`), opposite
+    /// `Buyer`/`Seller` roles, distinct verifying keys & `signer_kid`s, `parent_proposal_hash`
+    /// linkage, exact parameter equality, `governance_policy_hash` parity, live timestamps, and
+    /// unspent status before minting [`CompiledBilateralDeal`] (`RT-04`).
+    pub fn verify(
+        parent_offer: &NegotiationProposal,
+        accept_proposal: &NegotiationProposal,
+        parent_vk: &[u8; 32],
+        accept_vk: &[u8; 32],
+        expected_policy_hash: &str,
+        now_unix: u64,
+        spent_deals: &SpentDealLedger,
+    ) -> Result<Self, WebMcpGateError> {
+        let _ = CanonicalHex64::parse(expected_policy_hash)?;
+        if parent_vk == accept_vk
+            || parent_offer.signer_kid == accept_proposal.signer_kid
+            || parent_offer.proposer_agent_id == accept_proposal.proposer_agent_id
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "bilateral deal compilation requires distinct Buyer and Seller keys and principals (RT-04)".to_string(),
+            });
+        }
+        if !matches!(
+            parent_offer.action,
+            NegotiationAction::Offer | NegotiationAction::CounterOffer
+        ) {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "parent_offer must be Offer or CounterOffer, got {:?}",
+                    parent_offer.action
+                ),
+            });
+        }
+        if accept_proposal.action != NegotiationAction::Accept {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: format!(
+                    "accept_proposal must be NegotiationAction::Accept, got {:?}",
+                    accept_proposal.action
+                ),
+            });
+        }
+        if parent_offer.proposer_role == accept_proposal.proposer_role {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason:
+                    "parent_offer and accept_proposal must have opposite Buyer/Seller roles (RT-04)"
+                        .to_string(),
+            });
+        }
+        if parent_offer.negotiation_id != accept_proposal.negotiation_id {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "parent_offer and accept_proposal negotiation_id mismatch".to_string(),
+            });
+        }
+        if parent_offer.governance_policy_hash != expected_policy_hash
+            || accept_proposal.governance_policy_hash != expected_policy_hash
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason:
+                    "bilateral deal proposals do not match expected governance_policy_hash (RT-04)"
+                        .to_string(),
+            });
+        }
+
+        let parent_hash = parent_offer.verify_signature(parent_vk)?;
+        let accept_hash = accept_proposal.verify_signature(accept_vk)?;
+
+        if accept_proposal.parent_proposal_hash.as_deref() != Some(parent_hash.as_str()) {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "accept_proposal.parent_proposal_hash does not match verified parent_offer SHA-256 (RT-04)".to_string(),
+            });
+        }
+        if accept_proposal.parameters != parent_offer.parameters {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason:
+                    "accept_proposal.parameters must equal parent_offer.parameters verbatim (RT-04)"
+                        .to_string(),
+            });
+        }
+        let _ = validate_currency_code(&accept_proposal.parameters.currency)?;
+
+        if now_unix >= parent_offer.expires_at_unix || now_unix >= accept_proposal.expires_at_unix {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "cannot compile expired parent_offer or accept_proposal (RT-04)"
+                    .to_string(),
+            });
+        }
+
+        let already_spent = spent_deals.is_spent_at(&accept_hash, now_unix)
+            || spent_deals.is_negotiation_spent_at(&accept_proposal.negotiation_id, now_unix);
+        if already_spent {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: accept_hash,
+                reason: "accepted negotiation deal has already been spent (RT-04)".to_string(),
+            });
+        }
+
+        let accept_digest = CanonicalHex64::parse(&accept_hash)?;
+        let witness = decide_bilateral_deal_compilation(
+            accept_digest.to_bytes(),
+            true,
+            parent_offer.proposer_role != accept_proposal.proposer_role,
+            parent_offer.round,
+            accept_proposal.round,
+            accept_proposal.parameters == parent_offer.parameters,
+            parent_offer.expires_at_unix,
+            accept_proposal.expires_at_unix,
+            now_unix,
+            already_spent,
+        )
+        .map_err(|e| e.into_gate_error(&accept_hash))?;
+
+        Ok(Self {
+            parent_offer: parent_offer.clone(),
+            accept_proposal: accept_proposal.clone(),
+            parent_proposal_hash_sha256: parent_hash,
+            accepted_proposal_hash_sha256: accept_hash,
+            witness,
+        })
+    }
+
+    #[must_use]
+    pub const fn parent_offer(&self) -> &NegotiationProposal {
+        &self.parent_offer
+    }
+
+    #[must_use]
+    pub const fn accept_proposal(&self) -> &NegotiationProposal {
+        &self.accept_proposal
+    }
+
+    #[must_use]
+    pub fn parent_proposal_hash_sha256(&self) -> &str {
+        &self.parent_proposal_hash_sha256
+    }
+
+    #[must_use]
+    pub fn accepted_proposal_hash_sha256(&self) -> &str {
+        &self.accepted_proposal_hash_sha256
+    }
+
+    #[must_use]
+    pub const fn witness(&self) -> &CompiledBilateralDeal {
+        &self.witness
+    }
+
+    #[must_use]
+    pub const fn buyer_proposal(&self) -> &NegotiationProposal {
+        match self.parent_offer.proposer_role {
+            NegotiationRole::Buyer => &self.parent_offer,
+            NegotiationRole::Seller => &self.accept_proposal,
+        }
+    }
+
+    #[must_use]
+    pub const fn seller_proposal(&self) -> &NegotiationProposal {
+        match self.parent_offer.proposer_role {
+            NegotiationRole::Seller => &self.parent_offer,
+            NegotiationRole::Buyer => &self.accept_proposal,
+        }
+    }
+}
+
+/// Intermediate split-key [`CartMandate`] draft signed exclusively by the Merchant
+/// (`JwsArtifactTyp::Ap2CartMerchantAuth`), awaiting Buyer countersignature (`RT-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MerchantSignedCartDraft {
+    pub cart: CartMandate,
+    pub checkout_hash_sha256: String,
+}
+
+/// Step 1 of Split-Key Bilateral Deal Compilation (`RT-04`):
+/// Takes **only** `merchant_signer`, caps `cart.expires_at_unix <= min(parent.exp, accept.exp)`,
+/// embeds [`NegotiatedCommercialTerms`] + `accepted_proposal_hash_sha256` inside unsigned cart
+/// claims, records the deal as single-spend in `spent_deals`, and produces a Merchant-signed
+/// [`MerchantSignedCartDraft`].
 #[allow(clippy::too_many_arguments)]
-pub fn compile_accepted_proposal_to_cart_mandate(
-    accepted_proposal: &NegotiationProposal,
-    intent_hash_sha256: &str,
+pub fn compile_merchant_cart_draft(
+    deal: &VerifiedBilateralDeal,
+    intent_hash_sha256: &CanonicalHex64,
+    merchant_id: &PrincipalId,
+    merchant_origin: &CanonicalOrigin,
+    buyer_kid: &str,
+    cart_expires_at_unix: u64,
+    merchant_signer: &Ed25519Identity,
+    spent_deals: &mut SpentDealLedger,
+) -> Result<MerchantSignedCartDraft, WebMcpGateError> {
+    let default_cart_id = format!("cart-{}", deal.accept_proposal.proposal_id);
+    let default_quote_id = format!("quote-{}", deal.accept_proposal.proposal_id);
+    let state_version = u64::from(deal.accept_proposal.round).max(1);
+    compile_merchant_cart_draft_with_ids(
+        deal,
+        intent_hash_sha256,
+        &default_cart_id,
+        &default_quote_id,
+        merchant_id,
+        merchant_origin,
+        buyer_kid,
+        state_version,
+        0,
+        cart_expires_at_unix,
+        merchant_signer,
+        spent_deals,
+    )
+}
+
+/// Extended variant of [`compile_merchant_cart_draft`] accepting explicit `cart_id`, `quote_id`,
+/// `state_version`, and `now_unix` (`RT-04`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_merchant_cart_draft_with_ids(
+    deal: &VerifiedBilateralDeal,
+    intent_hash_sha256: &CanonicalHex64,
     cart_id: &str,
     quote_id: &str,
-    merchant_id: &str,
-    merchant_origin: &str,
+    merchant_id: &PrincipalId,
+    merchant_origin: &CanonicalOrigin,
+    buyer_kid: &str,
     state_version: u64,
-    expires_at_unix: u64,
-    merchant_identity: &Ed25519Identity,
-    buyer_identity: &Ed25519Identity,
-) -> Result<CartMandate, WebMcpGateError> {
-    if accepted_proposal.action != NegotiationAction::Accept {
+    now_unix: u64,
+    cart_expires_at_unix: u64,
+    merchant_signer: &Ed25519Identity,
+    spent_deals: &mut SpentDealLedger,
+) -> Result<MerchantSignedCartDraft, WebMcpGateError> {
+    if cart_id.trim().is_empty() || quote_id.trim().is_empty() || buyer_kid.trim().is_empty() {
         return Err(WebMcpGateError::NegotiationPolicyViolation {
-            reason: format!(
-                "cannot compile CartMandate from non-Accept proposal action '{:?}'",
-                accepted_proposal.action
-            ),
-        });
-    }
-    if intent_hash_sha256.len() != 64 || !intent_hash_sha256.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Err(WebMcpGateError::NegotiationPolicyViolation {
-            reason: "intent_hash_sha256 must be a 64-character hex SHA-256 digest".to_string(),
-        });
-    }
-    if cart_id.trim().is_empty()
-        || quote_id.trim().is_empty()
-        || merchant_id.trim().is_empty()
-        || merchant_origin.trim().is_empty()
-    {
-        return Err(WebMcpGateError::NegotiationPolicyViolation {
-            reason: "cart_id, quote_id, merchant_id, and merchant_origin must not be empty"
-                .to_string(),
+            reason: "cart_id, quote_id, and buyer_kid must not be empty".to_string(),
         });
     }
     if state_version == 0 {
@@ -2423,15 +3156,48 @@ pub fn compile_accepted_proposal_to_cart_mandate(
             reason: "CartMandate state_version must be >= 1".to_string(),
         });
     }
-    if expires_at_unix == 0 {
+    if cart_expires_at_unix == 0 {
         return Err(WebMcpGateError::NegotiationPolicyViolation {
             reason: "CartMandate expires_at_unix must be > 0".to_string(),
         });
     }
+    if merchant_signer.kid() == buyer_kid {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "split-key compilation requires distinct merchant_kid and buyer_kid (RT-04)"
+                .to_string(),
+        });
+    }
+    if deal.seller_proposal().signer_kid != merchant_signer.kid() {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!(
+                "merchant_signer kid '{}' does not match Seller negotiation proposal signer_kid '{}'",
+                merchant_signer.kid(),
+                deal.seller_proposal().signer_kid
+            ),
+        });
+    }
+    if deal.buyer_proposal().signer_kid != buyer_kid {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!(
+                "buyer_kid '{buyer_kid}' does not match Buyer negotiation proposal signer_kid '{}'",
+                deal.buyer_proposal().signer_kid
+            ),
+        });
+    }
 
-    let params = &accepted_proposal.parameters;
+    let max_deal_expiry = deal
+        .parent_offer
+        .expires_at_unix
+        .min(deal.accept_proposal.expires_at_unix);
+    let capped_expires_at = cart_expires_at_unix.min(max_deal_expiry);
+    if capped_expires_at == 0 || now_unix >= capped_expires_at {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "capped CartMandate expires_at_unix is already expired (RT-04)".to_string(),
+        });
+    }
+
+    let params = &deal.accept_proposal.parameters;
     params.verify_checked_math()?;
-
     let list_subtotal = params
         .quantity
         .checked_mul(params.list_unit_price_minor)
@@ -2443,14 +3209,29 @@ pub fn compile_accepted_proposal_to_cart_mandate(
         .ok_or_else(|| WebMcpGateError::NegotiationPolicyViolation {
             reason: "CartMandate discount_minor subtraction underflow".to_string(),
         })?;
+    let (k_gross, k_net_sub, k_total) = compute_calibrated_cart_totals(
+        params.list_unit_price_minor,
+        params.quantity,
+        discount_minor,
+        params.tax_minor,
+    )
+    .map_err(|e| e.into_gate_error("compile_merchant_cart_draft"))?;
+    if k_gross != list_subtotal
+        || k_net_sub != params.subtotal_minor
+        || k_total != params.total_minor
+    {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "verified kernel cart conservation mismatch during compilation".to_string(),
+        });
+    }
 
     let mut cart = CartMandate {
         vct: VCT_CART_MANDATE_V1.to_string(),
         cart_id: cart_id.to_string(),
         quote_id: quote_id.to_string(),
-        intent_hash_sha256: intent_hash_sha256.to_string(),
-        merchant_id: merchant_id.to_string(),
-        merchant_origin: merchant_origin.to_string(),
+        intent_hash_sha256: intent_hash_sha256.as_str().to_string(),
+        merchant_id: merchant_id.as_str().to_string(),
+        merchant_origin: merchant_origin.as_str().to_string(),
         state_version,
         line_items: vec![SalesLineItem {
             sku: params.sku.clone(),
@@ -2464,15 +3245,250 @@ pub fn compile_accepted_proposal_to_cart_mandate(
         tax_minor: params.tax_minor,
         total_amount_minor: params.total_minor,
         currency: params.currency.clone(),
-        expires_at_unix,
-        merchant_kid: String::new(),
+        expires_at_unix: capped_expires_at,
+        accepted_proposal_hash_sha256: Some(deal.accepted_proposal_hash_sha256.clone()),
+        negotiated_terms: Some(NegotiatedCommercialTerms {
+            negotiation_id: Some(deal.accept_proposal.negotiation_id.clone()),
+            governance_policy_hash: Some(deal.accept_proposal.governance_policy_hash.clone()),
+            payment_net_days: params.payment_net_days,
+            delivery_sla_days: params.delivery_sla_days,
+            warranty_months: params.warranty_months,
+        }),
+        merchant_kid: merchant_signer.kid().to_string(),
         merchant_authorization_jws: String::new(),
-        buyer_kid: String::new(),
+        buyer_kid: buyer_kid.to_string(),
         buyer_confirmation_jws: String::new(),
     };
 
-    let _ = cart.sign_dual(merchant_identity, buyer_identity)?;
-    Ok(cart)
+    let checkout_hash_sha256 = cart.sign_merchant(merchant_signer)?;
+
+    // Mark spent ONLY after signing succeeds so failed drafts never brick the deal (`RT-37` / `RT-04`).
+    spent_deals.record_spent(
+        &deal.accept_proposal.negotiation_id,
+        &deal.accepted_proposal_hash_sha256,
+        now_unix,
+    )?;
+
+    Ok(MerchantSignedCartDraft {
+        cart,
+        checkout_hash_sha256,
+    })
+}
+
+/// Step 2 of Split-Key Bilateral Deal Compilation (`RT-04`):
+/// Takes **only** `buyer_signer`, verifies the Merchant's `Ap2CartMerchantAuth` JWS signature and
+/// exact commercial-term fidelity against `deal`, and attaches the Buyer's `Ap2CartBuyerConfirm`
+/// countersignature without ever holding the Merchant's private key.
+pub fn buyer_countersign_cart_draft(
+    mut draft: MerchantSignedCartDraft,
+    deal: &VerifiedBilateralDeal,
+    merchant_vk: &[u8; 32],
+    buyer_signer: &Ed25519Identity,
+    now_unix: u64,
+) -> Result<CartMandate, WebMcpGateError> {
+    if now_unix >= deal.parent_offer.expires_at_unix
+        || now_unix >= deal.accept_proposal.expires_at_unix
+        || now_unix >= draft.cart.expires_at_unix
+    {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "cannot countersign expired deal or MerchantSignedCartDraft (RT-04)"
+                .to_string(),
+        });
+    }
+    if draft.cart.expires_at_unix
+        > deal
+            .parent_offer
+            .expires_at_unix
+            .min(deal.accept_proposal.expires_at_unix)
+    {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "MerchantSignedCartDraft expires_at_unix exceeds bilateral proposal expiry cap (RT-04)".to_string(),
+        });
+    }
+    if draft.cart.buyer_kid != buyer_signer.kid()
+        || deal.buyer_proposal().signer_kid != buyer_signer.kid()
+    {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "buyer_signer kid does not match draft.cart.buyer_kid or Buyer negotiation proposal (RT-04)".to_string(),
+        });
+    }
+    if draft.cart.merchant_kid != deal.seller_proposal().signer_kid {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "draft.cart.merchant_kid does not match Seller negotiation proposal (RT-04)"
+                .to_string(),
+        });
+    }
+    if draft.cart.accepted_proposal_hash_sha256.as_deref()
+        != Some(deal.accepted_proposal_hash_sha256())
+    {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "draft.cart.accepted_proposal_hash_sha256 mismatch against VerifiedBilateralDeal (RT-04)".to_string(),
+        });
+    }
+
+    let params = &deal.accept_proposal.parameters;
+    let expected_terms = NegotiatedCommercialTerms {
+        negotiation_id: Some(deal.accept_proposal.negotiation_id.clone()),
+        governance_policy_hash: Some(deal.accept_proposal.governance_policy_hash.clone()),
+        payment_net_days: params.payment_net_days,
+        delivery_sla_days: params.delivery_sla_days,
+        warranty_months: params.warranty_months,
+    };
+    if draft.cart.negotiated_terms.as_ref() != Some(&expected_terms) {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason:
+                "draft.cart.negotiated_terms tampered relative to VerifiedBilateralDeal (RT-24)"
+                    .to_string(),
+        });
+    }
+    if draft.cart.line_items.len() != 1
+        || draft.cart.line_items[0].sku != params.sku
+        || draft.cart.line_items[0].name != params.item_name
+        || draft.cart.line_items[0].category != params.category
+        || draft.cart.line_items[0].quantity != params.quantity
+        || draft.cart.line_items[0].unit_price_minor != params.list_unit_price_minor
+        || draft.cart.tax_minor != params.tax_minor
+        || draft.cart.total_amount_minor != params.total_minor
+        || draft.cart.currency != params.currency
+    {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "MerchantSignedCartDraft line item or total tampered relative to VerifiedBilateralDeal (RT-04)".to_string(),
+        });
+    }
+
+    let verified_hash = draft
+        .cart
+        .verify_merchant_draft_signature(merchant_vk, now_unix)?;
+    if verified_hash != draft.checkout_hash_sha256 {
+        return Err(WebMcpGateError::NegotiationPolicyViolation {
+            reason: "MerchantSignedCartDraft checkout_hash_sha256 mismatch".to_string(),
+        });
+    }
+
+    draft.cart.sign_buyer(buyer_signer)?;
+    Ok(draft.cart)
+}
+
+/// System-1 fast triage decision enforced as a strictly one-way tightening safety ratchet (`RT-49`).
+///
+/// Even when [`System1TriageDecision::PassToDeterministicGate`] is returned, the downstream
+/// deterministic System-2 Rust gate (`verify_ap2_checkout_gate` / `NegotiationArbiter`) still
+/// enforces every cryptographic mandate, HNP ceiling, and governance rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum System1TriageDecision {
+    PassToDeterministicGate,
+    ForceHitlEscalation,
+    HaltAndRequote,
+}
+
+/// Evaluates the System-1 pre-checkout triage signals as a strictly tightening-only safety ratchet:
+/// timeouts, redlines, low legal confidence (`< 9_500` bps), elevated manipulation (`> 2_500` bps),
+/// or elevated anomaly (`> 2_000` bps / `>= 7_000` bps) can only escalate or halt — never relax
+/// deterministic System-2 gates.
+#[must_use]
+pub const fn evaluate_system1_one_way_ratchet(
+    anomaly_risk_bps: u16,
+    has_legal_redline: bool,
+    legal_confidence_bps: u16,
+    manipulation_risk_bps: u16,
+    timed_out: bool,
+) -> System1TriageDecision {
+    if timed_out {
+        return System1TriageDecision::ForceHitlEscalation;
+    }
+    if anomaly_risk_bps >= 7_000 {
+        return System1TriageDecision::HaltAndRequote;
+    }
+    if has_legal_redline || legal_confidence_bps < 9_500 {
+        return System1TriageDecision::ForceHitlEscalation;
+    }
+    if anomaly_risk_bps > 2_000 || manipulation_risk_bps > 2_500 {
+        return System1TriageDecision::ForceHitlEscalation;
+    }
+    System1TriageDecision::PassToDeterministicGate
+}
+
+/// Hardened bilateral convenience wrapper delegating strictly through [`VerifiedBilateralDeal::verify`],
+/// [`compile_merchant_cart_draft_with_ids`], and [`buyer_countersign_cart_draft`] (`RT-04`).
+///
+/// Rejects unsigned, unilateral, expired, role-colliding, policy-mismatched, or replayed proposals
+/// fail-closed. For zero-shared-custody production deployments, invoke [`compile_merchant_cart_draft`]
+/// on the Merchant host and [`buyer_countersign_cart_draft`] on the Buyer host separately.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_accepted_proposal_to_cart_mandate(
+    parent_offer: &NegotiationProposal,
+    accepted_proposal: &NegotiationProposal,
+    expected_policy_hash: &str,
+    intent_hash_sha256: &str,
+    cart_id: &str,
+    quote_id: &str,
+    merchant_id: &str,
+    merchant_origin: &str,
+    state_version: u64,
+    now_unix: u64,
+    expires_at_unix: u64,
+    merchant_identity: &Ed25519Identity,
+    buyer_identity: &Ed25519Identity,
+    spent_deals: &mut SpentDealLedger,
+) -> Result<CartMandate, WebMcpGateError> {
+    let (parent_vk, accept_vk) = match parent_offer.proposer_role {
+        NegotiationRole::Buyer => (
+            buyer_identity.verifying_key_bytes(),
+            merchant_identity.verifying_key_bytes(),
+        ),
+        NegotiationRole::Seller => (
+            merchant_identity.verifying_key_bytes(),
+            buyer_identity.verifying_key_bytes(),
+        ),
+    };
+    let deal = VerifiedBilateralDeal::verify(
+        parent_offer,
+        accepted_proposal,
+        &parent_vk,
+        &accept_vk,
+        expected_policy_hash,
+        now_unix,
+        spent_deals,
+    )?;
+    let intent_hex = CanonicalHex64::parse(intent_hash_sha256).map_err(|_| {
+        WebMcpGateError::NegotiationPolicyViolation {
+            reason: "intent_hash_sha256 must be a 64-character lowercase hex SHA-256 digest"
+                .to_string(),
+        }
+    })?;
+    let merchant_pid = PrincipalId::parse(merchant_id).map_err(|e| {
+        WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!("invalid merchant_id: {e}"),
+        }
+    })?;
+    let origin = CanonicalOrigin::parse(merchant_origin).map_err(|e| {
+        WebMcpGateError::NegotiationPolicyViolation {
+            reason: format!("invalid merchant_origin: {e}"),
+        }
+    })?;
+
+    let draft = compile_merchant_cart_draft_with_ids(
+        &deal,
+        &intent_hex,
+        cart_id,
+        quote_id,
+        &merchant_pid,
+        &origin,
+        buyer_identity.kid(),
+        state_version,
+        now_unix,
+        expires_at_unix,
+        merchant_identity,
+        spent_deals,
+    )?;
+    buyer_countersign_cart_draft(
+        draft,
+        &deal,
+        &merchant_identity.verifying_key_bytes(),
+        buyer_identity,
+        now_unix,
+    )
 }
 
 #[cfg(test)]
@@ -2530,6 +3546,8 @@ max_negotiation_rounds: 6
         SalesGovernancePolicy {
             policy_id: "buyer-proc-v3".to_string(),
             policy_jcs_blake3: String::new(),
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            allowed_skus: BTreeMap::new(),
             list_unit_price_minor: 10_000,
             gross_margin_floor: GrossMarginFloor {
                 unit_cost_basis_minor: 0,
@@ -2550,6 +3568,8 @@ max_negotiation_rounds: 6
     fn sample_seller_batna() -> BatnaEnvelope {
         BatnaEnvelope {
             role: NegotiationRole::Seller,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: None,
             buyer_max_total_minor: None,
             seller_min_unit_price_minor: Some(7_500),
             min_utility_bps: 4_000,
@@ -2564,6 +3584,8 @@ max_negotiation_rounds: 6
     fn sample_buyer_batna() -> BatnaEnvelope {
         BatnaEnvelope {
             role: NegotiationRole::Buyer,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: None,
             buyer_max_total_minor: Some(50_000),
             seller_min_unit_price_minor: None,
             min_utility_bps: 4_000,
@@ -3769,7 +4791,7 @@ max_negotiation_rounds: 6
             Ed25519Identity::derive_scoped("webmcp-gate.sales.v3", "gate_signer", &master_seed);
 
         let seller_policy = sample_seller_policy()?;
-        let buyer_policy = sample_buyer_policy()?;
+        let shared_policy_hash = seller_policy.policy_jcs_blake3.clone();
         let model = MultiAttributeUtilityModel::default();
 
         // Both sides have a non-empty ZOPA:
@@ -3777,6 +4799,8 @@ max_negotiation_rounds: 6
         // Buyer max total = 38_500 ($385 -> needs >= 375 bps discount); Seller min unit = 9_000 (up to 1000 bps discount).
         let seller_batna = BatnaEnvelope {
             role: NegotiationRole::Seller,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: Some("SKU-ENT-01".to_string()),
             buyer_max_total_minor: None,
             seller_min_unit_price_minor: Some(9_000),
             min_utility_bps: 4_500,
@@ -3788,6 +4812,8 @@ max_negotiation_rounds: 6
         };
         let buyer_batna = BatnaEnvelope {
             role: NegotiationRole::Buyer,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: Some("SKU-ENT-01".to_string()),
             buyer_max_total_minor: Some(38_500),
             seller_min_unit_price_minor: None,
             min_utility_bps: 4_500,
@@ -3799,9 +4825,9 @@ max_negotiation_rounds: 6
         };
 
         let seller_arbiter =
-            NegotiationArbiter::new(seller_batna, seller_policy, model, 8_500, 10_000)?;
+            NegotiationArbiter::new(seller_batna, seller_policy.clone(), model, 8_500, 10_000)?;
         let buyer_arbiter =
-            NegotiationArbiter::new(buyer_batna, buyer_policy, model, 8_500, 10_000)?;
+            NegotiationArbiter::new(buyer_batna, seller_policy, model, 8_500, 10_000)?;
 
         let mut buyer_session =
             NegotiationSession::new("neg-pareto-001", "did:web:buyer.example", 600);
@@ -3811,6 +4837,7 @@ max_negotiation_rounds: 6
         let buyer_opening_base = sample_params(4, 1_000, 45)?; // asks 10% off, Net-45
         let seller_opening_base = sample_params(4, 100, 15)?; // offers 1% off, Net-15
 
+        let mut parent_before_accept: Option<NegotiationProposal> = None;
         let mut latest_proposal: Option<NegotiationProposal> = None;
         let mut accepted_proposal: Option<NegotiationProposal> = None;
         let mut now_unix = 1_750_000_000_u64;
@@ -3845,11 +4872,12 @@ max_negotiation_rounds: 6
                 buyer_session.record_proposal(&prop, true)?;
                 seller_session.record_proposal(&prop, false)?;
                 let is_accept = prop.action == NegotiationAction::Accept;
-                latest_proposal = Some(prop.clone());
                 if is_accept {
+                    parent_before_accept = latest_proposal.clone();
                     accepted_proposal = Some(prop);
                     break;
                 }
+                latest_proposal = Some(prop);
             } else {
                 let _view = seller_arbiter.build_redacted_advisor_view(
                     &seller_session,
@@ -3877,14 +4905,18 @@ max_negotiation_rounds: 6
                 seller_session.record_proposal(&prop, true)?;
                 buyer_session.record_proposal(&prop, false)?;
                 let is_accept = prop.action == NegotiationAction::Accept;
-                latest_proposal = Some(prop.clone());
                 if is_accept {
+                    parent_before_accept = latest_proposal.clone();
                     accepted_proposal = Some(prop);
                     break;
                 }
+                latest_proposal = Some(prop);
             }
         }
 
+        let parent_offer = parent_before_accept.ok_or_else(|| {
+            WebMcpGateError::EvalFailure("expected parent offer prior to Accept".to_string())
+        })?;
         let accepted = accepted_proposal.ok_or_else(|| {
             WebMcpGateError::EvalFailure("expected multi-round negotiation to converge".to_string())
         })?;
@@ -3893,7 +4925,7 @@ max_negotiation_rounds: 6
         assert!(accepted.parameters.net_unit_price_minor >= 9_000);
         assert!(accepted.parent_proposal_hash.is_some());
 
-        // Atomic AP2 CartMandate compilation + end-to-end verify_ap2_checkout_gate!
+        // Split-Key Bilateral AP2 CartMandate compilation + end-to-end verify_ap2_checkout_gate!
         let mut intent = IntentMandate {
             vct: VCT_INTENT_MANDATE_V1.to_string(),
             mandate_id: "intent-neg-001".to_string(),
@@ -3912,17 +4944,48 @@ max_negotiation_rounds: 6
         };
         let intent_hash = intent.sign_with(&buyer_id)?;
 
-        let cart = NegotiationArbiter::compile_accepted_proposal_to_cart_mandate(
+        let mut spent_deals = SpentDealLedger::new();
+        let (parent_vk, accept_vk) = match parent_offer.proposer_role {
+            NegotiationRole::Buyer => (
+                buyer_id.verifying_key_bytes(),
+                seller_id.verifying_key_bytes(),
+            ),
+            NegotiationRole::Seller => (
+                seller_id.verifying_key_bytes(),
+                buyer_id.verifying_key_bytes(),
+            ),
+        };
+        let verified_deal = VerifiedBilateralDeal::verify(
+            &parent_offer,
             &accepted,
-            &intent_hash,
+            &parent_vk,
+            &accept_vk,
+            &shared_policy_hash,
+            now_unix,
+            &spent_deals,
+        )?;
+        let draft = compile_merchant_cart_draft_with_ids(
+            &verified_deal,
+            &CanonicalHex64::parse(&intent_hash)?,
             "cart-neg-001",
             "quote-neg-001",
-            "merchant-01",
-            "https://seller.example.com",
+            &PrincipalId::parse("merchant-01")?,
+            &CanonicalOrigin::parse("https://seller.example.com")?,
+            buyer_id.kid(),
             1,
-            now_unix + 900,
+            now_unix,
+            now_unix + 9_999,
             &seller_id,
+            &mut spent_deals,
+        )?;
+        // Expiry capped to min(parent_offer.expires_at_unix, accepted.expires_at_unix)!
+        assert!(draft.cart.expires_at_unix <= accepted.expires_at_unix);
+        let cart = buyer_countersign_cart_draft(
+            draft,
+            &verified_deal,
+            &seller_id.verifying_key_bytes(),
             &buyer_id,
+            now_unix,
         )?;
         let checkout_hash = cart.verify_dual_signatures_and_hash(
             &seller_id.verifying_key_bytes(),
@@ -3931,6 +4994,10 @@ max_negotiation_rounds: 6
         )?;
         assert_eq!(cart.total_amount_minor, accepted.parameters.total_minor);
         assert!(cart.discount_minor > 0);
+        assert_eq!(
+            cart.accepted_proposal_hash_sha256.as_deref(),
+            Some(verified_deal.accepted_proposal_hash_sha256())
+        );
 
         let mut payment = PaymentMandate {
             vct: VCT_PAYMENT_MANDATE_V1.to_string(),
@@ -3965,8 +5032,16 @@ max_negotiation_rounds: 6
             hnp_spend_ceiling_minor: 50_000,
             ..SalesGatePolicy::default()
         };
-        sales_policy.register_buyer_identity(&buyer_id);
-        sales_policy.register_merchant_identity(&seller_id);
+        sales_policy.bind_buyer_identity(
+            &buyer_id,
+            crate::types::CompanyId::parse("acme-corp")?,
+            BTreeSet::from([PrincipalId::parse("did:web:buyer.example")?]),
+        );
+        sales_policy.bind_merchant_identity(
+            &seller_id,
+            PrincipalId::parse("merchant-01")?,
+            BTreeSet::from([CanonicalOrigin::parse("https://seller.example.com")?]),
+        );
 
         let mut ledger = IdempotencyLedger::new();
         let gate_input = Ap2CheckoutGateInput {
@@ -4005,6 +5080,8 @@ max_negotiation_rounds: 6
         // Empty ZOPA: Buyer max total is 10_000 for 4 units ($25/unit), well below Seller autonomous cap & margin floor.
         let buyer_impossible = BatnaEnvelope {
             role: NegotiationRole::Buyer,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: None,
             buyer_max_total_minor: Some(10_000),
             seller_min_unit_price_minor: None,
             min_utility_bps: 5_000,
@@ -4036,6 +5113,8 @@ max_negotiation_rounds: 6
         // Seller BATNA > list price -> RejectWalkaway
         let seller_impossible = BatnaEnvelope {
             role: NegotiationRole::Seller,
+            currency_spec: CurrencySpec::from_code(CurrencyCode::USD),
+            pinned_sku: None,
             buyer_max_total_minor: None,
             seller_min_unit_price_minor: Some(15_000),
             min_utility_bps: 5_000,
@@ -4106,95 +5185,206 @@ max_negotiation_rounds: 6
         assert_eq!(min_discount_bps_meeting_max_unit(0, 100), 0);
         assert_eq!(min_discount_bps_meeting_max_unit(100, 200), 0);
 
-        // compile_accepted_proposal_to_cart_mandate validation rejections
+        // compile_accepted_proposal_to_cart_mandate & VerifiedBilateralDeal validation rejections (`RT-04`)
+        let policy_hash = b_p1.governance_policy_hash.clone();
         let good_hash = "a".repeat(64);
-        // Non-Accept action rejected
+        let mut spent = SpentDealLedger::new();
+
+        // 1. Non-Accept action rejected
         assert!(
             compile_accepted_proposal_to_cart_mandate(
                 &b_p1,
+                &b_p1,
+                &policy_hash,
                 &good_hash,
                 "c1",
                 "q1",
                 "m1",
                 "https://seller.example.com",
                 1,
+                1_005,
                 2_000,
                 &seller_id,
                 &buyer_id,
+                &mut spent,
             )
             .is_err()
         );
-        let mut accepted = b_p1;
-        accepted.action = NegotiationAction::Accept;
-        // Bad intent hash
+
+        // 2. Unsigned / mutated `Accept` without valid signature rejected (`RT-04`)
+        let mut unsigned_accept = b_p1.clone();
+        unsigned_accept.proposal_id = "neg-b-cap-r2".to_string();
+        unsigned_accept.parent_proposal_hash = Some(b_p1.compute_proposal_hash_sha256()?);
+        unsigned_accept.round = 2;
+        unsigned_accept.proposer_agent_id = "did:web:seller".to_string();
+        unsigned_accept.proposer_role = NegotiationRole::Seller;
+        unsigned_accept.action = NegotiationAction::Accept;
         assert!(
             compile_accepted_proposal_to_cart_mandate(
-                &accepted,
+                &b_p1,
+                &unsigned_accept,
+                &policy_hash,
+                &good_hash,
+                "c1",
+                "q1",
+                "m1",
+                "https://seller.example.com",
+                1,
+                1_005,
+                2_000,
+                &seller_id,
+                &buyer_id,
+                &mut spent,
+            )
+            .is_err()
+        );
+
+        // Sign valid Seller Accept chained to Buyer Offer `b_p1`
+        let mut valid_accept = unsigned_accept;
+        let _ = valid_accept.sign_with(&seller_id)?;
+
+        // 3. Expired proposal rejected (`RT-04`)
+        assert!(
+            compile_accepted_proposal_to_cart_mandate(
+                &b_p1,
+                &valid_accept,
+                &policy_hash,
+                &good_hash,
+                "c1",
+                "q1",
+                "m1",
+                "https://seller.example.com",
+                1,
+                9_999,
+                10_000,
+                &seller_id,
+                &buyer_id,
+                &mut spent,
+            )
+            .is_err()
+        );
+
+        // 4. Bad intent hash, empty IDs, zero state_version, zero expires_at_unix all rejected
+        assert!(
+            compile_accepted_proposal_to_cart_mandate(
+                &b_p1,
+                &valid_accept,
+                &policy_hash,
                 "not-64-hex",
                 "c1",
                 "q1",
                 "m1",
                 "https://seller.example.com",
                 1,
+                1_005,
                 2_000,
                 &seller_id,
                 &buyer_id,
+                &mut spent,
             )
             .is_err()
         );
-        // Empty IDs
         assert!(
             compile_accepted_proposal_to_cart_mandate(
-                &accepted,
+                &b_p1,
+                &valid_accept,
+                &policy_hash,
                 &good_hash,
                 "",
                 "q1",
                 "m1",
                 "https://seller.example.com",
                 1,
+                1_005,
                 2_000,
                 &seller_id,
                 &buyer_id,
+                &mut spent,
             )
             .is_err()
         );
-        // Zero state_version
         assert!(
             compile_accepted_proposal_to_cart_mandate(
-                &accepted,
+                &b_p1,
+                &valid_accept,
+                &policy_hash,
                 &good_hash,
                 "c1",
                 "q1",
                 "m1",
                 "https://seller.example.com",
                 0,
+                1_005,
                 2_000,
                 &seller_id,
                 &buyer_id,
+                &mut spent,
             )
             .is_err()
         );
-        // Zero expires_at_unix
         assert!(
             compile_accepted_proposal_to_cart_mandate(
-                &accepted,
+                &b_p1,
+                &valid_accept,
+                &policy_hash,
                 &good_hash,
                 "c1",
                 "q1",
                 "m1",
                 "https://seller.example.com",
                 1,
+                1_005,
                 0,
                 &seller_id,
                 &buyer_id,
+                &mut spent,
             )
             .is_err()
         );
 
-        // Overflow on list_subtotal (quantity * list_unit_price_minor overflows u64 even though
-        // 100% discount leaves net_unit_price_minor = 0 and subtotal_minor = 0).
-        let mut overflow_accept = accepted;
-        overflow_accept.parameters = NegotiationParameterVector::compute_checked(
+        // 5. Valid bilateral compilation succeeds once, and replay is rejected by `SpentDealLedger` (`RT-04`)!
+        let compiled_once = compile_accepted_proposal_to_cart_mandate(
+            &b_p1,
+            &valid_accept,
+            &policy_hash,
+            &good_hash,
+            "c1",
+            "q1",
+            "m1",
+            "https://seller.example.com",
+            1,
+            1_005,
+            2_000,
+            &seller_id,
+            &buyer_id,
+            &mut spent,
+        )?;
+        assert_eq!(
+            compiled_once.total_amount_minor,
+            valid_accept.parameters.total_minor
+        );
+        assert!(matches!(
+            compile_accepted_proposal_to_cart_mandate(
+                &b_p1,
+                &valid_accept,
+                &policy_hash,
+                &good_hash,
+                "c2",
+                "q2",
+                "m1",
+                "https://seller.example.com",
+                1,
+                1_006,
+                2_000,
+                &seller_id,
+                &buyer_id,
+                &mut spent,
+            ),
+            Err(WebMcpGateError::IdempotencyConflict { .. })
+        ));
+
+        // 6. Overflow on list_subtotal rejected even with valid bilateral signatures!
+        let overflow_params = NegotiationParameterVector::compute_checked(
             "SKU-OVF",
             "Overflow Test",
             "saas",
@@ -4207,18 +5397,33 @@ max_negotiation_rounds: 6
             "USD",
             0,
         )?;
+        let mut ovf_offer = b_p1;
+        ovf_offer.negotiation_id = "neg-ovf".to_string();
+        ovf_offer.proposal_id = "neg-ovf-r1".to_string();
+        ovf_offer.parameters = overflow_params.clone();
+        let ovf_h1 = ovf_offer.sign_with(&buyer_id)?;
+        let mut ovf_accept = valid_accept;
+        ovf_accept.negotiation_id = "neg-ovf".to_string();
+        ovf_accept.proposal_id = "neg-ovf-r2".to_string();
+        ovf_accept.parent_proposal_hash = Some(ovf_h1);
+        ovf_accept.parameters = overflow_params;
+        let _ = ovf_accept.sign_with(&seller_id)?;
         assert!(matches!(
             compile_accepted_proposal_to_cart_mandate(
-                &overflow_accept,
+                &ovf_offer,
+                &ovf_accept,
+                &policy_hash,
                 &good_hash,
-                "c1",
-                "q1",
+                "c3",
+                "q3",
                 "m1",
                 "https://seller.example.com",
                 1,
+                1_005,
                 2_000,
                 &seller_id,
                 &buyer_id,
+                &mut spent,
             ),
             Err(WebMcpGateError::NegotiationPolicyViolation { .. })
         ));
@@ -4439,6 +5644,124 @@ max_negotiation_rounds: 6
         assert!(
             empty_kid
                 .verify_signature(&seller_id.verifying_key_bytes())
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rt07_blocks_usd_to_usdc_10000x_currency_arbitrage_and_sku_substitution()
+    -> Result<(), WebMcpGateError> {
+        let buyer_id = Ed25519Identity::derive_scoped("webmcp-gate.rt07", "buyer", &[0x81; 32]);
+        let mut policy = sample_seller_policy()?;
+        let digest_usd = policy.compute_policy_jcs_blake3()?;
+        policy.allowed_skus.insert(
+            "SKU-ENT-01".to_string(),
+            PinnedSkuCatalogEntry {
+                sku: "SKU-ENT-01".to_string(),
+                item_name: "Enterprise Seat License".to_string(),
+                category: "saas".to_string(),
+                list_unit_price_minor: 10_000,
+            },
+        );
+        policy = policy.with_computed_digest()?;
+        assert_ne!(
+            digest_usd, policy.policy_jcs_blake3,
+            "allowed_skus and currency_spec MUST be bound into policy_jcs_blake3"
+        );
+
+        let mut usdc_policy = policy.clone();
+        usdc_policy.currency_spec = CurrencySpec::from_code(CurrencyCode::USDC);
+        assert_ne!(
+            policy.compute_policy_jcs_blake3()?,
+            usdc_policy.compute_policy_jcs_blake3()?,
+            "USD (2 decimals) vs USDC (6 decimals) MUST produce distinct policy_jcs_blake3"
+        );
+
+        let mut seller_batna = sample_seller_batna();
+        seller_batna.pinned_sku = Some("SKU-ENT-01".to_string());
+        let seller_arb = NegotiationArbiter::new(
+            seller_batna,
+            policy.clone(),
+            MultiAttributeUtilityModel::default(),
+            7_000,
+            10_000,
+        )?;
+        let mut session = NegotiationSession::new("neg-rt07-1", "did:web:seller", 300)
+            .with_pinned_contract("SKU-ENT-01", CurrencySpec::from_code(CurrencyCode::USD));
+
+        // 1. Counterparty submits `USDC` (6 decimals) at numeric 10_000 ($0.01 instead of $100.00!) -> 10,000x arbitrage BLOCKED!
+        let usdc_params = NegotiationParameterVector::compute_checked(
+            "SKU-ENT-01",
+            "Enterprise Seat License",
+            "saas",
+            4,
+            10_000,
+            0,
+            15,
+            10,
+            12,
+            "USDC",
+            0,
+        )?;
+        assert!(policy.evaluate_proposal_governance(&usdc_params).is_err());
+
+        let mut usdc_cp = NegotiationProposal {
+            negotiation_id: "neg-rt07-1".to_string(),
+            proposal_id: "cp-usdc".to_string(),
+            parent_proposal_hash: None,
+            round: 1,
+            proposer_agent_id: "did:web:buyer".to_string(),
+            proposer_role: NegotiationRole::Buyer,
+            action: NegotiationAction::Offer,
+            parameters: usdc_params,
+            sanitized_rationale: "Paying 10000 minor units in USDC.".to_string(),
+            expires_at_unix: 2_000,
+            governance_policy_hash: policy.policy_jcs_blake3.clone(),
+            signer_kid: String::new(),
+            detached_jws: String::new(),
+        };
+        let _ = usdc_cp.sign_with(&buyer_id)?;
+
+        assert!(session.record_proposal(&usdc_cp, false).is_err());
+        assert!(
+            seller_arb
+                .build_redacted_advisor_view(&session, Some(&usdc_cp), 1_000)
+                .is_err()
+        );
+        assert!(
+            seller_arb
+                .propose_deterministic_counter(&session, Some(&usdc_cp), &sample_params(4, 0, 15)?)
+                .is_err()
+        );
+
+        // 2. Counterparty attempts mid-session SKU substitution (`SKU-MEGA-CLUSTER` priced at `SKU-ENT-01`'s 10_000!) -> BLOCKED!
+        let swapped_sku_params = NegotiationParameterVector::compute_checked(
+            "SKU-MEGA-CLUSTER",
+            "Enterprise Seat License",
+            "saas",
+            4,
+            10_000,
+            0,
+            15,
+            10,
+            12,
+            "USD",
+            0,
+        )?;
+        assert!(
+            policy
+                .evaluate_proposal_governance(&swapped_sku_params)
+                .is_err()
+        );
+        let mut sku_cp = usdc_cp;
+        sku_cp.parameters = swapped_sku_params;
+        let _ = sku_cp.sign_with(&buyer_id)?;
+        assert!(session.record_proposal(&sku_cp, false).is_err());
+        assert!(
+            seller_arb
+                .propose_deterministic_counter(&session, Some(&sku_cp), &sample_params(4, 0, 15)?)
                 .is_err()
         );
 
