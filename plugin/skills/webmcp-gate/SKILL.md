@@ -1,8 +1,8 @@
 ---
 name: webmcp-gate
-description: "Zero-trust Chrome 149-162 document.modelContext (WebMCP) progressive discovery, RFC 8785 JCS+BLAKE3 rug-pull pinning, SEP-2640 MCP skills delivery, Google A2A v1.0 + UCP/AP2 sales gating, zero-knowledge B2B negotiation arbitration, and KYA/ERC-8004 receipt-backed reputation across any Antigravity workspace."
+description: "Zero-trust Chrome 149-162 document.modelContext (WebMCP) isolated-world progressive discovery, 8-field JCS+BLAKE3 rug-pull pinning, 252-theorem Lean 4 Verified Security Kernel, SEP-2640 MCP skills delivery, Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales gating, server-sealed Behavioral-DP B2B negotiation arbitration, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation across any Antigravity workspace."
 license: Apache-2.0
-compatibility: Chrome 149-162 document.modelContext + MCP 2024-11-05 to 2025-11-25 + Google A2A v1.0 + UCP-E-000006 AP2
+compatibility: Chrome 149-162 document.modelContext + MCP 2024-11-05 to 2025-11-25 + Google A2A v1.0 + UCP-E-000006 AP2 v0.2
 allowed-tools:
   - webmcp_status
   - webmcp_doctor
@@ -20,42 +20,42 @@ allowed-tools:
   - webmcp_negotiate_validate_move
   - webmcp_reputation_evaluate
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
   extension: "io.modelcontextprotocol/skills"
   surface: "chrome-160-document-model-context"
-  commerce_profile: "A2A-1.0-UCP-E-000006-AP2-x402-ERC8004"
+  commerce_profile: "A2A-1.0-DPoP-UCP-E-000006-AP2v0.2-x402v2-ERC8004"
 ---
 
-# WebMCP Gate Zero-Trust, Negotiation & Reputation Playbook (`v0.3.0`)
+# WebMCP Gate Zero-Trust, Verified Kernel, Negotiation & Reputation Playbook (`v0.4.0`)
 
-Operate Chrome 149-162 `document.modelContext` (WebMCP) pages over loopback CDP and execute deterministic Google A2A v1.0 + UCP/AP2 sales, zero-knowledge multi-round B2B negotiations, and KYA/ERC-8004 receipt-backed reputation checks without exposing host context to tool-manifest poisoning, mid-session schema rug-pulls, BATNA leakage, or credential exfiltration.
+Operate Chrome 149-162 `document.modelContext` (WebMCP) pages over loopback CDP and execute deterministic Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales, server-sealed Behavioral-DP multi-round B2B negotiations, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation checks mediated by a **252-theorem Lean 4 Verified Security Kernel** (`verified_kernel::capabilities::*`).
 
 ## Configuration (Environment Variables)
-- `WEBMCP_GATE_CDP_URL`: Loopback WebSocket URL (default `ws://127.0.0.1:9222/devtools/browser`; automatically resolves `/json/list` to allowlisted `type == "page"` tabs).
-- `WEBMCP_GATE_ALLOWED_DOMAINS`: Comma-separated HTTPS domains allowlisted for discovery/invocation (empty = fail closed).
-- `WEBMCP_GATE_FORBIDDEN_CALLERS`: Optional comma-separated additional caller identifiers excluded from execution.
-- `WEBMCP_GATE_ALLOW_LOOPBACK_HTTP_TESTING`: Set `true` only for local `http://127.0.0.1:<safe_port>` / `http://[::1]:<safe_port>` dev testing.
-- `WEBMCP_GATE_ENABLE_AP2_GATED_SALES`: Fail-closed default `false`; set `true` only when executing AP2-mandate-gated sales flows.
+- `WEBMCP_GATE_CDP_URL`: Loopback WebSocket URL (default `ws://127.0.0.1:9222/devtools/browser`; enforces `/devtools/(browser|page/<id>)` grammar and pins `/json/list` `(host, port)`).
+- `WEBMCP_GATE_ALLOWED_DOMAINS`: Comma-separated RFC 6454 HTTPS domains allowlisted for discovery/invocation (empty = fail closed).
+- `WEBMCP_GATE_FORBIDDEN_CALLERS` / `WEBMCP_GATE_AUTHENTICATED_CALLER`: Universal 15-tool `CanonicalCallerId` denylist and host-attested MCP caller principal (`SOTA-07`).
+- `WEBMCP_GATE_ALLOW_LOOPBACK_HTTP_TESTING`: Set `true` only for local `http://127.0.0.1:<safe_port>` / `http://[::1]:<safe_port>` harnesses (requires explicit `host:port` allowlisting).
+- `WEBMCP_GATE_ENABLE_AP2_GATED_SALES`: Fail-closed default `false`; set `true` only when executing Phase 2 AP2-mandate-gated sales flows.
+- `WEBMCP_GATE_KEY_FILE` / `WEBMCP_GATE_NEGOTIATION_PROFILES_FILE`: Server-side `Zeroizing` Ed25519 seed custody and operator-sealed `SealedNegotiationProfile` definitions (`RT-03`).
 
-## 1. Pre-Flight Loopback & Origin Verification
-1. Call `webmcp_doctor` before any browser interaction to confirm loopback-only CDP (`127.0.0.1`/`[::1]`), reserved port rejection (`3000`, `5432`, `7474`, `7687`, `8080`), forbidden-caller exclusion, and explicit `allowed_https_domains`.
+## 1. Pre-Flight Loopback, Caller & Origin Verification
+1. Call `webmcp_doctor` (passing `caller_id` when caller policy is active) before any browser interaction to confirm loopback-only CDP (`127.0.0.1`/`[::1]`), reserved port rejection (`3000`, `5432`, `7474`, `7687`, `8080`), universal 15-tool caller enforcement, and explicit `allowed_https_domains`.
 
-## 2. Progressive Tool Disclosure & Rug-Pull Pinning (`CVE-2025-54136` Defense)
-1. Call `webmcp_discover_tools` to discover Chrome 160 `WebMCP` / `document.modelContext` tools and pin their RFC 8785 JCS + BLAKE3 digests (`schema_jcs_blake3`) into the session `PinnedToolRegistry`.
-2. Query `webmcp_search_tools` with `detail_level: "names_only"` or `"summary"` instead of loading raw JSON Schemas upfront.
-3. Inspect a single candidate tool via `webmcp_inspect_tool(origin, tool_name)` on demand.
-4. Pass `origin`, `tool_name`, and `expected_schema_jcs_blake3` to `webmcp_invoke_readonly_tool` (plus optional `catalog_filter` for out-of-context SKU filtering) so any 1-bit mid-session schema or annotation drift aborts fail-closed with `ToolRugPullDetected`.
+## 2. Progressive Tool Disclosure & Pinned-Only Rug-Pull Defense (`CVE-2025-54136`, `RT-08`, `SOTA-06`)
+1. Call `webmcp_discover_tools({ caller_id, preferred_origin })` to discover Chrome 160 `WebMCP` / `document.modelContext` tools via isolated V8 worlds (`Page.createIsolatedWorld`) and pin their 8-field RFC 8785 JCS + BLAKE3 digests (`schema_jcs_blake3`) and `nav_epoch` into the session `PinnedToolRegistry`.
+2. Query `webmcp_search_tools({ query, detail_level: "names_only" | "summary" })` instead of loading raw JSON Schemas upfront.
+3. Inspect a single candidate tool via `webmcp_inspect_tool({ origin, tool_name })` on demand.
+4. Call `webmcp_invoke_readonly_tool({ caller_id, origin, tool_name, expected_schema_jcs_blake3, capability_token, input, catalog_filter? })` — the legacy unpinned `"tool"` parameter is removed in `v0.4.0`. Every invocation verifies the `nav_epoch`-bound `capability_token` issued during discovery, re-verifies the live browser descriptor on the exact-origin tab, and wraps decoded-AST-scrubbed outputs inside 128-bit CSPRNG `<untrusted_webmcp_data_{nonce}>` spotlighting envelopes.
 
-## 3. SEP-2640 MCP Skills Delivery & Full Backward Compatibility (`2024-11-05`–`2025-11-25`)
-- `webmcp-gate` delivers 3 SHA-256-pinned skills (`webmcp-gate`, `webmcp-a2a-sales`, `webmcp-a2a-negotiator`) via `io.modelcontextprotocol/skills` (`skills/list`, `skills/get` by `uri` or `name`) alongside universal `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, and `prompts/get`.
-- Negotiates `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` cleanly, version-gating `capabilities.extensions`, `outputSchema`, `annotations`, and `structuredContent`, emitting JSON fallback in `content[1].text` on success, and omitting `structuredContent` when `isError: true`.
+## 3. SEP-2640 MCP Skills, Signed Provenance & 4-Version Compatibility (`2024-11-05`–`2025-11-25`)
+- Delivers 3 SHA-256-pinned skills (`webmcp-gate`, `webmcp-a2a-sales`, `webmcp-a2a-negotiator`) with `mcp-skill-manifest+jws` `allowed_tools` provenance via `skills/list` & `skills/get` alongside `resources/*`, `prompts/*`, and MCP `2025-11-25` `elicitation/create` HITL bridging.
+- Negotiates `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, enforcing a `4 MiB` JSON-RPC line cap, version-gating `capabilities.extensions`, `outputSchema`, `annotations`, and `structuredContent`, emitting JSON fallback in `content[1].text`, and omitting `structuredContent` on `isError: true`.
 
-## 4. Two-Brain Zero-Knowledge Negotiation & KYA/ERC-8004 Reputation (`v0.3.0`)
-1. Evaluate Buyer/Seller trust before trading via `webmcp_reputation_evaluate` (receipt-backed integer scoring `0..=100`, pairwise anti-Sybil decay `100%/50%/25%/10%/0%`, 2-node/3-node circular wash-trading detection, ERC-8004 owner-epoch isolation, and rug-pull quarantine).
-2. Brief negotiating LLM advisors via `webmcp_negotiate_brief` (`RedactedNegotiationView` + OWASP ASI07 inbound rationale firewall; zero BATNA numbers in LLM context).
-3. Validate & Ed25519-sign every advisor move via `webmcp_negotiate_validate_move` (Safe YAML `GovernanceYamlRules`, Lean 4-proved `u128` ceiling gross-margin floor, Give-Get rules, outbound DLP + `SemanticRiskClassifier`, DoA HITL escalation, and bounded-round `WalkawayBatna`).
+## 4. Server-Sealed Behavioral-DP Negotiation & Gate-Verified Dinic Reputation (`v0.4.0`)
+1. Evaluate Buyer/Seller trust via `webmcp_reputation_evaluate({ caller_id?, agent_id, role, proposed_hnp?, requested_rail?, verified_attestations? })` against the persistent gate-key-bound `ReputationLedger`. Only gate-signed `{ settlement_receipt, attestation }` bundles (`webmcp-audit-receipt+jws` + registered cross-company KYA attestors) are admitted, bounded by Dinic Max-Flow Min-Cut Sybil caps (`SOTA-12`), `$10.00` settlement floors, and `2 <= k <= 6` rolling `30d` flow wash detection.
+2. Brief negotiating LLM advisors via `webmcp_negotiate_brief({ caller_id?, negotiation_id, policy_profile_id, sku?, counterparty_proposal? })` — BATNA ceilings, cost bases, and `governance_yaml` are strictly server-sealed inside `policy_profile_id` (e.g., `"default-buyer-usd"`, `"default-seller-usd"`).
+3. Validate & sign every move via `webmcp_negotiate_validate_move({ caller_id?, negotiation_id, policy_profile_id, advisor_move, counterparty_proposal? })` enforcing stateful round progression, true `u128` GAAP gross margin, monotonic 4-tier gross-list DoA (`EscalateToHitl` + signed `DoaHitlApprovalTicket`), Behavioral-DP `25 bps` ticks + keyed-BLAKE3 jitter + 3-retry lockout, and UTS #39 word/homoglyph-aware outbound DLP.
 
-## 5. Google A2A v1.0 + UCP/AP2 Sales Invariants & 4/4 Simulations
-1. Generate normative Google A2A v1.0 Seller `AgentCard` JSON (`UCP-E-000006` `dev.ucp.common.payment.ap2_mandate` + `x402` v2) via `webmcp_agent_card` and route stateful 8-state tasks via `webmcp_a2a_rpc`.
-2. Render Chrome 149-162 Seller surfaces via `webmcp_render_seller_surface` (Origin Trial `4163014905550602241` 1P vs 3P, `Permissions-Policy`, consequential declarative `<form toolname>`, and imperative `waitForToolsUntil` JS).
-3. Run `webmcp_run_commerce_simulation` (`all`) to verify all 4 deterministic Ed25519-sealed scenarios (`b2b-rfp`, `hnp-restock`, `adversarial-defense`, `negotiated-reputation-trade`).
+## 5. Authenticated Google A2A v1.0 + DPoP + UCP/AP2 v0.2 Sales & 4/4 Simulations
+1. Generate SSRF-validated Google A2A v1.0 Seller `AgentCard` JSON (`UCP-E-000006` + `x402` v1/v2) via `webmcp_agent_card` and route authenticated tasks via `webmcp_a2a_rpc({ caller_id?, company_id?, caller_kid?, dpop_proof?, extension_header?, request })` (`handle_a2a_jsonrpc_with_context` requiring real DPoP/`x402` auth and `AdmittedAp2Settlement` witnesses — never boolean `hitlApproved` flags).
+2. Render Chrome 149-162 Seller surfaces via `webmcp_render_seller_surface` and run `webmcp_run_commerce_simulation({ scenario: "all" })` to verify all 4 deterministic scenarios sealed with `webmcp-simulation-receipt+jws`.
