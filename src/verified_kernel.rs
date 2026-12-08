@@ -1498,10 +1498,16 @@ mod kani_proofs {
             s.push(char::from(b));
         }
         if let Ok(pid) = PrincipalId::parse(&s) {
-            assert_eq!(PrincipalId::parse(pid.as_str()), Ok(pid));
+            assert!(matches!(
+                PrincipalId::parse(pid.as_str()),
+                Ok(ref pid2) if pid2.as_str() == pid.as_str()
+            ));
         }
         if let Ok(cid) = CanonicalCallerId::parse(&s) {
-            assert_eq!(CanonicalCallerId::parse(cid.as_str()), Ok(cid));
+            assert!(matches!(
+                CanonicalCallerId::parse(cid.as_str()),
+                Ok(ref cid2) if cid2.as_str() == cid.as_str()
+            ));
         }
     }
 }
