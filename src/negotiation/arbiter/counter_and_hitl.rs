@@ -4,25 +4,61 @@ use crate::attestation::Ed25519Identity;
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_sha256_hex;
 use crate::sales::CartMandate;
+use crate::types::{CompanyId, PrincipalId};
 use crate::verified_kernel::capabilities::ValidatedNegotiationMove;
-use crate::verified_kernel::decide_negotiation_move;
+use crate::verified_kernel::{concession_cap_for_round_1indexed, decide_negotiation_move};
 
 use crate::negotiation::*;
-use super::engine::{quantize_buyer_discount_in_bounds, quantize_seller_discount_in_bounds};
+use super::engine::{quantize_buyer_discount_on_grid, quantize_seller_discount_on_grid};
 
 impl NegotiationArbiter {
-    pub(super) fn mint_negotiation_move_witness(
+    pub(in crate::negotiation) fn mint_negotiation_move_witness(
         &self,
         session: &NegotiationSession,
         advisor_move: &GeminiAdvisorMove,
         next_round: u32,
         max_rounds: u32,
     ) -> Result<ValidatedNegotiationMove, WebMcpGateError> {
+        // Enforce proved 1-indexed concession decay from `verified_kernel` whenever a prior self
+        // offer exists (`RT2-34`).
+        let round_decay_cap = concession_cap_for_round_1indexed(
+            self.batna.max_concession_per_round_bps,
+            self.batna.concession_decay_bps,
+            next_round,
+        )
+        .map_err(|_| opaque_envelope_violation())?;
+        if advisor_move.action != NegotiationAction::Accept
+            && let Some(prev) = &session.last_self_parameters
+        {
+            let concession_bps = match self.batna.role {
+                NegotiationRole::Seller => advisor_move
+                    .proposed_parameters
+                    .discount_bps
+                    .saturating_sub(prev.discount_bps),
+                NegotiationRole::Buyer => prev
+                    .discount_bps
+                    .saturating_sub(advisor_move.proposed_parameters.discount_bps),
+            };
+            if concession_bps > round_decay_cap {
+                return Err(opaque_envelope_violation());
+            }
+        }
+
         let (buyer_max_total_minor, seller_min_unit_price_minor) =
             match self.batna.verified_reservation_limit()? {
                 ReservationLimit::BuyerMaxTotalMinor(v) => (Some(v.get()), None),
                 ReservationLimit::SellerMinUnitPriceMinor(v) => (None, Some(v.get())),
             };
+        // Only apply Seller GAAP cost/margin floor when this arbiter's role is `Seller` (`RT2-34`).
+        let seller_cost_and_min_margin_bps = match self.batna.role {
+            NegotiationRole::Seller => Some((
+                self.governance_policy
+                    .gross_margin_floor
+                    .unit_cost_basis_minor,
+                self.governance_policy.gross_margin_floor.min_margin_bps,
+            )),
+            NegotiationRole::Buyer => None,
+        };
         let kernel_doa_policy = self.governance_policy.kernel_doa_policy();
         decide_negotiation_move(
             session.current_round,
@@ -35,12 +71,7 @@ impl NegotiationArbiter {
             advisor_move.proposed_parameters.discount_bps,
             self.governance_policy.cfo_approval_discount_bps,
             0,
-            Some((
-                self.governance_policy
-                    .gross_margin_floor
-                    .unit_cost_basis_minor,
-                self.governance_policy.gross_margin_floor.min_margin_bps,
-            )),
+            seller_cost_and_min_margin_bps,
             buyer_max_total_minor,
             seller_min_unit_price_minor,
             &kernel_doa_policy,
@@ -98,11 +129,11 @@ impl NegotiationArbiter {
     }
 
     /// Resumes and signs a DoA-escalated negotiation move (`SalesManager`, `Director`, or
-    /// `CfoOrVpFinance`) using a cryptographically verified [`DoaHitlApprovalTicket`]
-    /// ([`JwsArtifactTyp::A2aDoaHitlTicket`]), emitting
-    /// [`WebMcpGateError::GovernanceEscalationRequired`] fail-closed whenever an advisor attempts
-    /// to force an unapproved, untrusted, expired, replayed, lower-tier, or parameter-tampered
-    /// `EscalateToHitl` move (`RT-41`).
+    /// `CfoOrVpFinance`) using a cryptographically pre-verified [`DoaHitlApprovalTicket`]
+    /// ([`JwsArtifactTyp::A2aDoaHitlTicket`]), verifying ticket authenticity, non-replay, key
+    /// separation (`approver_vk != agent_vk`), and move/rationale binding **before** evaluating
+    /// private BATNA or GAAP margin bounds, and routing all bound checks through stateful retry
+    /// lockout (`RT-41`, `RT2-09`, `RT2-27`).
     #[allow(clippy::too_many_arguments)]
     pub fn resume_hitl_escalated_move(
         &self,
@@ -114,33 +145,32 @@ impl NegotiationArbiter {
         now_unix: u64,
         classifier: Option<&dyn SemanticRiskClassifier>,
     ) -> Result<NegotiationProposal, WebMcpGateError> {
+        if now_unix == 0 {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "resume_hitl_escalated_move requires non-zero now_unix (RT2-09)"
+                    .to_string(),
+            });
+        }
+        if session.lifecycle.is_terminal() {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "session is in terminal lifecycle state and rejects HITL resume (RT2-09)"
+                    .to_string(),
+            });
+        }
         if advisor_move.action == NegotiationAction::RejectWalkaway {
             return Err(WebMcpGateError::NegotiationPolicyViolation {
                 reason: "RejectWalkaway move cannot be resumed as a signed HITL proposal"
                     .to_string(),
             });
         }
-        let decision = self.validate_and_sign_advisor_move(
-            session,
-            advisor_move,
-            agent_signer,
-            now_unix,
-            classifier,
-        )?;
-        let required_role = match decision {
-            NegotiationDecision::SignedProposal(proposal) => return Ok(proposal),
-            NegotiationDecision::WalkawayBatna { reason, .. } => {
-                return Err(WebMcpGateError::NegotiationPolicyViolation { reason });
-            }
-            NegotiationDecision::EscalateToHitl { required_role, .. } => required_role,
-        };
 
-        let required_role_str = required_role.as_role_str().to_string();
+        // `RT2-09`: Verify `doa_ticket` cryptographically BEFORE evaluating private BATNA or GAAP
+        // margin bounds so unauthenticated probes cannot extract 1-bit BATNA/margin oracle answers!
         let Some(ticket) = doa_ticket else {
             return Err(WebMcpGateError::GovernanceEscalationRequired {
-                required_role: required_role_str.clone(),
+                required_role: "doa_hitl_approver".to_string(),
                 reason: format!(
-                    "unapproved EscalateToHitl move for negotiation '{}' requires signed DoaHitlApprovalTicket for tier '{required_role_str}'",
+                    "unapproved EscalateToHitl move for negotiation '{}' requires signed DoaHitlApprovalTicket (RT2-09)",
                     session.negotiation_id
                 ),
             });
@@ -148,7 +178,7 @@ impl NegotiationArbiter {
 
         if session.spent_doa_ticket_ids.contains(&ticket.ticket_id) {
             return Err(WebMcpGateError::GovernanceEscalationRequired {
-                required_role: required_role_str,
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
                 reason: format!(
                     "DoaHitlApprovalTicket '{}' has already been consumed in session '{}'",
                     ticket.ticket_id, session.negotiation_id
@@ -166,21 +196,103 @@ impl NegotiationArbiter {
             trusted_doa_approvers.get(&ticket.approver_kid)
         else {
             return Err(WebMcpGateError::GovernanceEscalationRequired {
-                required_role: required_role_str,
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
                 reason: format!(
                     "untrusted DoaHitlApprovalTicket approver_kid '{}' for negotiation '{}'",
                     ticket.approver_kid, session.negotiation_id
                 ),
             });
         };
+        if approver_vk == agent_signer.verifying_key_bytes() {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
+                reason: "DoA approver verifying key must be distinct from agent_signer key (RT2-27)"
+                    .to_string(),
+            });
+        }
 
         ticket
             .verify_signature(&approver_vk, now_unix)
             .map_err(|e| WebMcpGateError::GovernanceEscalationRequired {
-                required_role: required_role_str.clone(),
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
                 reason: format!("invalid or expired DoaHitlApprovalTicket signature: {e}"),
             })?;
 
+        let next_round = session.current_round.checked_add(1).ok_or_else(|| {
+            WebMcpGateError::NegotiationPolicyViolation {
+                reason: "negotiation round counter overflow".to_string(),
+            }
+        })?;
+        let policy_hash = self.governance_policy.compute_policy_jcs_blake3()?;
+        let expected_move_hash = self.compute_escalated_move_hash_sha256(session, advisor_move)?;
+        if ticket.negotiation_id != session.negotiation_id
+            || ticket.round != next_round
+            || ticket.governance_policy_hash != policy_hash
+            || ticket.proposal_hash_sha256 != expected_move_hash
+        {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
+                reason:
+                    "DoaHitlApprovalTicket claim mismatch against negotiation_id, round, governance_policy_hash, or proposal_hash_sha256"
+                        .to_string(),
+            });
+        }
+
+        // Verify optional scoped ticket ceilings and rationale digest if present (`RT2-27`).
+        if let Some(max_disc) = ticket.max_approved_discount_bps
+            && advisor_move.proposed_parameters.discount_bps > max_disc
+        {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
+                reason: "advisor move discount_bps exceeds DoaHitlApprovalTicket max_approved_discount_bps (RT2-27)"
+                    .to_string(),
+            });
+        }
+        if let Some(max_total) = ticket.max_approved_total_minor
+            && advisor_move.proposed_parameters.total_minor > max_total
+        {
+            return Err(WebMcpGateError::GovernanceEscalationRequired {
+                required_role: ticket.approved_doa_tier.as_role_str().to_string(),
+                reason: "advisor move total_minor exceeds DoaHitlApprovalTicket max_approved_total_minor (RT2-27)"
+                    .to_string(),
+            });
+        }
+        if let Some(ref expected_rat_digest) = ticket.rationale_digest_blake3 {
+            let actual_rat_digest =
+                Self::compute_escalated_rationale_digest_blake3(&advisor_move.rationale)?;
+            if actual_rat_digest.as_str() != expected_rat_digest {
+                return Err(WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: ticket.approved_doa_tier.as_role_str().to_string(),
+                    reason:
+                        "advisor move rationale digest mismatch against DoaHitlApprovalTicket (RT2-27)"
+                            .to_string(),
+                });
+            }
+        }
+
+        // Route all private BATNA, GAAP margin, and governance bound checks through the stateful
+        // retry-lockout path (`RT2-09`).
+        let decision = self.validate_and_sign_advisor_move_stateful(
+            session,
+            advisor_move,
+            agent_signer,
+            now_unix,
+            classifier,
+        )?;
+        let required_role = match decision {
+            NegotiationDecision::SignedProposal(_) => {
+                return Err(WebMcpGateError::NegotiationPolicyViolation {
+                    reason: "Autonomous-tier moves cannot be resumed via resume_hitl_escalated_move (RT2-09)"
+                        .to_string(),
+                });
+            }
+            NegotiationDecision::WalkawayBatna { reason, .. } => {
+                return Err(WebMcpGateError::NegotiationPolicyViolation { reason });
+            }
+            NegotiationDecision::EscalateToHitl { required_role, .. } => required_role,
+        };
+
+        let required_role_str = required_role.as_role_str().to_string();
         if approver_max_tier < ticket.approved_doa_tier || ticket.approved_doa_tier < required_role
         {
             return Err(WebMcpGateError::GovernanceEscalationRequired {
@@ -190,26 +302,6 @@ impl NegotiationArbiter {
                     ticket.approved_doa_tier.as_role_str(),
                     approver_max_tier.as_role_str()
                 ),
-            });
-        }
-
-        let next_round = session.current_round.checked_add(1).ok_or_else(|| {
-            WebMcpGateError::NegotiationPolicyViolation {
-                reason: "negotiation round counter overflow".to_string(),
-            }
-        })?;
-        let gov = self.evaluate_arbiter_governance(&advisor_move.proposed_parameters)?;
-        let expected_move_hash = self.compute_escalated_move_hash_sha256(session, advisor_move)?;
-        if ticket.negotiation_id != session.negotiation_id
-            || ticket.round != next_round
-            || ticket.governance_policy_hash != gov.policy_jcs_blake3
-            || ticket.proposal_hash_sha256 != expected_move_hash
-        {
-            return Err(WebMcpGateError::GovernanceEscalationRequired {
-                required_role: required_role_str,
-                reason:
-                    "DoaHitlApprovalTicket claim mismatch against negotiation_id, round, governance_policy_hash, or proposal_hash_sha256"
-                        .to_string(),
             });
         }
 
@@ -231,13 +323,257 @@ impl NegotiationArbiter {
             advisor_move,
             move_witness,
             clean_rationale,
-            gov.policy_jcs_blake3,
+            policy_hash,
             agent_signer,
             now_unix,
         )?;
         session
             .spent_doa_ticket_ids
             .insert(ticket.ticket_id.clone());
+        Ok(proposal)
+    }
+
+    /// Strictly hardened HITL resume entrypoint requiring a mandatory non-optional
+    /// `&DoaHitlApprovalTicket`, tenant- and policy-scoped [`DoaApproverKeyRecord`]s with key
+    /// separation (`approver_vk != agent_vk`), non-evicting [`SpentDoaTicketLedger`], full
+    /// counterparty/discount/total/rationale binding, and stateful retry lockout on all failed
+    /// attempts (`RT2-09`, `RT2-27`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_hitl_escalated_move_verified(
+        &self,
+        session: &mut NegotiationSession,
+        advisor_move: &GeminiAdvisorMove,
+        doa_ticket: &DoaHitlApprovalTicket,
+        company_id: &CompanyId,
+        expected_counterparty: Option<&PrincipalId>,
+        trusted_doa_approvers: &BTreeMap<String, DoaApproverKeyRecord>,
+        spent_tickets: &mut SpentDoaTicketLedger,
+        agent_signer: &Ed25519Identity,
+        now_unix: u64,
+        classifier: Option<&dyn SemanticRiskClassifier>,
+    ) -> Result<NegotiationProposal, WebMcpGateError> {
+        if now_unix == 0 {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "resume_hitl_escalated_move_verified requires non-zero now_unix (RT2-09)"
+                    .to_string(),
+            });
+        }
+        if session.lifecycle.is_terminal() {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "session is in terminal lifecycle state and rejects HITL resume (RT2-09)"
+                    .to_string(),
+            });
+        }
+        if session.round_retry_count > MAX_ADVISOR_RETRIES_PER_ROUND
+            || session.total_rejected_retries > MAX_SESSION_TOTAL_RETRIES
+        {
+            session.lifecycle = SessionLifecycle::WalkedAway;
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: PolicyViolationCode::SessionLockedMaxRetries
+                    .as_str()
+                    .to_string(),
+            });
+        }
+        if advisor_move.action == NegotiationAction::RejectWalkaway {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "RejectWalkaway move cannot be resumed as a signed HITL proposal"
+                    .to_string(),
+            });
+        }
+
+        let record_failure_and_check_lockout = |sess: &mut NegotiationSession, err: WebMcpGateError| {
+            sess.round_retry_count = sess.round_retry_count.saturating_add(1);
+            sess.total_rejected_retries = sess.total_rejected_retries.saturating_add(1);
+            if sess.round_retry_count > MAX_ADVISOR_RETRIES_PER_ROUND
+                || sess.total_rejected_retries > MAX_SESSION_TOTAL_RETRIES
+            {
+                sess.lifecycle = SessionLifecycle::WalkedAway;
+                return WebMcpGateError::NegotiationPolicyViolation {
+                    reason: PolicyViolationCode::SessionLockedMaxRetries
+                        .as_str()
+                        .to_string(),
+                };
+            }
+            err
+        };
+
+        if spent_tickets.is_spent(company_id, &doa_ticket.ticket_id, now_unix)
+            || session.spent_doa_ticket_ids.contains(&doa_ticket.ticket_id)
+        {
+            return Err(record_failure_and_check_lockout(
+                session,
+                WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: doa_ticket.approved_doa_tier.as_role_str().to_string(),
+                    reason: format!(
+                        "DoaHitlApprovalTicket '{}' has already been consumed (RT2-27)",
+                        doa_ticket.ticket_id
+                    ),
+                },
+            ));
+        }
+
+        let Some(approver_rec) = trusted_doa_approvers.get(&doa_ticket.approver_kid) else {
+            return Err(record_failure_and_check_lockout(
+                session,
+                WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: doa_ticket.approved_doa_tier.as_role_str().to_string(),
+                    reason: format!(
+                        "untrusted DoaHitlApprovalTicket approver_kid '{}' (RT2-27)",
+                        doa_ticket.approver_kid
+                    ),
+                },
+            ));
+        };
+        if approver_rec.company_id != *company_id
+            || approver_rec.approver_kid != doa_ticket.approver_kid
+            || approver_rec.verifying_key == agent_signer.verifying_key_bytes()
+            || (!approver_rec.allowed_policy_ids.is_empty()
+                && !approver_rec
+                    .allowed_policy_ids
+                    .contains(&self.governance_policy.policy_id))
+        {
+            return Err(record_failure_and_check_lockout(
+                session,
+                WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: doa_ticket.approved_doa_tier.as_role_str().to_string(),
+                    reason:
+                        "DoaApproverKeyRecord company, policy scope, or key separation check failed (RT2-27)"
+                            .to_string(),
+                },
+            ));
+        }
+
+        if let Err(e) = doa_ticket.verify_signature(&approver_rec.verifying_key, now_unix) {
+            return Err(record_failure_and_check_lockout(
+                session,
+                WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: doa_ticket.approved_doa_tier.as_role_str().to_string(),
+                    reason: format!("invalid or expired DoaHitlApprovalTicket signature: {e}"),
+                },
+            ));
+        }
+
+        let next_round = session.current_round.checked_add(1).ok_or_else(|| {
+            WebMcpGateError::NegotiationPolicyViolation {
+                reason: "negotiation round counter overflow".to_string(),
+            }
+        })?;
+        let policy_hash = self.governance_policy.compute_policy_jcs_blake3()?;
+        let expected_move_hash = self.compute_escalated_move_hash_sha256(session, advisor_move)?;
+        let actual_rat_digest =
+            Self::compute_escalated_rationale_digest_blake3(&advisor_move.rationale)?;
+
+        // Enforce mandatory scoped bindings (`RT2-27`).
+        let counterparty_ok = match (expected_counterparty, doa_ticket.counterparty_id.as_deref()) {
+            (Some(exp), Some(actual)) => exp.as_str() == actual,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let discount_ok = doa_ticket
+            .max_approved_discount_bps
+            .is_none_or(|max_d| advisor_move.proposed_parameters.discount_bps <= max_d);
+        let total_ok = doa_ticket
+            .max_approved_total_minor
+            .is_none_or(|max_t| advisor_move.proposed_parameters.total_minor <= max_t);
+        let rationale_ok = doa_ticket
+            .rationale_digest_blake3
+            .as_deref()
+            .is_none_or(|exp| exp == actual_rat_digest.as_str());
+
+        if doa_ticket.negotiation_id != session.negotiation_id
+            || doa_ticket.round != next_round
+            || doa_ticket.governance_policy_hash != policy_hash
+            || doa_ticket.proposal_hash_sha256 != expected_move_hash
+            || !counterparty_ok
+            || !discount_ok
+            || !total_ok
+            || !rationale_ok
+        {
+            return Err(record_failure_and_check_lockout(
+                session,
+                WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: doa_ticket.approved_doa_tier.as_role_str().to_string(),
+                    reason:
+                        "DoaHitlApprovalTicket scoped claim mismatch (session, counterparty, discount/total ceiling, or rationale digest) (RT2-27)"
+                            .to_string(),
+                },
+            ));
+        }
+
+        let decision = self.validate_and_sign_advisor_move_stateful(
+            session,
+            advisor_move,
+            agent_signer,
+            now_unix,
+            classifier,
+        )?;
+        let required_role = match decision {
+            NegotiationDecision::SignedProposal(_) => {
+                return Err(record_failure_and_check_lockout(
+                    session,
+                    WebMcpGateError::NegotiationPolicyViolation {
+                        reason:
+                            "Autonomous-tier moves cannot be resumed via resume_hitl_escalated_move_verified (RT2-09)"
+                                .to_string(),
+                    },
+                ));
+            }
+            NegotiationDecision::WalkawayBatna { reason, .. } => {
+                return Err(WebMcpGateError::NegotiationPolicyViolation { reason });
+            }
+            NegotiationDecision::EscalateToHitl { required_role, .. } => required_role,
+        };
+
+        let required_role_str = required_role.as_role_str().to_string();
+        if approver_rec.max_tier < doa_ticket.approved_doa_tier
+            || doa_ticket.approved_doa_tier < required_role
+        {
+            return Err(record_failure_and_check_lockout(
+                session,
+                WebMcpGateError::GovernanceEscalationRequired {
+                    required_role: required_role_str.clone(),
+                    reason: format!(
+                        "DoaHitlApprovalTicket tier '{}' (approver ceiling '{}') is insufficient for required tier '{required_role_str}'",
+                        doa_ticket.approved_doa_tier.as_role_str(),
+                        approver_rec.max_tier.as_role_str()
+                    ),
+                },
+            ));
+        }
+
+        let active_clf: &dyn SemanticRiskClassifier =
+            classifier.unwrap_or_else(|| self.classifier.as_ref());
+        let clean_rationale = sanitize_negotiation_text_with_classifier(
+            "advisor_move.rationale",
+            &advisor_move.rationale,
+            active_clf,
+        )?;
+        let move_witness = self.mint_negotiation_move_witness(
+            session,
+            advisor_move,
+            next_round,
+            self.effective_max_rounds(),
+        )?;
+        let proposal = self.sign_validated_move_proposal(
+            session,
+            advisor_move,
+            move_witness,
+            clean_rationale,
+            policy_hash,
+            agent_signer,
+            now_unix,
+        )?;
+        spent_tickets.record_spent(
+            company_id,
+            &doa_ticket.ticket_id,
+            now_unix,
+            doa_ticket.expires_at_unix,
+        )?;
+        if session.spent_doa_ticket_ids.len() < MAX_SESSION_SPENT_DOA_TICKETS {
+            session
+                .spent_doa_ticket_ids
+                .insert(doa_ticket.ticket_id.clone());
+        }
         Ok(proposal)
     }
 
@@ -397,12 +733,23 @@ impl NegotiationArbiter {
                     .min()
                     .unwrap_or(BPS_DENOMINATOR);
                 let effective_cap = policy_discount_cap.min(tier_cap);
+                // `RT2-26`: Pre-quantize Seller effective cap DOWN onto the `25 bps` grid so
+                // terminal concessions never snap to an off-grid 1-bps reservation/margin floor.
+                let effective_cap_q = (effective_cap / CONCESSION_TICK_QUANTIZATION_BPS)
+                    * CONCESSION_TICK_QUANTIZATION_BPS;
 
                 let candidate = if let Some(prev) = &session.last_self_parameters {
+                    if prev.discount_bps >= effective_cap_q {
+                        return Ok(GeminiAdvisorMove {
+                            action: NegotiationAction::RejectWalkaway,
+                            proposed_parameters: sku_base_params.clone(),
+                            rationale: UNIFORM_WALKAWAY_RATIONALE.to_string(),
+                        });
+                    }
                     let ceil_this_round = prev
                         .discount_bps
                         .saturating_add(round_cap_bps)
-                        .min(effective_cap);
+                        .min(effective_cap_q);
                     let cp_ceil = latest_counterparty.map_or(ceil_this_round, |cp| {
                         cp.parameters.discount_bps.min(ceil_this_round)
                     });
@@ -414,14 +761,29 @@ impl NegotiationArbiter {
                     let stepped = prev.discount_bps.saturating_add(step_bps);
                     let bounded_by_cp = latest_counterparty
                         .map_or(stepped, |cp| stepped.min(cp.parameters.discount_bps));
-                    quantize_seller_discount_in_bounds(
+                    let Some(q) = quantize_seller_discount_on_grid(
                         bounded_by_cp.min(ceil_this_round),
                         min_allowed,
                         ceil_this_round,
-                    )
+                    ) else {
+                        return Ok(GeminiAdvisorMove {
+                            action: NegotiationAction::RejectWalkaway,
+                            proposed_parameters: sku_base_params.clone(),
+                            rationale: UNIFORM_WALKAWAY_RATIONALE.to_string(),
+                        });
+                    };
+                    q
                 } else {
-                    let open_target = sku_base_params.discount_bps.min(effective_cap);
-                    quantize_seller_discount_in_bounds(open_target, 0, effective_cap)
+                    let open_target = sku_base_params.discount_bps.min(effective_cap_q);
+                    let Some(q) = quantize_seller_discount_on_grid(open_target, 0, effective_cap_q)
+                    else {
+                        return Ok(GeminiAdvisorMove {
+                            action: NegotiationAction::RejectWalkaway,
+                            proposed_parameters: sku_base_params.clone(),
+                            rationale: UNIFORM_WALKAWAY_RATIONALE.to_string(),
+                        });
+                    };
+                    q
                 };
 
                 // Pareto multi-issue adjustment: trade faster payment / slightly wider SLA for discount.
@@ -495,7 +857,15 @@ impl NegotiationArbiter {
                     .max_autonomous_discount_bps
                     .min(tier_cap);
 
-                if min_discount_for_batna > upper_cap {
+                // `RT2-26`: Pre-quantize Buyer BATNA minimum discount UP and upper cap DOWN onto
+                // the `25 bps` grid so off-grid 1-bps BATNA ceilings never leak on the wire.
+                let min_discount_q = min_discount_for_batna
+                    .div_ceil(CONCESSION_TICK_QUANTIZATION_BPS)
+                    .saturating_mul(CONCESSION_TICK_QUANTIZATION_BPS);
+                let upper_cap_q =
+                    (upper_cap / CONCESSION_TICK_QUANTIZATION_BPS) * CONCESSION_TICK_QUANTIZATION_BPS;
+
+                if min_discount_q > upper_cap_q {
                     return Ok(GeminiAdvisorMove {
                         action: NegotiationAction::RejectWalkaway,
                         proposed_parameters: sku_base_params.clone(),
@@ -504,54 +874,77 @@ impl NegotiationArbiter {
                 }
 
                 let candidate = if let Some(prev) = &session.last_self_parameters {
+                    if prev.discount_bps <= min_discount_q {
+                        return Ok(GeminiAdvisorMove {
+                            action: NegotiationAction::RejectWalkaway,
+                            proposed_parameters: sku_base_params.clone(),
+                            rationale: UNIFORM_WALKAWAY_RATIONALE.to_string(),
+                        });
+                    }
                     let floor_this_round = prev
                         .discount_bps
                         .saturating_sub(round_cap_bps)
-                        .max(min_discount_for_batna);
+                        .max(min_discount_q);
                     let cp_floor = latest_counterparty.map_or(floor_this_round, |cp| {
                         cp.parameters
                             .discount_bps
-                            .clamp(floor_this_round, upper_cap)
+                            .clamp(floor_this_round, upper_cap_q)
                     });
                     let max_allowed = prev
                         .discount_bps
                         .saturating_sub(min_step)
-                        .min(upper_cap)
+                        .min(upper_cap_q)
                         .max(floor_this_round)
                         .max(cp_floor);
                     let stepped = prev.discount_bps.saturating_sub(step_bps);
                     let bounded_by_cp = latest_counterparty
                         .map_or(stepped, |cp| stepped.max(cp.parameters.discount_bps));
-                    quantize_buyer_discount_in_bounds(
+                    let Some(q) = quantize_buyer_discount_on_grid(
                         bounded_by_cp.clamp(floor_this_round, max_allowed),
                         floor_this_round,
                         max_allowed,
-                    )
+                    ) else {
+                        return Ok(GeminiAdvisorMove {
+                            action: NegotiationAction::RejectWalkaway,
+                            proposed_parameters: sku_base_params.clone(),
+                            rationale: UNIFORM_WALKAWAY_RATIONALE.to_string(),
+                        });
+                    };
+                    q
                 } else {
-                    // `RT-26` & `SOTA-08`: NEVER clamp Buyer round-1 opening offer directly to
-                    // `min_discount_for_batna` (which leaked exact `buyer_max_total_minor` on
-                    // round 1 when `sku_base_params.discount_bps < min_discount_for_batna`).
-                    // Anchor instead from the public target (`sku_base_params.discount_bps` when
-                    // already admissible, or the public autonomous/anchor target `upper_cap`
-                    // minus deterministic keyed-BLAKE3 jitter)!
+                    // `RT-26`, `SOTA-08`, `RT2-26`: NEVER clamp Buyer round-1 opening offer to
+                    // unquantized `min_discount_for_batna`, and fix `.min(upper_cap_q)` so public
+                    // anchoring does not collapse unconditionally to `upper_cap`!
                     let public_anchor_disc =
                         min_discount_bps_meeting_max_unit(list_price, self.anchor_low_minor)
-                            .min(upper_cap);
+                            .min(upper_cap_q);
                     let public_open_target = if sku_base_params.discount_bps > 0
-                        && sku_base_params.discount_bps >= min_discount_for_batna
+                        && sku_base_params.discount_bps >= min_discount_q
                     {
-                        sku_base_params.discount_bps.min(upper_cap)
+                        sku_base_params.discount_bps.min(upper_cap_q)
                     } else {
-                        public_anchor_disc
-                            .max(upper_cap)
+                        let base_anchor = if public_anchor_disc >= min_discount_q {
+                            public_anchor_disc
+                        } else {
+                            upper_cap_q
+                        };
+                        base_anchor
+                            .min(upper_cap_q)
                             .saturating_sub(jitter_bps)
-                            .max(min_discount_for_batna)
+                            .max(min_discount_q)
                     };
-                    quantize_buyer_discount_in_bounds(
+                    let Some(q) = quantize_buyer_discount_on_grid(
                         public_open_target,
-                        min_discount_for_batna,
-                        upper_cap,
-                    )
+                        min_discount_q,
+                        upper_cap_q,
+                    ) else {
+                        return Ok(GeminiAdvisorMove {
+                            action: NegotiationAction::RejectWalkaway,
+                            proposed_parameters: sku_base_params.clone(),
+                            rationale: UNIFORM_WALKAWAY_RATIONALE.to_string(),
+                        });
+                    };
+                    q
                 };
 
                 // Buyer multi-issue Pareto concession: shorten Net terms toward Seller preference

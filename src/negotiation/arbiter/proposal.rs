@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::a2a::{A2aArtifact, TaskState};
@@ -5,7 +7,7 @@ use crate::attestation::{Ed25519Identity, JwsArtifactTyp, verify_detached_jws_wi
 use crate::error::WebMcpGateError;
 use crate::jcs::jcs_sha256_hex;
 use crate::sales::CartMandate;
-use crate::types::{CanonicalHex64, CanonicalOrigin, PrincipalId};
+use crate::types::{BoundedLruMap, CanonicalHex64, CanonicalOrigin, CompanyId, PrincipalId};
 use crate::unicode_guard::{is_disallowed_control_char, is_invisible_or_bidi_char};
 
 use crate::negotiation::*;
@@ -181,6 +183,26 @@ impl NegotiationProposal {
         )?;
         self.compute_proposal_hash_sha256()
     }
+
+    /// Verifies signature, identifier hygiene, checked math, AND strict non-expiry against
+    /// mandatory non-zero `now_unix` (`now_unix > 0 && now_unix < self.expires_at_unix`, `RT2-03`).
+    pub fn verify_signature_at(
+        &self,
+        expected_vk: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<String, WebMcpGateError> {
+        if now_unix == 0 {
+            return Err(WebMcpGateError::AttestationError(
+                "NegotiationProposal verification requires non-zero now_unix (RT2-03)".to_string(),
+            ));
+        }
+        if now_unix >= self.expires_at_unix {
+            return Err(WebMcpGateError::AttestationError(
+                "NegotiationProposal is expired (RT2-03)".to_string(),
+            ));
+        }
+        self.verify_signature(expected_vk)
+    }
 }
 
 #[derive(Serialize)]
@@ -195,6 +217,14 @@ pub(in crate::negotiation) struct UnsignedDoaHitlApprovalTicketClaims<'a> {
     issued_at_unix: u64,
     expires_at_unix: u64,
     approver_kid: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counterparty_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_approved_discount_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_approved_total_minor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rationale_digest_blake3: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -208,15 +238,117 @@ pub(super) struct EscalatedNegotiationMoveHashPayload<'a> {
     pub(super) proposer_role: NegotiationRole,
     pub(super) action: NegotiationAction,
     pub(super) parameters: &'a NegotiationParameterVector,
+    pub(super) sanitized_rationale_digest_blake3: &'a str,
     pub(super) governance_policy_hash: &'a str,
+}
+
+/// Scoped DoA approver key record binding an approver's Ed25519 verifying key to a specific
+/// tenant [`CompanyId`], optional allowed `policy_id` set, and maximum approval tier (`RT2-27`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DoaApproverKeyRecord {
+    #[serde(alias = "approver_kid")]
+    pub approver_kid: String,
+    #[serde(alias = "company_id")]
+    pub company_id: CompanyId,
+    #[serde(default, alias = "allowed_policy_ids")]
+    pub allowed_policy_ids: BTreeSet<String>,
+    #[serde(alias = "max_tier")]
+    pub max_tier: DoaApprovalTier,
+    #[serde(alias = "verifying_key")]
+    pub verifying_key: [u8; 32],
+}
+
+const MAX_SPENT_DOA_TICKETS_PER_TENANT: usize = 4_096;
+const SPENT_DOA_TICKET_MIN_TTL_SECS: u64 = 7 * 86_400;
+const SPENT_DOA_TICKET_CLOCK_SKEW_SECS: u64 = 60;
+
+/// Non-evicting per-tenant ledger tracking consumed [`DoaHitlApprovalTicket`] IDs across session
+/// eviction boundaries (`RT2-27`).
+#[derive(Debug, Clone, Default)]
+pub struct SpentDoaTicketLedger {
+    by_company: BTreeMap<CompanyId, BoundedLruMap<String, u64>>,
+}
+
+impl SpentDoaTicketLedger {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            by_company: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` if `ticket_id` is currently recorded as spent for `company_id` at `now_unix`.
+    #[must_use]
+    pub fn is_spent(&self, company_id: &CompanyId, ticket_id: &str, now_unix: u64) -> bool {
+        let Some(map) = self.by_company.get(company_id) else {
+            return false;
+        };
+        let key = ticket_id.to_string();
+        if let Some(&retain_until) = map.get_at(&key, now_unix) {
+            now_unix == 0 || now_unix < retain_until
+        } else {
+            false
+        }
+    }
+
+    /// Atomically marks `ticket_id` as spent for `company_id` using fail-closed
+    /// `try_insert_no_live_eviction`, retaining the marker until
+    /// `max(now_unix + 7d, ticket_expires_at_unix + 60s)` (`RT2-27`).
+    pub fn record_spent(
+        &mut self,
+        company_id: &CompanyId,
+        ticket_id: &str,
+        now_unix: u64,
+        ticket_expires_at_unix: u64,
+    ) -> Result<(), WebMcpGateError> {
+        if now_unix == 0 {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "SpentDoaTicketLedger requires non-zero now_unix (RT2-27)".to_string(),
+            });
+        }
+        validate_negotiation_field_hygiene_bounded(
+            "doa_ticket.ticket_id",
+            ticket_id,
+            MAX_NEGOTIATION_ID_BYTES,
+        )?;
+        let map = self.by_company.entry(company_id.clone()).or_insert_with(|| {
+            BoundedLruMap::new(
+                MAX_SPENT_DOA_TICKETS_PER_TENANT,
+                SPENT_DOA_TICKET_MIN_TTL_SECS,
+            )
+        });
+        let key = ticket_id.to_string();
+        if let Some(&retain_until) = map.get_at(&key, now_unix)
+            && now_unix < retain_until
+        {
+            return Err(WebMcpGateError::IdempotencyConflict {
+                idempotency_key: key,
+                reason: "DoaHitlApprovalTicket has already been spent in tenant ledger (RT2-27)"
+                    .to_string(),
+            });
+        }
+        let retain_until = now_unix
+            .saturating_add(SPENT_DOA_TICKET_MIN_TTL_SECS)
+            .max(ticket_expires_at_unix.saturating_add(SPENT_DOA_TICKET_CLOCK_SKEW_SECS));
+        let _ = map.try_insert_no_live_eviction(
+            key,
+            retain_until,
+            now_unix,
+            "SpentDoaTicketLedger::by_company",
+        )?;
+        Ok(())
+    }
 }
 
 /// Cryptographically signed Human-In-The-Loop Delegation of Authority (DoA) approval ticket
 /// ([`JwsArtifactTyp::A2aDoaHitlTicket`], JOSE `typ = "a2a-doa-hitl-ticket+jws"`) binding a
 /// specific escalated negotiation move (`negotiation_id`, `round`, `proposal_hash_sha256`,
-/// `governance_policy_hash`, `approved_doa_tier`, `approver_kid`, `expires_at_unix`) so an
-/// advisor cannot bypass [`NegotiationDecision::EscalateToHitl`] without human signing or replay
-/// an approval across altered parameters or sessions (`RT-41`).
+/// `governance_policy_hash`, `approved_doa_tier`, `approver_kid`, `expires_at_unix`, plus optional
+/// `counterparty_id`, `max_approved_discount_bps`, `max_approved_total_minor`, and
+/// `rationale_digest_blake3`) so an advisor cannot bypass [`NegotiationDecision::EscalateToHitl`]
+/// without human signing, substitute rationale post-approval, or replay an approval across altered
+/// parameters, counterparties, or sessions (`RT-41`, `RT2-09`, `RT2-27`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DoaHitlApprovalTicket {
@@ -237,6 +369,30 @@ pub struct DoaHitlApprovalTicket {
     pub expires_at_unix: u64,
     #[serde(default, alias = "approver_kid")]
     pub approver_kid: String,
+    #[serde(
+        default,
+        alias = "counterparty_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub counterparty_id: Option<String>,
+    #[serde(
+        default,
+        alias = "max_approved_discount_bps",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_approved_discount_bps: Option<u16>,
+    #[serde(
+        default,
+        alias = "max_approved_total_minor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_approved_total_minor: Option<u64>,
+    #[serde(
+        default,
+        alias = "rationale_digest_blake3",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rationale_digest_blake3: Option<String>,
     #[serde(default, alias = "detached_jws")]
     pub detached_jws: String,
 }
@@ -253,6 +409,10 @@ impl DoaHitlApprovalTicket {
             issued_at_unix: self.issued_at_unix,
             expires_at_unix: self.expires_at_unix,
             approver_kid: &self.approver_kid,
+            counterparty_id: self.counterparty_id.as_deref(),
+            max_approved_discount_bps: self.max_approved_discount_bps,
+            max_approved_total_minor: self.max_approved_total_minor,
+            rationale_digest_blake3: self.rationale_digest_blake3.as_deref(),
         }
     }
 
@@ -286,6 +446,19 @@ impl DoaHitlApprovalTicket {
                 reason: "DoaHitlApprovalTicket expires_at_unix must exceed issued_at_unix"
                     .to_string(),
             });
+        }
+        if let Some(ref cp) = self.counterparty_id {
+            let _ = validate_negotiation_principal_id("doa_ticket.counterparty_id", cp)?;
+        }
+        if let Some(max_disc) = self.max_approved_discount_bps
+            && max_disc > BPS_DENOMINATOR
+        {
+            return Err(WebMcpGateError::NegotiationPolicyViolation {
+                reason: "DoaHitlApprovalTicket max_approved_discount_bps exceeds 10000".to_string(),
+            });
+        }
+        if let Some(ref digest) = self.rationale_digest_blake3 {
+            let _ = CanonicalHex64::parse(digest)?;
         }
         Ok(())
     }
@@ -327,19 +500,68 @@ impl DoaHitlApprovalTicket {
             issued_at_unix,
             expires_at_unix,
             approver_kid: String::new(),
+            counterparty_id: None,
+            max_approved_discount_bps: None,
+            max_approved_total_minor: None,
+            rationale_digest_blake3: None,
             detached_jws: String::new(),
         };
         ticket.sign_with(approver)?;
         Ok(ticket)
     }
 
-    /// Verifies ticket field hygiene, non-expiration against `now_unix`, detached Ed25519 JWS
-    /// signature with explicit [`JwsArtifactTyp::A2aDoaHitlTicket`], and JOSE `kid` binding (`RT-41`).
+    /// Constructs and cryptographically seals a fully scoped [`DoaHitlApprovalTicket`] binding
+    /// `counterparty_id`, `max_approved_discount_bps`, `max_approved_total_minor`, and
+    /// `rationale_digest_blake3` in addition to session/round/policy/proposal hashes (`RT2-27`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_and_sign_scoped(
+        ticket_id: impl Into<String>,
+        negotiation_id: impl Into<String>,
+        round: u32,
+        proposal_hash_sha256: impl Into<String>,
+        governance_policy_hash: impl Into<String>,
+        approved_doa_tier: DoaApprovalTier,
+        counterparty_id: &PrincipalId,
+        max_approved_discount_bps: u16,
+        max_approved_total_minor: u64,
+        rationale_digest_blake3: &CanonicalHex64,
+        issued_at_unix: u64,
+        expires_at_unix: u64,
+        approver: &Ed25519Identity,
+    ) -> Result<Self, WebMcpGateError> {
+        let mut ticket = Self {
+            ticket_id: ticket_id.into(),
+            negotiation_id: negotiation_id.into(),
+            round,
+            proposal_hash_sha256: proposal_hash_sha256.into(),
+            governance_policy_hash: governance_policy_hash.into(),
+            approved_doa_tier,
+            issued_at_unix,
+            expires_at_unix,
+            approver_kid: String::new(),
+            counterparty_id: Some(counterparty_id.as_str().to_string()),
+            max_approved_discount_bps: Some(max_approved_discount_bps),
+            max_approved_total_minor: Some(max_approved_total_minor),
+            rationale_digest_blake3: Some(rationale_digest_blake3.as_str().to_string()),
+            detached_jws: String::new(),
+        };
+        ticket.sign_with(approver)?;
+        Ok(ticket)
+    }
+
+    /// Verifies ticket field hygiene, non-expiration against mandatory non-zero `now_unix`,
+    /// detached Ed25519 JWS signature with explicit [`JwsArtifactTyp::A2aDoaHitlTicket`], and JOSE
+    /// `kid` binding (`RT-41`, `RT2-09`, `RT2-27`).
     pub fn verify_signature(
         &self,
         expected_approver_vk: &[u8; 32],
         now_unix: u64,
     ) -> Result<(), WebMcpGateError> {
+        if now_unix == 0 {
+            return Err(WebMcpGateError::AttestationError(
+                "DoaHitlApprovalTicket verification requires non-zero now_unix (RT2-09)".to_string(),
+            ));
+        }
         self.validate_envelope_fields()?;
         validate_negotiation_field_hygiene_bounded(
             "doa_ticket.approver_kid",
