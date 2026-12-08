@@ -1148,6 +1148,16 @@ fn read_exact_stream_until(
                 dst = &mut dst[n..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "{context} timed out (wall-clock deadline exceeded: {e})"
+                )));
+            }
             Err(e) => {
                 return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
             }
@@ -3002,6 +3012,9 @@ impl LoopbackCdpClient {
                 Err(WebMcpGateError::CdpTransport(ref msg))
                     if msg.to_ascii_lowercase().contains("timed out")
                         || msg.to_ascii_lowercase().contains("would block")
+                        || msg
+                            .to_ascii_lowercase()
+                            .contains("resource temporarily unavailable")
                         || msg.to_ascii_lowercase().contains("wall-clock deadline")
                         || msg.contains("10060") =>
                 {
