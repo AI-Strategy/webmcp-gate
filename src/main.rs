@@ -12,6 +12,15 @@
 //!   object parameter on `webmcp_invoke_readonly_tool` is removed so every live CDP execution must
 //!   pass `(origin, tool_name, expected_schema_jcs_blake3)` through `PinnedToolRegistry` and
 //!   live pre-invocation rug-pull re-verification.
+//! - **Universal 15-Tool Caller Choke-Point, Host-Attested Principal & `4 MiB` Stdio Framing (`RT-34`, `RT-35`, `RT-41`, `SOTA-07`):**
+//!   Fails closed on non-UTF-8 or malformed `WEBMCP_GATE_FORBIDDEN_CALLERS` /
+//!   `WEBMCP_GATE_AUTHENTICATED_CALLER` `OsString` tokens, enforces [`WebMcpGatePolicy::validate_caller`]
+//!   at the single top choke-point of `dispatch_mcp_tool` across all 15 MCP tools (binding host
+//!   `caller_id` and rejecting impersonation mismatches when `WEBMCP_GATE_AUTHENTICATED_CALLER` is
+//!   set, and requiring a valid non-forbidden `caller_id` across every tool whenever
+//!   `forbidden_callers` is non-empty), bounds stdio JSON-RPC framing at `4 MiB` via
+//!   `read_bounded_jsonrpc_line` (`-32600` without OOM), computes negotiation price anchors in
+//!   `u128` (`RT-41`), and bridges browser/A2A HITL prompts to MCP `2025-11-25` `elicitation/create`.
 //!
 //! Subcommands:
 //! - `mcp` — Run stdio JSON-RPC 2.0 MCP server (progressive disclosure, SEP-2640 skills, A2A RPC, negotiation arbiter, reputation gate)
@@ -22,6 +31,7 @@
 //! - `simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>` — Run reusable A2A commerce simulations
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, Write};
 
@@ -77,7 +87,10 @@ use webmcp_gate::types::{
 };
 use webmcp_gate::verified_kernel::u128_anchor_70_pct;
 use webmcp_gate::yaml_safe::{GovernanceYamlRules, parse_governance_yaml_rules};
-use webmcp_gate::{discover_and_pin_live_cdp_tools, invoke_pinned_readonly_cdp_tool};
+use webmcp_gate::{
+    build_mcp_elicitation_create_hitl_request, discover_and_pin_live_cdp_tools,
+    invoke_pinned_readonly_cdp_tool,
+};
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -86,7 +99,7 @@ const DEFAULT_A2A_ENDPOINT_URL: &str = "https://seller.webmcp-gate.example/a2a/v
 const MCP_DEFAULT_NOW_UNIX: u64 = 1_790_000_000;
 const MAX_MCP_NEGOTIATION_SESSIONS: usize = 1_024;
 const MCP_NEGOTIATION_SESSION_TTL_SECS: u64 = 86_400;
-const MAX_MCP_STDIN_LINE_BYTES: usize = 1_048_576;
+const MAX_MCP_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 const PURGED_MCP_NEGOTIATION_OVERRIDE_KEYS: &[&str] = &[
     "buyer_max_total_minor",
@@ -401,10 +414,71 @@ fn load_negotiation_profiles_from_env()
     Ok(profiles)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostAuthenticatedPrincipal {
+    raw: String,
+    canonical: CanonicalCallerId,
+}
+
+impl HostAuthenticatedPrincipal {
+    fn parse(raw_str: &str) -> Result<Self, WebMcpGateError> {
+        let canonical = CanonicalCallerId::parse(raw_str)?;
+        Ok(Self {
+            raw: raw_str.to_string(),
+            canonical,
+        })
+    }
+}
+
+fn parse_authenticated_caller_env_os(
+    os_val: &OsStr,
+) -> Result<Option<HostAuthenticatedPrincipal>, WebMcpGateError> {
+    let raw = os_val
+        .to_str()
+        .ok_or_else(|| WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: "WEBMCP_GATE_AUTHENTICATED_CALLER".to_string(),
+            reason: "WEBMCP_GATE_AUTHENTICATED_CALLER contains non-UTF-8 bytes (SOTA-07)"
+                .to_string(),
+        })?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(HostAuthenticatedPrincipal::parse(raw)?))
+}
+
+fn parse_forbidden_callers_env_os(os_val: &OsStr) -> Result<BTreeSet<String>, WebMcpGateError> {
+    let raw = os_val
+        .to_str()
+        .ok_or_else(|| WebMcpGateError::CanonicalIdentifierInvalid {
+            kind: "WEBMCP_GATE_FORBIDDEN_CALLERS".to_string(),
+            reason: "WEBMCP_GATE_FORBIDDEN_CALLERS contains non-UTF-8 bytes (RT-34)".to_string(),
+        })?;
+    if raw.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut set = BTreeSet::new();
+    for segment in raw.split(',') {
+        let token = segment.trim();
+        if token.is_empty() {
+            return Err(WebMcpGateError::CanonicalIdentifierInvalid {
+                kind: "WEBMCP_GATE_FORBIDDEN_CALLERS".to_string(),
+                reason:
+                    "empty or whitespace-only caller token in WEBMCP_GATE_FORBIDDEN_CALLERS (RT-34)"
+                        .to_string(),
+            });
+        }
+        let canon = CanonicalCallerId::parse(token)?;
+        set.insert(canon.into_inner());
+    }
+    Ok(set)
+}
+
 struct McpSessionState {
     custody: IdentityCustodyProvider,
     gate_signer: Ed25519Identity,
     trusted_gate_verifying_keys: BTreeMap<String, [u8; 32]>,
+    authenticated_caller: Option<HostAuthenticatedPrincipal>,
+    client_supports_elicitation: bool,
     registry: PinnedToolRegistry,
     a2a_store: A2aTaskStore,
     sales_policy: SalesGatePolicy,
@@ -506,10 +580,17 @@ impl McpSessionState {
             }
         }
 
+        let authenticated_caller = match std::env::var_os("WEBMCP_GATE_AUTHENTICATED_CALLER") {
+            Some(os_auth) => parse_authenticated_caller_env_os(&os_auth)?,
+            None => None,
+        };
+
         Ok(Self {
             custody,
             gate_signer,
             trusted_gate_verifying_keys,
+            authenticated_caller,
+            client_supports_elicitation: false,
             registry: PinnedToolRegistry::new(),
             a2a_store: A2aTaskStore::new(),
             sales_policy,
@@ -569,20 +650,7 @@ fn load_policy_from_env() -> Result<WebMcpGatePolicy, WebMcpGateError> {
         policy.allowed_https_domains = set;
     }
     if let Some(os_forbidden) = std::env::var_os("WEBMCP_GATE_FORBIDDEN_CALLERS") {
-        let extra_forbidden = os_forbidden.into_string().map_err(|_| {
-            WebMcpGateError::InvalidJson(
-                "WEBMCP_GATE_FORBIDDEN_CALLERS contains non-UTF-8 bytes (RT-34)".to_string(),
-            )
-        })?;
-        for caller in extra_forbidden
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let canon = CanonicalCallerId::parse(caller)?;
-            policy.forbidden_callers.insert(canon.into_inner());
-            policy.forbidden_callers.insert(caller.to_ascii_lowercase());
-        }
+        policy.forbidden_callers = parse_forbidden_callers_env_os(&os_forbidden)?;
     }
     if let Ok(val) = std::env::var("WEBMCP_GATE_ALLOW_LOOPBACK_HTTP_TESTING")
         && matches!(
@@ -863,7 +931,12 @@ fn build_mcp_tools_list() -> Value {
                 "description": "Inspect active WebMCP Gate loopback CDP policy, allowlisted HTTPS origins, pinned session tool count, and AP2/A2A security posture.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        }
+                    },
                     "additionalProperties": false
                 },
                 "outputSchema": {
@@ -889,7 +962,12 @@ fn build_mcp_tools_list() -> Value {
                 "description": "Validate loopback CDP endpoint safety, forbidden host ports, and Chrome 149-162 document.modelContext guardrails.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        }
+                    },
                     "additionalProperties": false
                 },
                 "outputSchema": {
@@ -950,6 +1028,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "query": {
                             "type": "string",
                             "description": "Optional case-insensitive substring filter over tool name, title, description, or origin."
@@ -985,6 +1067,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "origin": {
                             "type": "string",
                             "description": "Exact HTTPS origin of the pinned WebMCP tool."
@@ -1068,6 +1154,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "tools": {
                             "type": "array",
                             "description": "Optional array of ProjectedWebMcpTool definitions to lint; defaults to canonical A2A seller tool surface."
@@ -1103,6 +1193,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "evals_json": {
                             "type": "string",
                             "description": "Optional Chrome evals.json string to parse and validate alongside the built-in deterministic A2A sales eval suite."
@@ -1133,6 +1227,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "seller_name": {
                             "type": "string",
                             "description": "Display name of the Seller Agent."
@@ -1237,6 +1335,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "scenario": {
                             "type": "string",
                             "enum": ["b2b-rfp", "hnp-restock", "adversarial-defense", "negotiated-reputation-trade", "all"],
@@ -1267,6 +1369,10 @@ fn build_mcp_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "caller_id": {
+                            "type": "string",
+                            "description": "Optional caller identity checked against configured forbidden_callers exclusion policy and WEBMCP_GATE_AUTHENTICATED_CALLER."
+                        },
                         "origin": {
                             "type": "string",
                             "description": "HTTPS origin of the Seller storefront (default: https://seller.webmcp-gate.example)."
@@ -1844,17 +1950,103 @@ fn validate_optional_mcp_caller(
     args: &Value,
     policy: &WebMcpGatePolicy,
 ) -> Result<Option<String>, WebMcpGateError> {
-    if let Some(raw_caller) = args.get("caller_id") {
+    if let Some(raw_caller) = args.get("caller_id")
+        && !raw_caller.is_null()
+    {
         let Some(caller_str) = raw_caller.as_str() else {
             return Err(WebMcpGateError::InvalidJson(
                 "'caller_id' must be a string".to_string(),
             ));
         };
-        let canon = CanonicalCallerId::parse(caller_str)?;
-        policy.validate_caller(caller_str)?;
-        policy.validate_caller(canon.as_str())?;
+        let canon = policy.validate_and_canonicalize_caller(caller_str)?;
         return Ok(Some(canon.into_inner()));
     }
+    Ok(None)
+}
+
+/// Single top-level caller authorization choke-point enforced across **all 15 MCP tools** (`RT-34`, `SOTA-07`):
+/// 1. Validates every entry in `policy.forbidden_callers` fail-closed via [`CanonicalCallerId::parse`].
+/// 2. Validates `args["caller_id"]` (and `args["agent_id"]` when present) via [`CanonicalCallerId::parse`].
+/// 3. When `session.authenticated_caller` (`WEBMCP_GATE_AUTHENTICATED_CALLER`) is active, binds the
+///    session principal across all tools, rejects forbidden host principals, and rejects any
+///    mismatched `caller_id` impersonation attempt fail-closed.
+/// 4. When `policy.forbidden_callers` is non-empty (and no host-attested principal is bound),
+///    requires an explicit valid non-forbidden `caller_id` across every tool.
+fn enforce_universal_mcp_caller_gate(
+    args: &Value,
+    policy: &WebMcpGatePolicy,
+    session: &McpSessionState,
+) -> Result<Option<String>, WebMcpGateError> {
+    if !args.is_object() && !args.is_null() {
+        return Err(WebMcpGateError::InvalidJson(
+            "MCP tool 'arguments' must be a JSON object".to_string(),
+        ));
+    }
+
+    let forbidden_set = policy.try_canonical_forbidden_callers()?;
+
+    let supplied = match args.get("caller_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw_caller)) => {
+            Some((raw_caller.as_str(), CanonicalCallerId::parse(raw_caller)?))
+        }
+        Some(_) => {
+            return Err(WebMcpGateError::InvalidJson(
+                "'caller_id' must be a string".to_string(),
+            ));
+        }
+    };
+
+    if let Some(raw_agent_val) = args.get("agent_id")
+        && !raw_agent_val.is_null()
+    {
+        let Some(raw_agent) = raw_agent_val.as_str() else {
+            return Err(WebMcpGateError::InvalidJson(
+                "'agent_id' must be a string".to_string(),
+            ));
+        };
+        let agent_canon = CanonicalCallerId::parse(raw_agent)?;
+        if forbidden_set.contains(&agent_canon) {
+            return Err(WebMcpGateError::ForbiddenCaller {
+                caller_id: raw_agent.to_string(),
+            });
+        }
+    }
+
+    if let Some(ref host_principal) = session.authenticated_caller {
+        if forbidden_set.contains(&host_principal.canonical) {
+            return Err(WebMcpGateError::ForbiddenCaller {
+                caller_id: host_principal.raw.clone(),
+            });
+        }
+        if let Some((raw_supplied, ref supplied_canon)) = supplied
+            && supplied_canon != &host_principal.canonical
+        {
+            return Err(WebMcpGateError::ForbiddenCaller {
+                caller_id: format!(
+                    "{raw_supplied} (mismatched host-attested WEBMCP_GATE_AUTHENTICATED_CALLER '{}')",
+                    host_principal.raw
+                ),
+            });
+        }
+        return Ok(Some(host_principal.raw.clone()));
+    }
+
+    if let Some((raw_supplied, supplied_canon)) = supplied {
+        if forbidden_set.contains(&supplied_canon) {
+            return Err(WebMcpGateError::ForbiddenCaller {
+                caller_id: raw_supplied.to_string(),
+            });
+        }
+        return Ok(Some(raw_supplied.to_string()));
+    }
+
+    if !forbidden_set.is_empty() {
+        return Err(WebMcpGateError::ForbiddenCaller {
+            caller_id: "<missing_caller_id>".to_string(),
+        });
+    }
+
     Ok(None)
 }
 
@@ -2411,6 +2603,15 @@ fn dispatch_mcp_tool(
     policy: &WebMcpGatePolicy,
     session: &mut McpSessionState,
 ) -> Result<Value, WebMcpGateError> {
+    if !is_known_mcp_tool(tool_name) {
+        return Err(WebMcpGateError::InvalidJson(format!(
+            "unknown MCP tool '{tool_name}'"
+        )));
+    }
+
+    // RT-34 & SOTA-07: Single top choke-point enforced across ALL 15 MCP tools!
+    let effective_caller = enforce_universal_mcp_caller_gate(args, policy, session)?;
+
     match tool_name {
         "webmcp_status" | "webmcp_doctor" => Ok(build_status_payload(
             policy,
@@ -2418,15 +2619,10 @@ fn dispatch_mcp_tool(
             session.a2a_store.len(),
         )),
         "webmcp_discover_tools" => {
-            let caller = args
-                .get("caller_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    WebMcpGateError::InvalidJson("missing required 'caller_id'".to_string())
-                })?;
-            let canon = CanonicalCallerId::parse(caller)?;
+            let caller = effective_caller.as_deref().ok_or_else(|| {
+                WebMcpGateError::InvalidJson("missing required 'caller_id'".to_string())
+            })?;
             policy.validate_caller(caller)?;
-            policy.validate_caller(canon.as_str())?;
             let preferred_origin = args.get("preferred_origin").and_then(Value::as_str);
             discover_and_pin_live_cdp_tools(caller, preferred_origin, &mut session.registry, policy)
                 .map(|(pinned_tools, receipt)| {
@@ -2468,15 +2664,10 @@ fn dispatch_mcp_tool(
                     "RT-08 violation: legacy unpinned 'tool' object argument has been removed; call webmcp_discover_tools and pass (origin, tool_name, expected_schema_jcs_blake3)".to_string(),
                 ));
             }
-            let caller = args
-                .get("caller_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    WebMcpGateError::InvalidJson("missing required 'caller_id'".to_string())
-                })?;
-            let canon = CanonicalCallerId::parse(caller)?;
+            let caller = effective_caller.as_deref().ok_or_else(|| {
+                WebMcpGateError::InvalidJson("missing required 'caller_id'".to_string())
+            })?;
             policy.validate_caller(caller)?;
-            policy.validate_caller(canon.as_str())?;
 
             let origin = args
                 .get("origin")
@@ -2643,14 +2834,11 @@ fn dispatch_mcp_tool(
             let authenticated_caller = if let Some(dpop_jws) =
                 args.get("dpop_proof").and_then(Value::as_str)
             {
-                let caller_raw =
-                    args.get("caller_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            WebMcpGateError::DpopVerificationFailed(
-                                "dpop_proof requires 'caller_id'".to_string(),
-                            )
-                        })?;
+                let caller_raw = effective_caller.as_deref().ok_or_else(|| {
+                    WebMcpGateError::DpopVerificationFailed(
+                        "dpop_proof requires 'caller_id'".to_string(),
+                    )
+                })?;
                 let company_raw =
                     args.get("company_id")
                         .and_then(Value::as_str)
@@ -2765,6 +2953,9 @@ fn handle_mcp_request(
         "initialize" => {
             let negotiated = negotiate_protocol_version(req);
             session.negotiated_protocol_version = negotiated;
+            session.client_supports_elicitation = req
+                .pointer("/params/capabilities/elicitation")
+                .is_some_and(|v| !v.is_null());
             Ok(json!({
                 "protocolVersion": negotiated,
                 "capabilities": mcp_skills_capabilities_for_version(negotiated),
@@ -2795,11 +2986,34 @@ fn handle_mcp_request(
                 .pointer("/params/name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let args = req
+            let mut args = req
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            handle_prompts_get_with_forbidden(name, &args, &policy.forbidden_callers)
+            match enforce_universal_mcp_caller_gate(&args, policy, session) {
+                Ok(Some(bound_caller)) => {
+                    if let Some(obj) = args.as_object_mut()
+                        && !obj.contains_key("caller_id")
+                    {
+                        obj.insert("caller_id".to_string(), Value::String(bound_caller));
+                    }
+                    let canonical_forbidden: BTreeSet<String> = policy
+                        .canonical_forbidden_callers()
+                        .into_iter()
+                        .map(CanonicalCallerId::into_inner)
+                        .collect();
+                    handle_prompts_get_with_forbidden(name, &args, &canonical_forbidden)
+                }
+                Ok(None) => {
+                    let canonical_forbidden: BTreeSet<String> = policy
+                        .canonical_forbidden_callers()
+                        .into_iter()
+                        .map(CanonicalCallerId::into_inner)
+                        .collect();
+                    handle_prompts_get_with_forbidden(name, &args, &canonical_forbidden)
+                }
+                Err(e) => Err((-32602, e.to_string())),
+            }
         }
         "tools/list" => Ok(build_mcp_tools_list_for_version(
             session.negotiated_protocol_version,
@@ -2838,9 +3052,50 @@ fn handle_mcp_request(
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        let mut content = vec![
+                            json!({ "type": "text", "text": format!("### Error (`{tool_name}`)\n- {msg}") }),
+                        ];
+                        if session.negotiated_protocol_version >= "2025-11-25"
+                            && session.client_supports_elicitation
+                            && let WebMcpGateError::HitlApprovalRequired {
+                                ref origin,
+                                ref tool_name,
+                                ref reason,
+                            } = err
+                        {
+                            let fallback_digest =
+                                blake3::hash(format!("{origin}\0{tool_name}\0{reason}").as_bytes())
+                                    .to_hex()
+                                    .to_string();
+                            let action_digest = session
+                                .registry
+                                .inspect_tool(origin, tool_name)
+                                .map(|t| t.schema_jcs_blake3.as_str())
+                                .unwrap_or(fallback_digest.as_str());
+                            let elicitation_id = id
+                                .clone()
+                                .map(|v| json!(format!("elicit-{v}")))
+                                .unwrap_or_else(|| json!("elicit-hitl-1"));
+                            if let Ok(elicitation_req) = build_mcp_elicitation_create_hitl_request(
+                                elicitation_id,
+                                origin,
+                                tool_name,
+                                action_digest,
+                                0,
+                                reason,
+                                policy,
+                            ) && let Ok(serialized_elicit) =
+                                serde_json::to_string(&elicitation_req)
+                            {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": serialized_elicit
+                                }));
+                            }
+                        }
                         // Per MCP 2025-06-18/2025-11-25, NEVER emit structuredContent when isError is true.
                         Ok(json!({
-                            "content": [{ "type": "text", "text": format!("### Error (`{tool_name}`)\n- {msg}") }],
+                            "content": content,
                             "isError": true
                         }))
                     }
@@ -2856,6 +3111,155 @@ fn handle_mcp_request(
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
         }
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedJsonRpcLine {
+    Eof,
+    Line(String),
+    Oversize { observed_bytes: usize },
+    InvalidUtf8,
+}
+
+/// Reads a single `\n`-delimited JSON-RPC line from `reader` without ever allocating more than
+/// `max_bytes` (+ 1 byte for `\r\n` normalization), draining oversize lines in constant memory
+/// via `BufRead::fill_buf` / `consume` so lines exceeding `4 MiB` return JSON-RPC `-32600` cleanly
+/// without OOM or framing desynchronization (`RT-35`).
+fn read_bounded_jsonrpc_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<BoundedJsonRpcLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut oversize = false;
+    let mut total_bytes: usize = 0;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if total_bytes == 0 {
+                return Ok(BoundedJsonRpcLine::Eof);
+            }
+            break;
+        }
+
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let (line_chunk, found_newline, consume_count) = match newline_pos {
+            Some(pos) => (&available[..pos], true, pos + 1),
+            None => (available, false, available.len()),
+        };
+
+        total_bytes = total_bytes.saturating_add(line_chunk.len());
+        if !oversize {
+            let allowed_with_cr = max_bytes.saturating_add(1);
+            if buf.len().saturating_add(line_chunk.len()) <= allowed_with_cr {
+                buf.extend_from_slice(line_chunk);
+            } else {
+                oversize = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        }
+
+        reader.consume(consume_count);
+        if found_newline {
+            break;
+        }
+    }
+
+    if !oversize {
+        if buf.last() == Some(&b'\r') {
+            let _ = buf.pop();
+        }
+        if buf.len() > max_bytes {
+            oversize = true;
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+    }
+
+    if oversize {
+        return Ok(BoundedJsonRpcLine::Oversize {
+            observed_bytes: total_bytes,
+        });
+    }
+
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(BoundedJsonRpcLine::Line(line)),
+        Err(_) => Ok(BoundedJsonRpcLine::InvalidUtf8),
+    }
+}
+
+fn write_jsonrpc_error_line<W: Write>(stdout: &mut W, code: i32, message: &str) {
+    let err_resp = json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    });
+    if let Ok(encoded) = serde_json::to_string(&err_resp) {
+        let _ = writeln!(stdout, "{encoded}");
+        let _ = stdout.flush();
+    }
+}
+
+fn run_mcp_stdio_with_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    stdout: &mut W,
+    policy: &WebMcpGatePolicy,
+    session: &mut McpSessionState,
+) -> i32 {
+    loop {
+        match read_bounded_jsonrpc_line(reader, MAX_MCP_STDIN_LINE_BYTES) {
+            Ok(BoundedJsonRpcLine::Eof) | Err(_) => break,
+            Ok(BoundedJsonRpcLine::Oversize { observed_bytes }) => {
+                write_jsonrpc_error_line(
+                    stdout,
+                    -32600,
+                    &format!(
+                        "MCP JSON-RPC line ({observed_bytes} bytes) exceeds maximum {MAX_MCP_STDIN_LINE_BYTES} bytes"
+                    ),
+                );
+            }
+            Ok(BoundedJsonRpcLine::InvalidUtf8) => {
+                write_jsonrpc_error_line(
+                    stdout,
+                    -32700,
+                    "MCP JSON-RPC line contains invalid UTF-8 bytes",
+                );
+            }
+            Ok(BoundedJsonRpcLine::Line(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+                    write_jsonrpc_error_line(stdout, -32700, "Invalid JSON-RPC payload");
+                    continue;
+                };
+                if !req.is_object() {
+                    write_jsonrpc_error_line(
+                        stdout,
+                        -32600,
+                        "JSON-RPC request must be a JSON object",
+                    );
+                    continue;
+                }
+                if let Some(resp) = handle_mcp_request(&req, policy, session)
+                    && let Ok(encoded) = serde_json::to_string(&resp)
+                {
+                    let _ = writeln!(stdout, "{encoded}");
+                    let _ = stdout.flush();
+                }
+            }
+        }
+    }
+    0
 }
 
 fn run_mcp_stdio() -> i32 {
@@ -2874,41 +3278,9 @@ fn run_mcp_stdio() -> i32 {
         }
     };
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        if line.len() > MAX_MCP_STDIN_LINE_BYTES {
-            let err_resp = json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32600,
-                    "message": format!("MCP JSON-RPC line exceeds maximum {} bytes", MAX_MCP_STDIN_LINE_BYTES)
-                }
-            });
-            if let Ok(encoded) = serde_json::to_string(&err_resp) {
-                let _ = writeln!(stdout, "{encoded}");
-                let _ = stdout.flush();
-            }
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(resp) = handle_mcp_request(&req, &policy, &mut session)
-            && let Ok(encoded) = serde_json::to_string(&resp)
-        {
-            let _ = writeln!(stdout, "{encoded}");
-            let _ = stdout.flush();
-        }
-    }
-    0
+    run_mcp_stdio_with_io(&mut reader, &mut stdout, &policy, &mut session)
 }
 
 fn main() {
@@ -3217,6 +3589,249 @@ mod tests {
             "rejected"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn rt34_sota07_enforces_universal_caller_gate_across_all_15_mcp_tools_and_host_principal()
+    -> Result<(), WebMcpGateError> {
+        assert_eq!(KNOWN_MCP_TOOLS.len(), 15);
+
+        // 1. Every single one of the 15 MCP tool inputSchemas declares `caller_id` with a non-empty description.
+        let list = build_mcp_tools_list();
+        let schemas = list["tools"]
+            .as_array()
+            .ok_or_else(|| WebMcpGateError::InvalidJson("missing tools array".to_string()))?;
+        assert_eq!(schemas.len(), 15);
+        for tool_name in KNOWN_MCP_TOOLS {
+            let entry = schemas
+                .iter()
+                .find(|t| t["name"].as_str() == Some(*tool_name))
+                .ok_or_else(|| WebMcpGateError::InvalidJson(format!("missing {tool_name}")))?;
+            assert!(
+                entry["inputSchema"]["properties"]["caller_id"]["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "tool '{tool_name}' must advertise caller_id in inputSchema.properties"
+            );
+        }
+
+        // 2. Fail-closed OsStr parsing for WEBMCP_GATE_FORBIDDEN_CALLERS & WEBMCP_GATE_AUTHENTICATED_CALLER.
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let invalid_utf8 = std::ffi::OsString::from_wide(&[0xD800]);
+            assert!(parse_forbidden_callers_env_os(&invalid_utf8).is_err());
+            assert!(parse_authenticated_caller_env_os(&invalid_utf8).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let invalid_utf8 = std::ffi::OsStr::from_bytes(&[0xFF, 0xFE]);
+            assert!(parse_forbidden_callers_env_os(invalid_utf8).is_err());
+            assert!(parse_authenticated_caller_env_os(invalid_utf8).is_err());
+        }
+        for bad_env in [
+            "   ",
+            "alice,,bob",
+            "bad caller",
+            "restricted\u{200B}_caller",
+        ] {
+            assert!(parse_forbidden_callers_env_os(OsStr::new(bad_env)).is_err());
+        }
+        for bad_auth in [" leading_space", "bad caller", "agent\u{200B}"] {
+            assert!(parse_authenticated_caller_env_os(OsStr::new(bad_auth)).is_err());
+        }
+
+        // 3. Universal 15-tool denylist & missing/malformed caller_id enforcement when `forbidden_callers` is non-empty.
+        let custody = IdentityCustodyProvider::from_csprng()?;
+        let mut session = McpSessionState::with_custody(custody)?;
+        let policy = WebMcpGatePolicy {
+            forbidden_callers: parse_forbidden_callers_env_os(OsStr::new(
+                "Restricted-Caller, evil.bot:2",
+            ))?,
+            ..WebMcpGatePolicy::default()
+        };
+
+        for &tool_name in KNOWN_MCP_TOOLS {
+            // Omitted caller_id MUST fail closed across ALL 15 tools when forbidden_callers is non-empty!
+            assert!(
+                matches!(
+                    dispatch_mcp_tool(tool_name, &json!({}), &policy, &mut session),
+                    Err(WebMcpGateError::ForbiddenCaller { .. })
+                ),
+                "tool '{tool_name}' failed to reject omitted caller_id"
+            );
+
+            // Case & separator aliases (`'-' | '.' | ':' -> '_'`) MUST fail closed across ALL 15 tools!
+            for alias in [
+                "restricted_caller",
+                "Restricted-Caller",
+                "restricted.caller",
+                "RESTRICTED:CALLER",
+                "evil_bot_2",
+                "EVIL-BOT.2",
+            ] {
+                assert!(
+                    matches!(
+                        dispatch_mcp_tool(
+                            tool_name,
+                            &json!({ "caller_id": alias }),
+                            &policy,
+                            &mut session,
+                        ),
+                        Err(WebMcpGateError::ForbiddenCaller { .. })
+                    ),
+                    "tool '{tool_name}' failed to block forbidden alias '{alias}'"
+                );
+            }
+
+            // Empty, whitespace, invisible ZWSP, and Unicode dash caller_ids MUST fail closed across ALL 15 tools!
+            for malformed in [
+                "",
+                "   ",
+                "restricted caller",
+                "restricted\u{200B}_caller",
+                "restricted\u{2010}caller",
+            ] {
+                assert!(
+                    matches!(
+                        dispatch_mcp_tool(
+                            tool_name,
+                            &json!({ "caller_id": malformed }),
+                            &policy,
+                            &mut session,
+                        ),
+                        Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+                    ),
+                    "tool '{tool_name}' failed to reject malformed caller '{malformed}'"
+                );
+            }
+        }
+
+        // Smuggling a forbidden caller identity via `agent_id` while supplying a clean `caller_id` MUST also fail closed!
+        assert!(matches!(
+            dispatch_mcp_tool(
+                "webmcp_negotiate_brief",
+                &json!({
+                    "caller_id": "trusted_advisor",
+                    "agent_id": "restricted-caller",
+                    "negotiation_id": "neg-rt34",
+                    "policy_profile_id": "default-buyer-usd"
+                }),
+                &policy,
+                &mut session,
+            ),
+            Err(WebMcpGateError::ForbiddenCaller { .. })
+        ));
+
+        // 4. SOTA-07: Host-attested `WEBMCP_GATE_AUTHENTICATED_CALLER` binds session principal and rejects impersonation!
+        session.authenticated_caller = Some(HostAuthenticatedPrincipal::parse("host-attested-1")?);
+        // Omitted caller_id succeeds using bound host principal!
+        let status_bound = dispatch_mcp_tool("webmcp_status", &json!({}), &policy, &mut session)?;
+        assert_eq!(status_bound["forbidden_callers_enforced"], true);
+        // Canonical-equivalent caller_id succeeds!
+        assert!(
+            dispatch_mcp_tool(
+                "webmcp_doctor",
+                &json!({ "caller_id": "Host_Attested.1" }),
+                &policy,
+                &mut session,
+            )
+            .is_ok()
+        );
+        // Mismatched caller_id impersonation attempt MUST fail closed across ALL 15 tools!
+        for &tool_name in KNOWN_MCP_TOOLS {
+            assert!(
+                matches!(
+                    dispatch_mcp_tool(
+                        tool_name,
+                        &json!({ "caller_id": "impersonator_agent" }),
+                        &policy,
+                        &mut session,
+                    ),
+                    Err(WebMcpGateError::ForbiddenCaller { .. })
+                ),
+                "tool '{tool_name}' failed to block impersonation mismatch against host principal"
+            );
+        }
+
+        // If the host-attested principal itself is forbidden, ALL 15 tools fail closed even without caller_id!
+        session.authenticated_caller =
+            Some(HostAuthenticatedPrincipal::parse("restricted.caller")?);
+        for &tool_name in KNOWN_MCP_TOOLS {
+            assert!(matches!(
+                dispatch_mcp_tool(tool_name, &json!({}), &policy, &mut session),
+                Err(WebMcpGateError::ForbiddenCaller { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rt35_read_bounded_jsonrpc_line_rejects_over_4mib_with_32600_without_breaking_framing()
+    -> Result<(), WebMcpGateError> {
+        let custody = IdentityCustodyProvider::from_csprng()?;
+        let mut session = McpSessionState::with_custody(custody)?;
+        let policy = WebMcpGatePolicy::default();
+
+        // Construct a stream with a >4 MiB line followed immediately by a valid `ping` JSON-RPC line.
+        let oversize_len = MAX_MCP_STDIN_LINE_BYTES + 1_024;
+        let mut input_stream = Vec::with_capacity(oversize_len + 128);
+        input_stream.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"pad":""#);
+        input_stream.resize(oversize_len, b'A');
+        input_stream.extend_from_slice(b"\"}\n");
+        input_stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n");
+
+        let mut reader = io::BufReader::with_capacity(8 * 1024, io::Cursor::new(input_stream));
+        let mut output_buf = Vec::new();
+        let exit_code = run_mcp_stdio_with_io(&mut reader, &mut output_buf, &policy, &mut session);
+        assert_eq!(exit_code, 0);
+
+        let out_str = String::from_utf8(output_buf)
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let err_resp: Value = serde_json::from_str(lines[0])
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(err_resp["error"]["code"], -32600);
+        assert!(err_resp["id"].is_null());
+
+        let ping_resp: Value = serde_json::from_str(lines[1])
+            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        assert_eq!(ping_resp["id"], 99);
+        assert_eq!(ping_resp["result"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn rt41_u64_max_list_unit_price_anchor_math_never_overflows() -> Result<(), WebMcpGateError> {
+        // `ceil(2^64 / 7) == 2_635_249_153_387_078_803` previously overflowed unchecked `u64 * 7 / 10`.
+        assert_eq!(
+            u128_anchor_70_pct(2_635_249_153_387_078_803),
+            1_844_674_407_370_955_162
+        );
+        assert_eq!(u128_anchor_70_pct(u64::MAX), 12_912_720_851_596_686_130);
+
+        let compiled = compile_raw_negotiation_profile(RawNegotiationProfileConfig {
+            profile_id: "whale-u64-max-seller".to_string(),
+            role: "seller".to_string(),
+            currency: "USD".to_string(),
+            pinned_sku: None,
+            allowed_skus: Vec::new(),
+            list_unit_price_minor: u64::MAX,
+            unit_cost_basis_minor: 1_000,
+            buyer_max_total_minor: None,
+            seller_min_unit_price_minor: Some(1_000_000),
+            min_utility_bps: 4_500,
+            max_rounds: 6,
+            confidential_markers: vec!["WHALE-SEALED".to_string()],
+            governance_yaml: None,
+            proposal_ttl_secs: 600,
+        })?;
+        assert_eq!(compiled.anchor_low_minor, 12_912_720_851_596_686_130);
+        assert_eq!(compiled.anchor_high_minor, u64::MAX);
         Ok(())
     }
 }

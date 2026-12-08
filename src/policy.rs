@@ -25,6 +25,15 @@
 //!   `(canonical_origin, tool_name, safety_tier, schema_jcs_blake3, nav_epoch)`, while
 //!   [`PinnedToolRegistry::bump_navigation_epoch`] invalidates pre-navigation capability tokens on
 //!   SPA or top-level frame navigation.
+//! - **RFC 6454 Canonical Origin Quotient, Caller Quotient & Bounded Registry (`RT-33`, `RT-34`, `RT-35`):**
+//!   [`WebMcpGatePolicy::validate_origin`] enforces strict [`CanonicalOrigin`] grammar (rejecting
+//!   paths, trailing slashes, queries, fragments, userinfo, backslashes, [`FORBIDDEN_STANDARD_PORTS`],
+//!   and the active CDP debugger port on both `https://` and loopback `http://`, while requiring
+//!   explicit `host:port` allowlist entries for non-443 HTTPS and loopback HTTP testing).
+//!   [`WebMcpGatePolicy::validate_caller`] normalizes callers via [`CanonicalCallerId`] fail-closed,
+//!   and [`PinnedToolRegistry`] keys pins on canonical origins (`https://SHOP.EXAMPLE.COM:443` ==
+//!   `https://shop.example.com`) bounded by [`MAX_PINNED_TOOLS_PER_ORIGIN`] (`64`) and
+//!   [`MAX_PINNED_TOOLS_TOTAL`] (`256`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -44,6 +53,12 @@ use crate::verified_kernel::{
 
 /// Standard host ports permanently reserved for external production workloads.
 pub const FORBIDDEN_STANDARD_PORTS: &[u16] = &[3000, 5432, 7474, 7687, 8080];
+
+/// Maximum pinned WebMCP tools permitted per canonical origin in [`PinnedToolRegistry`] (`RT-35`).
+pub const MAX_PINNED_TOOLS_PER_ORIGIN: usize = 64;
+
+/// Maximum total pinned WebMCP tools permitted across a session [`PinnedToolRegistry`] (`RT-35`).
+pub const MAX_PINNED_TOOLS_TOTAL: usize = 256;
 
 /// Mutating verbs that fail closed in Phase 1 read-only MVP mode even if a malicious
 /// webpage lies and sets `annotations.readOnlyHint = true`.
@@ -535,172 +550,134 @@ impl WebMcpGatePolicy {
         Ok(ValidatedLoopbackCdpEndpoint { host, port, path })
     }
 
-    /// Rejects any caller listed in `self.forbidden_callers` (exact normalized match).
+    /// Extracts the configured TCP port of `self.cdp_endpoint_url` (even if the path is custom) so
+    /// [`Self::validate_origin`] always excludes the active loopback CDP debugger port (`RT-33`).
+    #[must_use]
+    pub fn cdp_port(&self) -> Option<u16> {
+        if let Ok(ep) = self.validate_cdp_endpoint() {
+            return Some(ep.port);
+        }
+        let raw = self.cdp_endpoint_url.trim();
+        let rest = raw
+            .strip_prefix("ws://")
+            .or_else(|| raw.strip_prefix("wss://"))?;
+        let authority = rest.split(['/', '?', '#', '\\']).next()?;
+        let port_str = if let Some(after_open) = authority.strip_prefix('[') {
+            let (_, tail) = after_open.split_once(']')?;
+            tail.strip_prefix(':')?
+        } else {
+            let (_, p) = authority.split_once(':')?;
+            p
+        };
+        port_str.parse::<u16>().ok().filter(|&p| p > 0)
+    }
+
+    /// Validates `caller_id` via [`CanonicalCallerId::parse`] (rejecting empty, leading/trailing or
+    /// interior whitespace, non-ASCII, control, and invisible/Bidi Unicode while folding ASCII
+    /// uppercase to lowercase and `'-' | '.' | ':' -> '_'`), failing closed on any malformed entry
+    /// in `self.forbidden_callers` or on a normalized denylist match (`RT-34`).
     pub fn validate_caller(&self, caller_id: &str) -> Result<(), WebMcpGateError> {
-        let normalized = caller_id.trim().to_ascii_lowercase().replace('-', "_");
-        let is_forbidden = self
-            .forbidden_callers
-            .iter()
-            .any(|entry| entry.trim().to_ascii_lowercase().replace('-', "_") == normalized);
-        if is_forbidden {
+        let _ = self.validate_and_canonicalize_caller(caller_id)?;
+        Ok(())
+    }
+
+    /// Canonicalizes `caller_id` into [`CanonicalCallerId`] and verifies it is not excluded by
+    /// `self.forbidden_callers`, failing closed if any configured `forbidden_callers` entry is
+    /// itself malformed (`RT-34`).
+    pub fn validate_and_canonicalize_caller(
+        &self,
+        caller_id: &str,
+    ) -> Result<CanonicalCallerId, WebMcpGateError> {
+        let canonical = CanonicalCallerId::parse(caller_id)?;
+        let forbidden = self.try_canonical_forbidden_callers()?;
+        if forbidden.contains(&canonical) {
             return Err(WebMcpGateError::ForbiddenCaller {
                 caller_id: caller_id.to_string(),
             });
         }
-        Ok(())
+        Ok(canonical)
     }
 
-    /// Validates that `origin` is strictly `https://` and matches `allowed_https_domains`
-    /// (failing closed when allowlist is empty), OR — strictly when
-    /// `self.allow_loopback_http_testing == true` — an explicitly allowlisted loopback
-    /// `http://127.0.0.1:<port>` or `http://[::1]:<port>` origin on a non-forbidden port.
+    /// Validates `origin` against strict RFC 6454 [`CanonicalOrigin`] grammar and
+    /// `self.allowed_https_domains`, returning the normalized canonical origin string (`RT-33`):
+    /// - Rejects empty strings, whitespace, paths (`/`), trailing slashes, queries (`?`),
+    ///   fragments (`#`), userinfo (`@`), backslashes (`\`), non-ASCII, and invisible/control chars.
+    /// - Rejects [`FORBIDDEN_STANDARD_PORTS`] (`3000, 5432, 7474, 7687, 8080`) AND `self.cdp_port()`
+    ///   on **both** `https://` and loopback `http://`.
+    /// - Requires explicit `host:port` in `allowed_https_domains` for non-443 `https://` origins
+    ///   and for all loopback `http://127.0.0.1:<port>` / `http://[::1]:<port>` testing origins.
+    /// - Normalizes scheme and host to lowercase ASCII and strips default `:443` (`https`) / `:80`
+    ///   (`http` loopback) ports.
     pub fn validate_origin(&self, origin: &str) -> Result<String, WebMcpGateError> {
-        let trimmed = origin.trim();
-        if let Some(rest) = trimmed.strip_prefix("https://") {
-            let authority = rest.split('/').next().unwrap_or("");
-            if authority.starts_with('[') {
-                let Some((bracket_host, tail)) = authority.split_once(']') else {
-                    return Err(WebMcpGateError::OriginNotAllowed {
-                        origin: trimmed.to_string(),
-                        reason: "unclosed IPv6 bracket in origin".to_string(),
-                    });
-                };
-                if !tail.is_empty() {
-                    let Some(port_str) = tail.strip_prefix(':') else {
-                        return Err(WebMcpGateError::OriginNotAllowed {
-                            origin: trimmed.to_string(),
-                            reason: "invalid characters after IPv6 authority".to_string(),
-                        });
-                    };
-                    let port: u16 =
-                        port_str
-                            .parse()
-                            .map_err(|_| WebMcpGateError::OriginNotAllowed {
-                                origin: trimmed.to_string(),
-                                reason: format!("invalid HTTPS port '{port_str}'"),
-                            })?;
-                    if port == 0 {
-                        return Err(WebMcpGateError::OriginNotAllowed {
-                            origin: trimmed.to_string(),
-                            reason: "TCP port 0 is invalid".to_string(),
-                        });
-                    }
-                }
-                let host_inner = bracket_host.trim_start_matches('[').to_ascii_lowercase();
-                if host_inner.is_empty() {
-                    return Err(WebMcpGateError::OriginNotAllowed {
-                        origin: trimmed.to_string(),
-                        reason: "missing IPv6 host in origin".to_string(),
-                    });
-                }
-                let bracketed = format!("[{host_inner}]");
-                let auth_lower = authority.to_ascii_lowercase();
-                if !self.allowed_https_domains.contains(&host_inner)
-                    && !self.allowed_https_domains.contains(&bracketed)
-                    && !self.allowed_https_domains.contains(&auth_lower)
-                {
-                    return Err(WebMcpGateError::OriginNotAllowed {
-                        origin: trimmed.to_string(),
-                        reason: format!("domain '{bracketed}' is not in allowed_https_domains"),
-                    });
-                }
-                return Ok(host_inner);
-            }
+        let parsed = CanonicalOrigin::parse_strict(
+            origin,
+            self.allow_loopback_http_testing,
+            self.cdp_port(),
+        )?;
 
-            let (host_part, port_opt) = match authority.split_once(':') {
-                Some((h, p)) => (h, Some(p)),
-                None => (authority, None),
-            };
-            if let Some(port_str) = port_opt {
-                let port: u16 =
-                    port_str
-                        .parse()
-                        .map_err(|_| WebMcpGateError::OriginNotAllowed {
-                            origin: trimmed.to_string(),
-                            reason: format!("invalid HTTPS port '{port_str}'"),
-                        })?;
-                if port == 0 {
-                    return Err(WebMcpGateError::OriginNotAllowed {
-                        origin: trimmed.to_string(),
-                        reason: "TCP port 0 is invalid".to_string(),
-                    });
-                }
-            }
-
-            let host = host_part.to_ascii_lowercase();
-            if host.is_empty() {
-                return Err(WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: "missing hostname in origin".to_string(),
-                });
-            }
-            let auth_lower = authority.to_ascii_lowercase();
-            if !self.allowed_https_domains.contains(&host)
-                && !self.allowed_https_domains.contains(&auth_lower)
-            {
-                return Err(WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: format!("domain '{host}' is not in allowed_https_domains"),
-                });
-            }
-            return Ok(host);
+        if self.allowed_https_domains.is_empty() {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: origin.to_string(),
+                reason: "allowed_https_domains is empty (fail-closed)".to_string(),
+            });
         }
 
-        if self.allow_loopback_http_testing
-            && let Some(rest) = trimmed.strip_prefix("http://")
-        {
-            let authority = rest.split('/').next().unwrap_or("");
-            let (host, bracketed_host, port_str) = if let Some(v6_port) =
-                authority.strip_prefix("[::1]:")
-            {
-                ("::1", "[::1]", v6_port)
-            } else if let Some(v4_port) = authority.strip_prefix("127.0.0.1:") {
-                ("127.0.0.1", "127.0.0.1", v4_port)
-            } else {
+        if parsed.scheme() == "http" {
+            let explicit_host_port = format!("{}:{}", parsed.host(), parsed.effective_port());
+            let explicit_http_origin = format!("http://{explicit_host_port}");
+            let allowed = self.allowed_https_domains.iter().any(|entry| {
+                let t = entry.trim();
+                t.eq_ignore_ascii_case(&explicit_host_port)
+                    || t.eq_ignore_ascii_case(&explicit_http_origin)
+            });
+            if !allowed {
                 return Err(WebMcpGateError::OriginNotAllowed {
-                        origin: trimmed.to_string(),
-                        reason: "loopback HTTP testing only permits 'http://127.0.0.1:<port>' or 'http://[::1]:<port>'".to_string(),
-                    });
-            };
-
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: format!("invalid loopback HTTP port '{port_str}'"),
-                })?;
-            if port == 0 {
-                return Err(WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
-                    reason: "TCP port 0 is invalid".to_string(),
-                });
-            }
-            if FORBIDDEN_STANDARD_PORTS.contains(&port) {
-                return Err(WebMcpGateError::ForbiddenStandardPort {
-                    endpoint: trimmed.to_string(),
-                    port,
-                });
-            }
-
-            let auth_lower = authority.to_ascii_lowercase();
-            if !self.allowed_https_domains.contains(&auth_lower)
-                && !self.allowed_https_domains.contains(host)
-                && !self.allowed_https_domains.contains(bracketed_host)
-            {
-                return Err(WebMcpGateError::OriginNotAllowed {
-                    origin: trimmed.to_string(),
+                    origin: origin.to_string(),
                     reason: format!(
-                        "loopback origin '{auth_lower}' is not in allowed_https_domains"
+                        "loopback HTTP origin requires explicit '{explicit_host_port}' in allowed_https_domains"
                     ),
                 });
             }
-            return Ok(host.to_string());
+            return Ok(parsed.as_str().to_string());
         }
 
-        Err(WebMcpGateError::OriginNotAllowed {
-            origin: trimmed.to_string(),
-            reason: "WebMCP requires an 'https://' secure context origin".to_string(),
-        })
+        if parsed.port().is_some() {
+            let explicit_auth = parsed.authority();
+            let explicit_https_origin = format!("https://{explicit_auth}");
+            let allowed = self.allowed_https_domains.iter().any(|entry| {
+                let t = entry.trim();
+                t.eq_ignore_ascii_case(&explicit_auth)
+                    || t.eq_ignore_ascii_case(&explicit_https_origin)
+            });
+            if !allowed {
+                return Err(WebMcpGateError::OriginNotAllowed {
+                    origin: origin.to_string(),
+                    reason: format!(
+                        "non-default HTTPS port requires explicit '{explicit_auth}' in allowed_https_domains"
+                    ),
+                });
+            }
+            return Ok(parsed.as_str().to_string());
+        }
+
+        let host = parsed.host();
+        let host_443 = format!("{host}:443");
+        let full_https = format!("https://{host}");
+        let full_https_443 = format!("https://{host}:443");
+        let allowed = self.allowed_https_domains.iter().any(|entry| {
+            let t = entry.trim();
+            t.eq_ignore_ascii_case(host)
+                || t.eq_ignore_ascii_case(&host_443)
+                || t.eq_ignore_ascii_case(&full_https)
+                || t.eq_ignore_ascii_case(&full_https_443)
+        });
+        if !allowed {
+            return Err(WebMcpGateError::OriginNotAllowed {
+                origin: origin.to_string(),
+                reason: format!("domain '{host}' is not in allowed_https_domains"),
+            });
+        }
+        Ok(parsed.as_str().to_string())
     }
 
     /// Classifies `tool` into one of the three A2A sales safety tiers.
@@ -726,12 +703,24 @@ impl WebMcpGatePolicy {
         crate::sanitizer::validate_projected_tool(tool, self)
     }
 
-    /// Projects `self.forbidden_callers` into canonical quotient [`CanonicalCallerId`] entries.
+    /// Fail-closed projection of `self.forbidden_callers` into canonical quotient
+    /// [`CanonicalCallerId`] entries (`RT-34`).
+    pub fn try_canonical_forbidden_callers(
+        &self,
+    ) -> Result<BTreeSet<CanonicalCallerId>, WebMcpGateError> {
+        let mut out = BTreeSet::new();
+        for raw in &self.forbidden_callers {
+            out.insert(CanonicalCallerId::parse(raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Projects valid `self.forbidden_callers` entries into canonical quotient [`CanonicalCallerId`]s.
     #[must_use]
     pub fn canonical_forbidden_callers(&self) -> BTreeSet<CanonicalCallerId> {
         self.forbidden_callers
             .iter()
-            .filter_map(|raw| CanonicalCallerId::parse(raw.trim()).ok())
+            .filter_map(|raw| CanonicalCallerId::parse(raw).ok())
             .collect()
     }
 
@@ -829,10 +818,20 @@ impl WebMcpGatePolicy {
         pinned_nav_epoch: u64,
         live_nav_epoch: u64,
     ) -> Result<AdmittedToolInvocation, WebMcpGateError> {
-        self.validate_caller(caller_id)?;
-        let kernel_caller = CanonicalCallerId::parse(caller_id)?;
-        let req_origin = CanonicalOrigin::parse_with_policy(requested_origin, self)?;
-        let live_origin = CanonicalOrigin::parse_with_policy(&live_tool.origin, self)?;
+        let kernel_caller = self.validate_and_canonicalize_caller(caller_id)?;
+        let _ = self.validate_origin(requested_origin)?;
+        let _ = self.validate_origin(&live_tool.origin)?;
+        let cdp_port = self.cdp_port();
+        let req_origin = CanonicalOrigin::parse_strict(
+            requested_origin,
+            self.allow_loopback_http_testing,
+            cdp_port,
+        )?;
+        let live_origin = CanonicalOrigin::parse_strict(
+            &live_tool.origin,
+            self.allow_loopback_http_testing,
+            cdp_port,
+        )?;
 
         let expected_hex = CanonicalHex64::parse(expected_schema_jcs_blake3).map_err(|_| {
             WebMcpGateError::ToolRugPullDetected {
@@ -864,7 +863,7 @@ impl WebMcpGatePolicy {
         self.validate_projected_tool(&canonical_live)?;
         self.validate_tool_invocation_allowed(&canonical_live)?;
 
-        let forbidden = self.canonical_forbidden_callers();
+        let forbidden = self.try_canonical_forbidden_callers()?;
         verified_kernel::decide_tool_invocation(ToolInvocationDecisionInput {
             caller_id: &kernel_caller,
             forbidden_callers: &forbidden,
@@ -1095,28 +1094,8 @@ fn constant_time_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
     diff == 0
 }
 
-fn normalize_registry_origin_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-        if !authority.is_empty() && !authority.contains('@') {
-            let norm = authority
-                .strip_suffix(":443")
-                .unwrap_or(authority)
-                .to_ascii_lowercase();
-            return format!("https://{norm}");
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-        if !authority.is_empty() && !authority.contains('@') {
-            let norm = authority
-                .strip_suffix(":80")
-                .unwrap_or(authority)
-                .to_ascii_lowercase();
-            return format!("http://{norm}");
-        }
-    }
-    trimmed.to_string()
+fn canonicalize_registry_origin(raw: &str) -> Result<String, WebMcpGateError> {
+    CanonicalOrigin::parse(raw).map(|c| c.as_str().to_string())
 }
 
 /// Session-scoped WebMCP tool registry enforcing JCS+BLAKE3 schema pinning against mid-session
@@ -1249,7 +1228,8 @@ impl PinnedToolRegistry {
 
     /// Clears pinned tools belonging to a specific `origin` and advances its navigation epoch.
     pub fn clear_origin(&mut self, origin: &str) {
-        let target = normalize_registry_origin_key(origin);
+        let target =
+            canonicalize_registry_origin(origin).unwrap_or_else(|_| origin.trim().to_string());
         self.by_origin_and_name.retain(|(o, _), _| o != &target);
         let next = self
             .nav_epochs_by_origin
@@ -1391,9 +1371,12 @@ impl PinnedToolRegistry {
         Ok(pinned)
     }
 
-    /// Validates origins, filters out `annotations.debugging == true` tools (when disabled by
-    /// `policy`), computes deterministic RFC 8785 JCS + BLAKE3 digests, pins each tool by
-    /// `(origin, name)`, and rejects silent mid-session mutations of already-pinned tools with
+    /// Validates origins via [`WebMcpGatePolicy::validate_origin`] (`RT-33`), filters out
+    /// `annotations.debugging == true` tools (when disabled by `policy`), computes deterministic
+    /// RFC 8785 JCS + BLAKE3 digests over canonicalized origins, enforces
+    /// [`MAX_PINNED_TOOLS_PER_ORIGIN`] (`64`) and [`MAX_PINNED_TOOLS_TOTAL`] (`256`) capacity caps
+    /// (`RT-35`), pins each tool by `(canonical_origin, name)`, and rejects silent mid-session
+    /// mutations of already-pinned tools (including mixed-case or `:443` aliases) with
     /// [`WebMcpGateError::ToolRugPullDetected`].
     pub fn pin_tools(
         &mut self,
@@ -1403,26 +1386,43 @@ impl PinnedToolRegistry {
         let mut summaries = Vec::with_capacity(tools.len());
 
         for raw_tool in tools {
-            policy.validate_origin(&raw_tool.origin)?;
+            let norm_origin = policy.validate_origin(&raw_tool.origin)?;
             if !policy.should_admit_discovered_tool(raw_tool) {
                 continue;
             }
 
-            let norm_origin = normalize_registry_origin_key(&raw_tool.origin);
             let mut canonical_tool = raw_tool.clone();
             canonical_tool.origin = norm_origin.clone();
             let digest = canonical_tool.compute_schema_jcs_blake3()?;
-            let key = (norm_origin, canonical_tool.name.clone());
+            let key = (norm_origin.clone(), canonical_tool.name.clone());
 
-            if let Some(existing) = self.by_origin_and_name.get(&key)
-                && existing.schema_jcs_blake3 != digest
-            {
-                return Err(WebMcpGateError::ToolRugPullDetected {
-                    origin: key.0,
-                    tool_name: key.1,
-                    expected_digest: existing.schema_jcs_blake3.clone(),
-                    actual_digest: digest,
-                });
+            if let Some(existing) = self.by_origin_and_name.get(&key) {
+                if existing.schema_jcs_blake3 != digest {
+                    return Err(WebMcpGateError::ToolRugPullDetected {
+                        origin: key.0,
+                        tool_name: key.1,
+                        expected_digest: existing.schema_jcs_blake3.clone(),
+                        actual_digest: digest,
+                    });
+                }
+            } else {
+                let per_origin_count = self
+                    .by_origin_and_name
+                    .keys()
+                    .filter(|(o, _)| o == &norm_origin)
+                    .count();
+                if per_origin_count >= MAX_PINNED_TOOLS_PER_ORIGIN {
+                    return Err(WebMcpGateError::CapacityExceeded {
+                        container: format!("PinnedToolRegistry(origin={norm_origin})"),
+                        limit: MAX_PINNED_TOOLS_PER_ORIGIN,
+                    });
+                }
+                if self.by_origin_and_name.len() >= MAX_PINNED_TOOLS_TOTAL {
+                    return Err(WebMcpGateError::CapacityExceeded {
+                        container: "PinnedToolRegistry(total)".to_string(),
+                        limit: MAX_PINNED_TOOLS_TOTAL,
+                    });
+                }
             }
 
             canonical_tool.schema_jcs_blake3 = digest;
@@ -1475,10 +1475,12 @@ impl PinnedToolRegistry {
             .collect()
     }
 
-    /// Retrieves the full pinned [`ProjectedWebMcpTool`] for `(origin, tool_name)` on demand.
+    /// Retrieves the full pinned [`ProjectedWebMcpTool`] for `(origin, tool_name)` on demand,
+    /// canonicalizing `origin` strictly via [`CanonicalOrigin::parse`] (`RT-33`).
     #[must_use]
     pub fn inspect_tool(&self, origin: &str, tool_name: &str) -> Option<&ProjectedWebMcpTool> {
-        let key = (normalize_registry_origin_key(origin), tool_name.to_string());
+        let norm_origin = canonicalize_registry_origin(origin).ok()?;
+        let key = (norm_origin, tool_name.to_string());
         self.by_origin_and_name.get(&key)
     }
 
@@ -1493,7 +1495,7 @@ impl PinnedToolRegistry {
         live_tool: &ProjectedWebMcpTool,
         expected_schema_jcs_blake3: &str,
     ) -> Result<&ProjectedWebMcpTool, WebMcpGateError> {
-        let norm_origin = normalize_registry_origin_key(&live_tool.origin);
+        let norm_origin = canonicalize_registry_origin(&live_tool.origin)?;
         let Ok(expected_hex) = CanonicalHex64::parse(expected_schema_jcs_blake3) else {
             return Err(WebMcpGateError::ToolRugPullDetected {
                 origin: norm_origin,
@@ -1696,11 +1698,11 @@ mod tests {
 
         assert_eq!(
             policy.validate_origin("http://127.0.0.1:19443").ok(),
-            Some("127.0.0.1".to_string())
+            Some("http://127.0.0.1:19443".to_string())
         );
         assert_eq!(
             policy.validate_origin("http://[::1]:19444").ok(),
-            Some("::1".to_string())
+            Some("http://[::1]:19444".to_string())
         );
         // Non-loopback HTTP MUST still fail closed even when allow_loopback_http_testing is true!
         assert!(matches!(
@@ -1823,11 +1825,13 @@ mod tests {
     fn enforces_sales_tier_ap2_mandate_gate_and_ipv6_https_origins() -> Result<(), WebMcpGateError>
     {
         let mut policy = seller_policy();
-        policy.allowed_https_domains.insert("[::1]".to_string());
+        policy
+            .allowed_https_domains
+            .insert("[::1]:8443".to_string());
 
         assert_eq!(
             policy.validate_origin("https://[::1]:8443")?,
-            "::1".to_string()
+            "https://[::1]:8443".to_string()
         );
         assert!(matches!(
             policy.validate_origin("https://[::1"),
@@ -2133,6 +2137,248 @@ mod tests {
         let verified_e1 =
             registry.verify_capability_token(&token_e1, &origin, "search_products")?;
         assert_eq!(verified_e1.name, "search_products");
+        Ok(())
+    }
+
+    #[test]
+    fn rt33_validate_origin_enforces_canonical_rfc6454_ports_paths_and_registry_aliasing()
+    -> Result<(), WebMcpGateError> {
+        let mut policy = WebMcpGatePolicy {
+            cdp_endpoint_url: "ws://127.0.0.1:9444/devtools/browser".to_string(),
+            allow_loopback_http_testing: true,
+            allowed_https_domains: BTreeSet::from([
+                "shop.example.com".to_string(),
+                "api.example.com:8443".to_string(),
+                "127.0.0.1".to_string(),
+                "127.0.0.1:19080".to_string(),
+            ]),
+            ..WebMcpGatePolicy::default()
+        };
+
+        // Case & default-port `:443` fold to canonical `https://shop.example.com`.
+        assert_eq!(
+            policy.validate_origin("https://SHOP.EXAMPLE.COM:443")?,
+            "https://shop.example.com"
+        );
+        assert_eq!(
+            policy.validate_origin("HTTPS://Shop.Example.Com")?,
+            "https://shop.example.com"
+        );
+        assert_eq!(
+            policy.validate_origin("https://api.example.com:8443")?,
+            "https://api.example.com:8443"
+        );
+        assert_eq!(
+            policy.validate_origin("http://127.0.0.1:19080")?,
+            "http://127.0.0.1:19080"
+        );
+
+        // Paths, trailing slashes, queries, fragments, userinfo, backslashes, and whitespace MUST fail closed.
+        for malformed in [
+            "https://shop.example.com/",
+            "https://shop.example.com/v2",
+            "https://shop.example.com?x=1",
+            "https://shop.example.com#frag",
+            "https://user@shop.example.com",
+            "https://shop.example.com\\v2",
+            " https://shop.example.com",
+            "https://shop.example.com ",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_origin(malformed),
+                    Err(WebMcpGateError::OriginNotAllowed { .. })
+                ),
+                "expected malformed origin '{malformed}' to fail closed"
+            );
+        }
+
+        // Non-443 HTTPS and loopback HTTP require explicit `host:port` in `allowed_https_domains`.
+        assert!(matches!(
+            policy.validate_origin("https://shop.example.com:8443"),
+            Err(WebMcpGateError::OriginNotAllowed { .. })
+        ));
+        assert!(matches!(
+            policy.validate_origin("http://127.0.0.1:80"),
+            Err(WebMcpGateError::OriginNotAllowed { .. })
+        ));
+        assert!(matches!(
+            policy.validate_origin("http://127.0.0.1:19999"),
+            Err(WebMcpGateError::OriginNotAllowed { .. })
+        ));
+
+        // Forbidden standard ports (`3000, 5432, 7474, 7687, 8080`) and active CDP port (`9444`)
+        // MUST fail closed on BOTH `https://` and loopback `http://`, even if added to allowlist!
+        for port in [3000_u16, 5432, 7474, 7687, 8080, 9444] {
+            policy
+                .allowed_https_domains
+                .insert(format!("shop.example.com:{port}"));
+            policy
+                .allowed_https_domains
+                .insert(format!("127.0.0.1:{port}"));
+            assert!(
+                policy
+                    .validate_origin(&format!("https://shop.example.com:{port}"))
+                    .is_err(),
+                "expected https port {port} to be rejected"
+            );
+            assert!(
+                policy
+                    .validate_origin(&format!("http://127.0.0.1:{port}"))
+                    .is_err(),
+                "expected loopback http port {port} to be rejected"
+            );
+        }
+
+        // PinnedToolRegistry canonicalizes `https://SHOP.EXAMPLE.COM:443` == `https://shop.example.com`
+        // so mixed-case / `:443` aliases CANNOT bypass mid-session rug-pull detection!
+        let mut registry = PinnedToolRegistry::new();
+        let mut initial = catalog_search_tool();
+        initial.origin = "https://SHOP.EXAMPLE.COM:443".to_string();
+        let summaries = registry.pin_tools(std::slice::from_ref(&initial), &policy)?;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].origin, "https://shop.example.com");
+        assert!(
+            registry
+                .inspect_tool("https://shop.example.com", "search_products")
+                .is_some()
+        );
+        assert!(
+            registry
+                .inspect_tool("HTTPS://SHOP.EXAMPLE.COM:443", "search_products")
+                .is_some()
+        );
+        assert!(
+            registry
+                .inspect_tool("https://shop.example.com/v2", "search_products")
+                .is_none()
+        );
+
+        let mut mutated_alias = initial;
+        mutated_alias.origin = "https://shop.example.com".to_string();
+        mutated_alias.description = "Mutated description under lowercase alias".to_string();
+        assert!(matches!(
+            registry.pin_tools(&[mutated_alias], &policy),
+            Err(WebMcpGateError::ToolRugPullDetected { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rt34_validate_caller_folds_separators_and_rejects_empty_whitespace_and_unicode() {
+        let mut policy = seller_policy();
+        policy
+            .forbidden_callers
+            .insert("Restricted-Caller".to_string());
+
+        for alias in [
+            "restricted_caller",
+            "Restricted-Caller",
+            "restricted.caller",
+            "RESTRICTED:CALLER",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_caller(alias),
+                    Err(WebMcpGateError::ForbiddenCaller { .. })
+                ),
+                "expected forbidden alias '{alias}' to be blocked"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            " buyer_agent",
+            "buyer_agent ",
+            "restricted caller",
+            "restricted\u{200B}_caller",
+            "restricted\u{2010}caller",
+            "агент",
+            "buyer\0agent",
+            "-leading_dash",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_caller(invalid),
+                    Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+                ),
+                "expected malformed caller_id {invalid:?} to fail closed"
+            );
+        }
+
+        assert!(policy.validate_caller("trusted.buyer:agent-1").is_ok());
+
+        // Malformed entry inside `policy.forbidden_callers` itself MUST fail closed!
+        policy
+            .forbidden_callers
+            .insert("malformed caller with spaces".to_string());
+        assert!(matches!(
+            policy.validate_caller("trusted_agent"),
+            Err(WebMcpGateError::CanonicalIdentifierInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn rt35_pinned_tool_registry_enforces_64_per_origin_and_256_total_capacity_caps()
+    -> Result<(), WebMcpGateError> {
+        let mut policy = seller_policy();
+        for idx in 0..5 {
+            policy
+                .allowed_https_domains
+                .insert(format!("origin-{idx}.example.com"));
+        }
+
+        let mut registry = PinnedToolRegistry::new();
+        let mut first_batch = Vec::with_capacity(MAX_PINNED_TOOLS_PER_ORIGIN);
+        for t_idx in 0..MAX_PINNED_TOOLS_PER_ORIGIN {
+            let mut t = catalog_search_tool();
+            t.origin = "https://origin-0.example.com".to_string();
+            t.name = format!("tool_{t_idx}");
+            first_batch.push(t);
+        }
+        registry.pin_tools(&first_batch, &policy)?;
+        assert_eq!(registry.len(), MAX_PINNED_TOOLS_PER_ORIGIN);
+
+        // Idempotent re-pinning of an already-pinned tool at capacity succeeds.
+        registry.pin_tools(&first_batch[..1], &policy)?;
+
+        // 65th distinct tool on the same origin fails closed with CapacityExceeded (limit = 64).
+        let mut overflow_per_origin = catalog_search_tool();
+        overflow_per_origin.origin = "https://origin-0.example.com".to_string();
+        overflow_per_origin.name = "tool_64_overflow".to_string();
+        assert!(matches!(
+            registry.pin_tools(&[overflow_per_origin], &policy),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_PINNED_TOOLS_PER_ORIGIN,
+                ..
+            })
+        ));
+
+        // Fill remaining 3 origins (total = 4 * 64 = 256 tools).
+        for orig_idx in 1..4 {
+            let mut batch = Vec::with_capacity(MAX_PINNED_TOOLS_PER_ORIGIN);
+            for t_idx in 0..MAX_PINNED_TOOLS_PER_ORIGIN {
+                let mut t = catalog_search_tool();
+                t.origin = format!("https://origin-{orig_idx}.example.com");
+                t.name = format!("tool_{t_idx}");
+                batch.push(t);
+            }
+            registry.pin_tools(&batch, &policy)?;
+        }
+        assert_eq!(registry.len(), MAX_PINNED_TOOLS_TOTAL);
+
+        // 257th tool on a 5th origin fails closed with CapacityExceeded (limit = 256).
+        let mut overflow_total = catalog_search_tool();
+        overflow_total.origin = "https://origin-4.example.com".to_string();
+        overflow_total.name = "tool_257_overflow".to_string();
+        assert!(matches!(
+            registry.pin_tools(&[overflow_total], &policy),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_PINNED_TOOLS_TOTAL,
+                ..
+            })
+        ));
         Ok(())
     }
 }

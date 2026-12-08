@@ -35,10 +35,19 @@
 //!   [`crate::sanitizer::sanitize_untrusted_error_channel`] (`2,048`-byte cap, secret scrubbing,
 //!   invisible Unicode stripping, Zero-HTML, and `<untrusted_webmcp_error_...>` spotlighting), and
 //!   strips paths, queries, fragments, and backslash authorities from non-allowlisted tab URLs.
+//! - **RFC 6455 SHA-1 Handshake, Continuation Reassembly & Wall-Clock Bounds (`RT-33`, `RT-35`, `RT-46`):**
+//!   Connects via `TcpStream::connect_timeout` on parsed loopback [`SocketAddr`]s, validates
+//!   `HTTP/1.1 101`, `Upgrade: websocket`, `Connection: Upgrade`, zero unrequested extensions, and
+//!   constant-time `Sec-WebSocket-Accept` (inline pure-Rust RFC 3174 [`sha1_digest`]), preserves
+//!   pipelined post-header bytes, rejects `RSV != 0` and server-masked frames, reassembles
+//!   fragmented `FIN == 0` + `0x0` continuation messages (servicing interleaved `Ping`/`Close`) up
+//!   to `16 MiB`, enforces wall-clock `Instant` deadlines across all HTTP/WS loops (restoring
+//!   remaining drain windows), caps buffered CDP event bytes at `8 MiB`, and filters `fromOrigins`
+//!   through [`WebMcpGatePolicy::validate_origin`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -55,8 +64,12 @@ use crate::verified_kernel::capabilities::AdmittedToolInvocation;
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_WS_HANDSHAKE_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUFFERED_CDP_EVENTS: usize = 1_024;
+/// Maximum cumulative byte footprint of asynchronous CDP notifications buffered in memory (`RT-35`).
+pub const MAX_BUFFERED_CDP_EVENT_BYTES: usize = 8 * 1024 * 1024;
+const RFC6455_WEBSOCKET_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const DEFAULT_ADMITTED_TOOL_EXEC_TIMEOUT_MS: u64 = 15_000;
 const MAX_WEBPAGE_ERROR_PREFLIGHT_BYTES: usize = 4_096;
 
@@ -115,7 +128,8 @@ pub struct CdpToolExecutionResult {
 }
 
 /// Derives the explicit `fromOrigins` secure-origin list from `policy` when
-/// `policy.allow_cross_origin_iframes` is enabled (returning an empty `Vec` when disabled).
+/// `policy.allow_cross_origin_iframes` is enabled (returning an empty `Vec` when disabled),
+/// filtering and canonicalizing every candidate through [`WebMcpGatePolicy::validate_origin`] (`RT-33`).
 #[must_use]
 pub fn policy_allowed_from_origins(policy: &WebMcpGatePolicy) -> Vec<String> {
     if !policy.allow_cross_origin_iframes {
@@ -127,18 +141,24 @@ pub fn policy_allowed_from_origins(policy: &WebMcpGatePolicy) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("https://")
-            || (policy.allow_loopback_http_testing && trimmed.starts_with("http://"))
-        {
-            origins.push(trimmed.to_ascii_lowercase());
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            if let Ok(canon) = policy.validate_origin(trimmed) {
+                origins.push(canon);
+            }
         } else if policy.allow_loopback_http_testing
-            && (trimmed.starts_with("127.0.0.1:") || trimmed.starts_with("[::1]:"))
+            && (lower.starts_with("127.0.0.1:") || lower.starts_with("[::1]:"))
         {
-            let lower = trimmed.to_ascii_lowercase();
-            origins.push(format!("http://{lower}"));
-            origins.push(format!("https://{lower}"));
+            for candidate in [format!("http://{trimmed}"), format!("https://{trimmed}")] {
+                if let Ok(canon) = policy.validate_origin(&candidate) {
+                    origins.push(canon);
+                }
+            }
         } else {
-            origins.push(format!("https://{}", trimmed.to_ascii_lowercase()));
+            let candidate = format!("https://{trimmed}");
+            if let Ok(canon) = policy.validate_origin(&candidate) {
+                origins.push(canon);
+            }
         }
     }
     origins.sort();
@@ -683,15 +703,237 @@ pub fn encode_client_ws_pong_frame(payload: &[u8], mask_key: [u8; 4]) -> Vec<u8>
     encode_client_ws_frame(0xA, bounded, mask_key)
 }
 
-/// Reads one server-to-client RFC 6455 frame payload.
-pub fn read_server_ws_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), WebMcpGateError> {
+/// Pure-Rust RFC 3174 SHA-1 digest used strictly for RFC 6455 §4.2.2 `Sec-WebSocket-Accept`
+/// handshake verification (`RT-46`).
+#[must_use]
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let rem = (data.len() + 1) % 64;
+    let pad_zeros = if rem <= 56 { 56 - rem } else { 120 - rem };
+    let mut padded = Vec::with_capacity(data.len() + 1 + pad_zeros + 8);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    padded.resize(data.len() + 1 + pad_zeros, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for (i, word_bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word_bytes);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let mut a = h0;
+        let mut b = h1;
+        let mut c = h2;
+        let mut d = h3;
+        let mut e = h4;
+
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0_u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` Base64 token for `sec_websocket_key` (`RT-46`).
+#[must_use]
+pub fn compute_sec_websocket_accept(sec_websocket_key: &str) -> String {
+    let trimmed = sec_websocket_key.trim();
+    let mut preimage = Vec::with_capacity(trimmed.len() + RFC6455_WEBSOCKET_ACCEPT_GUID.len());
+    preimage.extend_from_slice(trimmed.as_bytes());
+    preimage.extend_from_slice(RFC6455_WEBSOCKET_ACCEPT_GUID.as_bytes());
+    let digest = sha1_digest(&preimage);
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, digest)
+}
+
+fn constant_time_eq_bytes(lhs: &[u8], rhs: &[u8]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn validate_ws_upgrade_handshake(
+    raw_headers_without_final_crlfcrlf: &[u8],
+    expected_accept: &str,
+) -> Result<(), WebMcpGateError> {
+    let header_text = std::str::from_utf8(raw_headers_without_final_crlfcrlf).map_err(|_| {
+        WebMcpGateError::CdpTransport(
+            "WS handshake response contained non-UTF-8 header bytes".to_string(),
+        )
+    })?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    if status_line != "HTTP/1.1 101" && !status_line.starts_with("HTTP/1.1 101 ") {
+        return Err(WebMcpGateError::CdpTransport(format!(
+            "CDP WebSocket upgrade rejected: {status_line}"
+        )));
+    }
+
+    let mut has_upgrade_websocket = false;
+    let mut has_connection_upgrade = false;
+    let mut accept_values: Vec<&str> = Vec::new();
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "malformed HTTP header in CDP WebSocket upgrade: '{line}'"
+            )));
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.eq_ignore_ascii_case("upgrade") {
+            if val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            {
+                has_upgrade_websocket = true;
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            if val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                has_connection_upgrade = true;
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            accept_values.push(val);
+        } else if name.eq_ignore_ascii_case("sec-websocket-extensions") && !val.is_empty() {
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "RFC 6455 §4.1 violation: unrequested Sec-WebSocket-Extensions '{val}' rejected"
+            )));
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") && !val.is_empty() {
+            return Err(WebMcpGateError::CdpTransport(format!(
+                "RFC 6455 §4.1 violation: unrequested Sec-WebSocket-Protocol '{val}' rejected"
+            )));
+        }
+    }
+
+    if !has_upgrade_websocket {
+        return Err(WebMcpGateError::CdpTransport(
+            "RFC 6455 §4.1 violation: missing 'Upgrade: websocket' response header".to_string(),
+        ));
+    }
+    if !has_connection_upgrade {
+        return Err(WebMcpGateError::CdpTransport(
+            "RFC 6455 §4.1 violation: missing 'Connection: Upgrade' response header".to_string(),
+        ));
+    }
+    if accept_values.len() != 1 {
+        return Err(WebMcpGateError::CdpTransport(
+            "RFC 6455 §4.1 violation: response must contain exactly one 'Sec-WebSocket-Accept' header"
+                .to_string(),
+        ));
+    }
+    if !constant_time_eq_bytes(accept_values[0].as_bytes(), expected_accept.as_bytes()) {
+        return Err(WebMcpGateError::CdpTransport(
+            "RFC 6455 §4.1 violation: Sec-WebSocket-Accept digest mismatch".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RawServerWsFrame {
+    fin: bool,
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+fn parse_and_validate_ws_frame_header(header: [u8; 2]) -> Result<(bool, u8, u8), WebMcpGateError> {
+    let fin = (header[0] & 0x80) != 0;
+    let rsv = header[0] & 0x70;
+    if rsv != 0 {
+        return Err(WebMcpGateError::CdpTransport(format!(
+            "RFC 6455 §5.2 violation: non-zero RSV bits (0x{rsv:02x}) without negotiated extension"
+        )));
+    }
+    let opcode = header[0] & 0x0f;
+    if !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
+        return Err(WebMcpGateError::CdpTransport(format!(
+            "RFC 6455 §5.2 violation: unsupported or reserved WebSocket opcode 0x{opcode:x}"
+        )));
+    }
+    let masked = (header[1] & 0x80) != 0;
+    if masked {
+        return Err(WebMcpGateError::CdpTransport(
+            "RFC 6455 §5.1 violation: server-to-client WebSocket frame must not be masked"
+                .to_string(),
+        ));
+    }
+    let len_code = header[1] & 0x7f;
+    if opcode >= 0x8 {
+        if !fin {
+            return Err(WebMcpGateError::CdpTransport(
+                "RFC 6455 §5.5 violation: WebSocket control frames must not be fragmented (FIN=0)"
+                    .to_string(),
+            ));
+        }
+        if len_code > 125 {
+            return Err(WebMcpGateError::CdpTransport(
+                "RFC 6455 §5.5 violation: WebSocket control frame payload exceeds 125 bytes"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok((fin, opcode, len_code))
+}
+
+fn read_single_server_ws_frame<R: Read>(
+    reader: &mut R,
+    max_payload_bytes: usize,
+) -> Result<RawServerWsFrame, WebMcpGateError> {
     let mut header = [0u8; 2];
     reader
         .read_exact(&mut header)
         .map_err(|e| WebMcpGateError::CdpTransport(format!("failed reading WS header: {e}")))?;
-    let opcode = header[0] & 0x0f;
-    let masked = (header[1] & 0x80) != 0;
-    let len_code = header[1] & 0x7f;
+    let (fin, opcode, len_code) = parse_and_validate_ws_frame_header(header)?;
 
     let payload_len: usize = match len_code {
         0..=125 => usize::from(len_code),
@@ -707,46 +949,87 @@ pub fn read_server_ws_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), We
             reader
                 .read_exact(&mut ext)
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-            usize::try_from(u64::from_be_bytes(ext)).map_err(|_| {
+            let raw_u64 = u64::from_be_bytes(ext);
+            if (raw_u64 & 0x8000_0000_0000_0000) != 0 {
+                return Err(WebMcpGateError::CdpTransport(
+                    "RFC 6455 §5.2 violation: 64-bit WebSocket payload length MSB must be 0"
+                        .to_string(),
+                ));
+            }
+            usize::try_from(raw_u64).map_err(|_| {
                 WebMcpGateError::CdpTransport("frame length overflows usize".to_string())
             })?
         }
         _ => unreachable!(),
     };
 
-    if payload_len > MAX_WS_FRAME_BYTES {
+    if payload_len > max_payload_bytes {
         return Err(WebMcpGateError::CdpTransport(
-            "CDP frame exceeds 16 MiB safety cap".to_string(),
+            "CDP WebSocket frame/message exceeds 16 MiB safety cap".to_string(),
         ));
     }
-
-    let mask_key = if masked {
-        let mut k = [0u8; 4];
-        reader
-            .read_exact(&mut k)
-            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-        Some(k)
-    } else {
-        None
-    };
 
     let mut payload = vec![0u8; payload_len];
     reader
         .read_exact(&mut payload)
         .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
 
-    if let Some(k) = mask_key {
-        for (idx, b) in payload.iter_mut().enumerate() {
-            *b ^= k[idx % 4];
-        }
-    }
-
-    Ok((opcode, payload))
+    Ok(RawServerWsFrame {
+        fin,
+        opcode,
+        payload,
+    })
 }
 
-fn format_loopback_socket_addr(
+/// Reads one complete server-to-client RFC 6455 WebSocket message (reassembling `FIN == 0` text or
+/// binary frames across `opcode == 0x0` continuation frames up to `MAX_WS_FRAME_BYTES` = `16 MiB`,
+/// and rejecting `RSV != 0`, server-masked frames, fragmented control frames, or unexpected
+/// continuations, `RT-46`).
+pub fn read_server_ws_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), WebMcpGateError> {
+    let first = read_single_server_ws_frame(reader, MAX_WS_FRAME_BYTES)?;
+    if first.opcode == 0x0 {
+        return Err(WebMcpGateError::CdpTransport(
+            "RFC 6455 §5.4 violation: unexpected continuation frame (opcode 0x0) without initial frame"
+                .to_string(),
+        ));
+    }
+    if first.fin {
+        return Ok((first.opcode, first.payload));
+    }
+
+    let initial_opcode = first.opcode;
+    let mut assembled = first.payload;
+    loop {
+        let remaining_cap = MAX_WS_FRAME_BYTES
+            .checked_sub(assembled.len())
+            .ok_or_else(|| {
+                WebMcpGateError::CdpTransport(
+                    "reassembled CDP WebSocket message exceeds 16 MiB safety cap".to_string(),
+                )
+            })?;
+        let next = read_single_server_ws_frame(reader, remaining_cap)?;
+        if next.opcode >= 0x8 {
+            if next.opcode == 0x8 {
+                return Ok((0x8, next.payload));
+            }
+            continue;
+        }
+        if next.opcode != 0x0 {
+            return Err(WebMcpGateError::CdpTransport(
+                "RFC 6455 §5.4 violation: new data frame received before fragmented message completed"
+                    .to_string(),
+            ));
+        }
+        assembled.extend_from_slice(&next.payload);
+        if next.fin {
+            return Ok((initial_opcode, assembled));
+        }
+    }
+}
+
+fn parse_loopback_socket_addr(
     endpoint: &ValidatedLoopbackCdpEndpoint,
-) -> Result<String, WebMcpGateError> {
+) -> Result<(SocketAddr, String), WebMcpGateError> {
     if endpoint.port == 0 {
         return Err(WebMcpGateError::NonLoopbackCdpEndpoint {
             endpoint: format!("{}:{}", endpoint.host, endpoint.port),
@@ -760,8 +1043,14 @@ fn format_loopback_socket_addr(
         });
     }
     match endpoint.host.as_str() {
-        "127.0.0.1" => Ok(format!("127.0.0.1:{}", endpoint.port)),
-        "::1" | "[::1]" => Ok(format!("[::1]:{}", endpoint.port)),
+        "127.0.0.1" => Ok((
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), endpoint.port),
+            format!("127.0.0.1:{}", endpoint.port),
+        )),
+        "::1" | "[::1]" => Ok((
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), endpoint.port),
+            format!("[::1]:{}", endpoint.port),
+        )),
         other => Err(WebMcpGateError::NonLoopbackCdpEndpoint {
             endpoint: other.to_string(),
             reason: "only loopback '127.0.0.1' or '::1' is permitted".to_string(),
@@ -769,15 +1058,69 @@ fn format_loopback_socket_addr(
     }
 }
 
-fn read_chunked_http_body<R: Read>(reader: &mut R) -> Result<Vec<u8>, WebMcpGateError> {
+fn remaining_timeout(deadline: Instant, context: &str) -> Result<Duration, WebMcpGateError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(WebMcpGateError::CdpTransport(format!(
+            "{context} timed out (wall-clock deadline exceeded)"
+        )));
+    }
+    Ok(deadline
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1)))
+}
+
+fn read_exact_stream_until(
+    stream: &mut TcpStream,
+    preread: &mut VecDeque<u8>,
+    mut dst: &mut [u8],
+    deadline: Instant,
+    context: &str,
+) -> Result<(), WebMcpGateError> {
+    while !dst.is_empty() && !preread.is_empty() {
+        if let Some(b) = preread.pop_front() {
+            dst[0] = b;
+            dst = &mut dst[1..];
+        }
+    }
+    while !dst.is_empty() {
+        let rem = remaining_timeout(deadline, context)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(dst) {
+            Ok(0) => {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "{context}: unexpected EOF"
+                )));
+            }
+            Ok(n) => {
+                dst = &mut dst[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(WebMcpGateError::CdpTransport(format!("{context}: {e}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_chunked_http_body_until(
+    stream: &mut TcpStream,
+    preread: &mut VecDeque<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, WebMcpGateError> {
     let mut body = Vec::new();
     loop {
         let mut line = Vec::with_capacity(32);
         let mut byte = [0u8; 1];
         while !line.ends_with(b"\r\n") {
-            reader.read_exact(&mut byte).map_err(|e| {
-                WebMcpGateError::CdpTransport(format!("failed reading HTTP chunk header: {e}"))
-            })?;
+            read_exact_stream_until(
+                stream,
+                preread,
+                &mut byte,
+                deadline,
+                "failed reading HTTP chunk header",
+            )?;
             line.push(byte[0]);
             if line.len() > 256 {
                 return Err(WebMcpGateError::CdpTransport(
@@ -792,7 +1135,13 @@ fn read_chunked_http_body<R: Read>(reader: &mut R) -> Result<Vec<u8>, WebMcpGate
         })?;
         if chunk_len == 0 {
             let mut trailer = [0u8; 2];
-            let _ = reader.read_exact(&mut trailer);
+            let _ = read_exact_stream_until(
+                stream,
+                preread,
+                &mut trailer,
+                deadline,
+                "HTTP chunk trailer",
+            );
             break;
         }
         if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
@@ -802,31 +1151,42 @@ fn read_chunked_http_body<R: Read>(reader: &mut R) -> Result<Vec<u8>, WebMcpGate
         }
         let start = body.len();
         body.resize(start + chunk_len, 0);
-        reader.read_exact(&mut body[start..]).map_err(|e| {
-            WebMcpGateError::CdpTransport(format!("failed reading HTTP chunk payload: {e}"))
-        })?;
+        read_exact_stream_until(
+            stream,
+            preread,
+            &mut body[start..],
+            deadline,
+            "failed reading HTTP chunk payload",
+        )?;
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).map_err(|e| {
-            WebMcpGateError::CdpTransport(format!("failed reading HTTP chunk CRLF: {e}"))
-        })?;
+        read_exact_stream_until(
+            stream,
+            preread,
+            &mut crlf,
+            deadline,
+            "failed reading HTTP chunk CRLF",
+        )?;
     }
     Ok(body)
 }
 
-/// Issues a raw loopback HTTP/1.1 `GET /json/list` request over `std::net::TcpStream` and returns
-/// all active `type == "page"` targets.
+/// Issues a raw loopback HTTP/1.1 `GET /json/list` request over `std::net::TcpStream` with
+/// `connect_timeout` and wall-clock `Instant` deadlines (`RT-35`, `RT-46`) and returns all active
+/// `type == "page"` targets.
 pub fn discover_loopback_page_targets(
     endpoint: &ValidatedLoopbackCdpEndpoint,
     timeout: Duration,
 ) -> Result<Vec<CdpTargetInfo>, WebMcpGateError> {
-    let addr = format_loopback_socket_addr(endpoint)?;
-    let mut stream = TcpStream::connect(&addr).map_err(|e| {
+    let effective_timeout = timeout.max(Duration::from_millis(1));
+    let deadline = Instant::now() + effective_timeout;
+    let (sock_addr, addr) = parse_loopback_socket_addr(endpoint)?;
+    let connect_rem = remaining_timeout(deadline, "CDP /json/list connect")?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, connect_rem).map_err(|e| {
         WebMcpGateError::CdpTransport(format!(
             "failed to connect to loopback CDP HTTP {addr}: {e}"
         ))
     })?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(remaining_timeout(deadline, "CDP /json/list write")?));
 
     let req = format!(
         "GET /json/list HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -835,21 +1195,48 @@ pub fn discover_loopback_page_targets(
         WebMcpGateError::CdpTransport(format!("CDP /json/list HTTP write failed: {e}"))
     })?;
 
-    let mut header_buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while !header_buf.ends_with(b"\r\n\r\n") {
-        stream.read_exact(&mut byte).map_err(|e| {
-            WebMcpGateError::CdpTransport(format!("CDP /json/list header read failed: {e}"))
-        })?;
-        header_buf.push(byte[0]);
-        if header_buf.len() > MAX_HTTP_HEADER_BYTES {
+    let mut raw_buf = Vec::with_capacity(512);
+    let mut chunk = [0_u8; 512];
+    let header_end = loop {
+        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw_buf.len() > MAX_HTTP_HEADER_BYTES {
             return Err(WebMcpGateError::CdpTransport(
                 "CDP /json/list HTTP headers exceeded 16 KiB".to_string(),
             ));
         }
+        let rem = remaining_timeout(deadline, "CDP /json/list header read")?;
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(WebMcpGateError::CdpTransport(
+                    "CDP /json/list header read failed: unexpected EOF".to_string(),
+                ));
+            }
+            Ok(n) => {
+                raw_buf.extend_from_slice(&chunk[..n]);
+                if raw_buf.len() > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
+                    return Err(WebMcpGateError::CdpTransport(
+                        "CDP /json/list response exceeded 4 MiB safety cap".to_string(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(WebMcpGateError::CdpTransport(format!(
+                    "CDP /json/list header read failed: {e}"
+                )));
+            }
+        }
+    };
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        return Err(WebMcpGateError::CdpTransport(
+            "CDP /json/list HTTP headers exceeded 16 KiB".to_string(),
+        ));
     }
 
-    let header_text = String::from_utf8_lossy(&header_buf);
+    let header_text = String::from_utf8_lossy(&raw_buf[..header_end]);
     let status_line = header_text.lines().next().unwrap_or("");
     if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
         return Err(WebMcpGateError::CdpTransport(format!(
@@ -883,26 +1270,46 @@ pub fn discover_loopback_page_targets(
         }
     }
 
+    let mut preread = VecDeque::from(raw_buf[header_end..].to_vec());
     let body = if let Some(exact_len) = content_length {
         let mut buf = vec![0u8; exact_len];
-        stream.read_exact(&mut buf).map_err(|e| {
-            WebMcpGateError::CdpTransport(format!("CDP /json/list body read failed: {e}"))
-        })?;
+        read_exact_stream_until(
+            &mut stream,
+            &mut preread,
+            &mut buf,
+            deadline,
+            "CDP /json/list body read failed",
+        )?;
         buf
     } else if is_chunked {
-        read_chunked_http_body(&mut stream)?
+        read_chunked_http_body_until(&mut stream, &mut preread, deadline)?
     } else {
-        let mut buf = Vec::new();
-        stream
-            .take((MAX_HTTP_BODY_BYTES as u64) + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
-                WebMcpGateError::CdpTransport(format!("CDP /json/list EOF body read failed: {e}"))
-            })?;
+        let mut buf: Vec<u8> = preread.into_iter().collect();
         if buf.len() > MAX_HTTP_BODY_BYTES {
             return Err(WebMcpGateError::CdpTransport(
                 "CDP /json/list response exceeded 4 MiB safety cap".to_string(),
             ));
+        }
+        loop {
+            let rem = remaining_timeout(deadline, "CDP /json/list EOF body read")?;
+            let _ = stream.set_read_timeout(Some(rem));
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > MAX_HTTP_BODY_BYTES {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "CDP /json/list response exceeded 4 MiB safety cap".to_string(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "CDP /json/list EOF body read failed: {e}"
+                    )));
+                }
+            }
         }
         buf
     };
@@ -1260,10 +1667,12 @@ fn normalize_cdp_webmcp_tool(
 }
 
 /// Minimal loopback-only Chrome DevTools Protocol client supporting native `WebMCP` CDP commands,
-/// `Runtime.evaluate` fallback, `Ping`/`Pong` keep-alive, per-frame mask rotation, and
-/// complete-mediation [`AdmittedToolInvocation`] witness execution (`RT-08`).
+/// `Runtime.evaluate` fallback, `Ping`/`Pong` keep-alive, per-frame mask rotation, RFC 6455
+/// fragmented continuation reassembly, wall-clock `Instant` deadlines, `8 MiB` buffered event
+/// accounting, and complete-mediation [`AdmittedToolInvocation`] witness execution (`RT-08`, `RT-35`, `RT-46`).
 pub struct LoopbackCdpClient {
     stream: TcpStream,
+    preread_buf: VecDeque<u8>,
     timeout: Duration,
     next_id: u64,
     frame_nonce: u64,
@@ -1271,37 +1680,58 @@ pub struct LoopbackCdpClient {
     nav_epoch: u64,
     isolated_world_context_id: Option<u64>,
     primordial_freeze_installed: bool,
-    pending_events: VecDeque<Value>,
+    pending_events: VecDeque<(usize, Value)>,
+    pending_event_bytes: usize,
 }
 
 impl LoopbackCdpClient {
-    /// Connects to a validated loopback CDP WebSocket endpoint (`127.0.0.1` or `[::1]`).
+    /// Connects to a validated loopback CDP WebSocket endpoint (`127.0.0.1` or `[::1]`) using
+    /// `TcpStream::connect_timeout`, wall-clock `Instant` deadlines, and full RFC 6455 §4.1
+    /// `Sec-WebSocket-Accept` SHA-1 verification (`RT-35`, `RT-46`).
     pub fn connect(
         endpoint: &ValidatedLoopbackCdpEndpoint,
         timeout: Duration,
     ) -> Result<Self, WebMcpGateError> {
-        let addr = format_loopback_socket_addr(endpoint)?;
-        let mut stream = TcpStream::connect(&addr).map_err(|e| {
+        let effective_timeout = timeout.max(Duration::from_millis(1));
+        let deadline = Instant::now() + effective_timeout;
+        let (sock_addr, addr) = parse_loopback_socket_addr(endpoint)?;
+        let connect_rem = remaining_timeout(deadline, "CDP WebSocket connect")?;
+        let mut stream = TcpStream::connect_timeout(&sock_addr, connect_rem).map_err(|e| {
             WebMcpGateError::CdpTransport(format!("failed to connect to loopback CDP {addr}: {e}"))
         })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.set_read_timeout(Some(effective_timeout));
+        let _ = stream.set_write_timeout(Some(remaining_timeout(
+            deadline,
+            "CDP WebSocket handshake write",
+        )?));
 
-        let seed_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e37_79b9_7f4a_7c15);
-        let local_port = stream
-            .local_addr()
-            .map(|a| u64::from(a.port()))
-            .unwrap_or(0);
-        let mask_seed = seed_nanos ^ (local_port.rotate_left(17)) ^ u64::from(endpoint.port);
+        let mut entropy = [0_u8; 24];
+        let mask_seed = if getrandom::getrandom(&mut entropy).is_ok() {
+            u64::from_le_bytes([
+                entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6],
+                entropy[7],
+            ])
+        } else {
+            let seed_nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            let local_port = stream
+                .local_addr()
+                .map(|a| u64::from(a.port()))
+                .unwrap_or(0);
+            seed_nanos ^ (local_port.rotate_left(17)) ^ u64::from(endpoint.port)
+        };
 
-        let ws_key_digest = blake3::hash(&mask_seed.to_le_bytes());
-        let ws_key = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            &ws_key_digest.as_bytes()[..16],
-        );
+        let ws_key = if entropy[8..24] != [0_u8; 16] {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &entropy[8..24])
+        } else {
+            let ws_key_digest = blake3::hash(&mask_seed.to_le_bytes());
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &ws_key_digest.as_bytes()[..16],
+            )
+        };
 
         let upgrade_req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -1311,30 +1741,59 @@ impl LoopbackCdpClient {
             WebMcpGateError::CdpTransport(format!("WS handshake write failed: {e}"))
         })?;
 
-        let mut resp_buf = Vec::with_capacity(512);
-        let mut byte = [0u8; 1];
-        while !resp_buf.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).map_err(|e| {
-                WebMcpGateError::CdpTransport(format!("WS handshake read failed: {e}"))
-            })?;
-            resp_buf.push(byte[0]);
-            if resp_buf.len() > 8_192 {
+        let mut raw_buf = Vec::with_capacity(512);
+        let mut chunk = [0_u8; 512];
+        let header_end = loop {
+            if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if raw_buf.len() > MAX_WS_HANDSHAKE_HEADER_BYTES {
                 return Err(WebMcpGateError::CdpTransport(
                     "WS handshake response exceeded 8 KiB".to_string(),
                 ));
             }
+            let rem = remaining_timeout(deadline, "WS handshake read")?;
+            let _ = stream.set_read_timeout(Some(rem));
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(WebMcpGateError::CdpTransport(
+                        "WS handshake read failed: unexpected EOF".to_string(),
+                    ));
+                }
+                Ok(n) => {
+                    raw_buf.extend_from_slice(&chunk[..n]);
+                    if raw_buf.len() > MAX_WS_HANDSHAKE_HEADER_BYTES + MAX_WS_FRAME_BYTES {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "WS handshake + pipelined buffer exceeded safety cap".to_string(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "WS handshake read failed: {e}"
+                    )));
+                }
+            }
+        };
+        if header_end > MAX_WS_HANDSHAKE_HEADER_BYTES {
+            return Err(WebMcpGateError::CdpTransport(
+                "WS handshake response exceeded 8 KiB".to_string(),
+            ));
         }
-        let header_text = String::from_utf8_lossy(&resp_buf);
-        if !header_text.starts_with("HTTP/1.1 101") {
-            return Err(WebMcpGateError::CdpTransport(format!(
-                "CDP WebSocket upgrade rejected: {}",
-                header_text.lines().next().unwrap_or("")
-            )));
-        }
+
+        let expected_accept = compute_sec_websocket_accept(&ws_key);
+        validate_ws_upgrade_handshake(&raw_buf[..header_end - 4], &expected_accept)?;
+
+        let mut preread_buf = VecDeque::with_capacity(raw_buf.len().saturating_sub(header_end));
+        preread_buf.extend(&raw_buf[header_end..]);
+        let _ = stream.set_read_timeout(Some(effective_timeout));
+        let _ = stream.set_write_timeout(Some(effective_timeout));
 
         Ok(Self {
             stream,
-            timeout,
+            preread_buf,
+            timeout: effective_timeout,
             next_id: 1,
             frame_nonce: 0,
             mask_seed,
@@ -1342,7 +1801,14 @@ impl LoopbackCdpClient {
             isolated_world_context_id: None,
             primordial_freeze_installed: false,
             pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
         })
+    }
+
+    /// Total bytes of buffered asynchronous CDP notification payloads currently retained (`RT-35`).
+    #[must_use]
+    pub const fn buffered_event_bytes(&self) -> usize {
+        self.pending_event_bytes
     }
 
     fn next_frame_mask(&mut self) -> [u8; 4] {
@@ -1360,29 +1826,207 @@ impl LoopbackCdpClient {
         mask
     }
 
-    fn push_pending_event(&mut self, event: Value) {
-        if self.pending_events.len() >= MAX_BUFFERED_CDP_EVENTS {
-            let _ = self.pending_events.pop_front();
+    fn push_pending_event_with_size(
+        &mut self,
+        raw_byte_len: usize,
+        event: Value,
+    ) -> Result<(), WebMcpGateError> {
+        let event_bytes = raw_byte_len.max(1);
+        if event_bytes > MAX_BUFFERED_CDP_EVENT_BYTES {
+            return Err(WebMcpGateError::CapacityExceeded {
+                container: "LoopbackCdpClient::pending_event_bytes".to_string(),
+                limit: MAX_BUFFERED_CDP_EVENT_BYTES,
+            });
         }
-        self.pending_events.push_back(event);
+        while self.pending_events.len() >= MAX_BUFFERED_CDP_EVENTS
+            || self.pending_event_bytes.saturating_add(event_bytes) > MAX_BUFFERED_CDP_EVENT_BYTES
+        {
+            let Some((evicted_len, _)) = self.pending_events.pop_front() else {
+                self.pending_event_bytes = 0;
+                break;
+            };
+            self.pending_event_bytes = self.pending_event_bytes.saturating_sub(evicted_len);
+        }
+        self.pending_event_bytes = self.pending_event_bytes.saturating_add(event_bytes);
+        self.pending_events.push_back((event_bytes, event));
+        Ok(())
     }
 
-    fn handle_ping_frame(&mut self, ping_payload: &[u8]) -> Result<(), WebMcpGateError> {
+    fn handle_ping_frame_until(
+        &mut self,
+        ping_payload: &[u8],
+        deadline: Instant,
+    ) -> Result<(), WebMcpGateError> {
         let pong_mask = self.next_frame_mask();
         let pong = encode_client_ws_pong_frame(ping_payload, pong_mask);
-        self.stream
+        let rem = remaining_timeout(deadline, "WS Pong write")?;
+        let _ = self.stream.set_write_timeout(Some(rem));
+        let res = self
+            .stream
             .write_all(&pong)
-            .map_err(|e| WebMcpGateError::CdpTransport(format!("failed writing WS Pong: {e}")))
+            .map_err(|e| WebMcpGateError::CdpTransport(format!("failed writing WS Pong: {e}")));
+        let _ = self.stream.set_write_timeout(Some(self.timeout));
+        res
+    }
+
+    fn read_single_ws_frame_until(
+        &mut self,
+        deadline: Instant,
+        max_payload_bytes: usize,
+    ) -> Result<RawServerWsFrame, WebMcpGateError> {
+        let mut header = [0_u8; 2];
+        read_exact_stream_until(
+            &mut self.stream,
+            &mut self.preread_buf,
+            &mut header,
+            deadline,
+            "failed reading WS header",
+        )?;
+        let (fin, opcode, len_code) = parse_and_validate_ws_frame_header(header)?;
+
+        let payload_len: usize = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0_u8; 2];
+                read_exact_stream_until(
+                    &mut self.stream,
+                    &mut self.preread_buf,
+                    &mut ext,
+                    deadline,
+                    "failed reading 16-bit WS frame length",
+                )?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0_u8; 8];
+                read_exact_stream_until(
+                    &mut self.stream,
+                    &mut self.preread_buf,
+                    &mut ext,
+                    deadline,
+                    "failed reading 64-bit WS frame length",
+                )?;
+                let raw_u64 = u64::from_be_bytes(ext);
+                if (raw_u64 & 0x8000_0000_0000_0000) != 0 {
+                    return Err(WebMcpGateError::CdpTransport(
+                        "RFC 6455 §5.2 violation: 64-bit WebSocket payload length MSB must be 0"
+                            .to_string(),
+                    ));
+                }
+                usize::try_from(raw_u64).map_err(|_| {
+                    WebMcpGateError::CdpTransport("frame length overflows usize".to_string())
+                })?
+            }
+            _ => unreachable!(),
+        };
+
+        if payload_len > max_payload_bytes {
+            return Err(WebMcpGateError::CdpTransport(
+                "CDP WebSocket frame/message exceeds 16 MiB safety cap".to_string(),
+            ));
+        }
+
+        let mut payload = vec![0_u8; payload_len];
+        read_exact_stream_until(
+            &mut self.stream,
+            &mut self.preread_buf,
+            &mut payload,
+            deadline,
+            "failed reading WS frame payload",
+        )?;
+
+        Ok(RawServerWsFrame {
+            fin,
+            opcode,
+            payload,
+        })
+    }
+
+    /// Reads one complete server-to-client WebSocket data message under `deadline`, servicing
+    /// interleaved `0x9` `Ping` control frames (`0xA` `Pong`), failing immediately on `0x8`
+    /// `Close`, and reassembling `FIN == 0` text/binary frames across `0x0` continuation frames up
+    /// to `MAX_WS_FRAME_BYTES` (`16 MiB`, `RT-35`, `RT-46`).
+    fn read_next_ws_message_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(u8, Vec<u8>), WebMcpGateError> {
+        let mut active_fragment: Option<(u8, Vec<u8>)> = None;
+
+        loop {
+            let used_bytes = active_fragment.as_ref().map_or(0, |(_, buf)| buf.len());
+            let remaining_cap = MAX_WS_FRAME_BYTES.checked_sub(used_bytes).ok_or_else(|| {
+                WebMcpGateError::CdpTransport(
+                    "reassembled CDP WebSocket message exceeds 16 MiB safety cap".to_string(),
+                )
+            })?;
+            let frame = self.read_single_ws_frame_until(deadline, remaining_cap)?;
+
+            match frame.opcode {
+                0x8 => {
+                    return Err(WebMcpGateError::CdpTransport(
+                        "CDP WebSocket closed by peer".to_string(),
+                    ));
+                }
+                0x9 => {
+                    self.handle_ping_frame_until(&frame.payload, deadline)?;
+                    continue;
+                }
+                0xA => {
+                    continue;
+                }
+                0x0 => {
+                    let Some((initial_opcode, mut acc)) = active_fragment.take() else {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "RFC 6455 §5.4 violation: unexpected continuation frame (opcode 0x0) without initial frame"
+                                .to_string(),
+                        ));
+                    };
+                    acc.extend_from_slice(&frame.payload);
+                    if frame.fin {
+                        return Ok((initial_opcode, acc));
+                    }
+                    active_fragment = Some((initial_opcode, acc));
+                }
+                0x1 | 0x2 => {
+                    if active_fragment.is_some() {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "RFC 6455 §5.4 violation: new data frame received before fragmented message completed"
+                                .to_string(),
+                        ));
+                    }
+                    if frame.fin {
+                        return Ok((frame.opcode, frame.payload));
+                    }
+                    active_fragment = Some((frame.opcode, frame.payload));
+                }
+                other => {
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "RFC 6455 §5.2 violation: unsupported WebSocket opcode 0x{other:x}"
+                    )));
+                }
+            }
+        }
     }
 
     /// Sends an arbitrary CDP command (`method`, `params`), rotates per-frame client mask bytes,
-    /// responds to `0x9` `Ping` frames with masked `0xA` `Pong` frames, buffers asynchronous CDP
-    /// events, and reports structured CDP errors and `/result/exceptionDetails`.
+    /// responds to `0x9` `Ping` frames with masked `0xA` `Pong` frames, reassembles fragmented
+    /// `FIN == 0` responses, buffers asynchronous CDP events under [`MAX_BUFFERED_CDP_EVENT_BYTES`],
+    /// enforces a hard wall-clock `Instant` deadline (`RT-35`), and reports structured CDP errors.
     pub fn send_cdp_command(
         &mut self,
         method: &str,
         params: Value,
     ) -> Result<Value, WebMcpGateError> {
+        self.send_cdp_command_with_timeout(method, params, self.timeout)
+    }
+
+    fn send_cdp_command_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        command_timeout: Duration,
+    ) -> Result<Value, WebMcpGateError> {
+        let deadline = Instant::now() + command_timeout.max(Duration::from_millis(1));
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let req = json!({
@@ -1394,60 +2038,60 @@ impl LoopbackCdpClient {
             serde_json::to_vec(&req).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         let mask = self.next_frame_mask();
         let frame = encode_client_ws_text_frame(&req_bytes, mask);
-        self.stream
+        let write_rem = remaining_timeout(deadline, &format!("CDP {method} write"))?;
+        let _ = self.stream.set_write_timeout(Some(write_rem));
+        let write_res = self
+            .stream
             .write_all(&frame)
-            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()));
+        let _ = self.stream.set_write_timeout(Some(self.timeout));
+        write_res?;
 
-        loop {
-            let (opcode, payload) = read_server_ws_frame(&mut self.stream)?;
-            match opcode {
-                0x8 => {
-                    return Err(WebMcpGateError::CdpTransport(
-                        "CDP WebSocket closed by peer".to_string(),
-                    ));
-                }
-                0x9 => {
-                    self.handle_ping_frame(&payload)?;
+        let outcome = (|| -> Result<Value, WebMcpGateError> {
+            loop {
+                let (opcode, payload) = self.read_next_ws_message_until(deadline)?;
+                if opcode != 0x1 {
                     continue;
                 }
-                0xA => continue,
-                0x1 => {}
-                _ => continue,
-            }
 
-            let msg: Value = serde_json::from_slice(&payload)
-                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+                let payload_len = payload.len();
+                let msg: Value = serde_json::from_slice(&payload)
+                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
 
-            if msg.get("id").and_then(Value::as_u64) != Some(id) {
-                if msg.get("id").is_none() && msg.get("method").is_some() {
-                    self.push_pending_event(msg);
+                if msg.get("id").and_then(Value::as_u64) != Some(id) {
+                    if msg.get("id").is_none() && msg.get("method").is_some() {
+                        self.push_pending_event_with_size(payload_len, msg)?;
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            if let Some(err) = msg.get("error") {
-                let code = err.get("code").and_then(Value::as_i64);
-                let raw_err_str = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| err.to_string());
-                let safe_err = sanitize_webpage_error_text(&raw_err_str);
-                let formatted = match code {
-                    Some(c) => format!("CDP {method} error (code {c}): {safe_err}"),
-                    None => format!("CDP {method} error: {safe_err}"),
-                };
-                return Err(WebMcpGateError::CdpTransport(formatted));
-            }
-            if let Some(exc) = msg.pointer("/result/exceptionDetails") {
-                let summary = format_cdp_exception_details(exc);
-                return Err(WebMcpGateError::CdpTransport(format!(
-                    "CDP {method} exception: {summary}"
-                )));
-            }
+                if let Some(err) = msg.get("error") {
+                    let code = err.get("code").and_then(Value::as_i64);
+                    let raw_err_str = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err.to_string());
+                    let safe_err = sanitize_webpage_error_text(&raw_err_str);
+                    let formatted = match code {
+                        Some(c) => format!("CDP {method} error (code {c}): {safe_err}"),
+                        None => format!("CDP {method} error: {safe_err}"),
+                    };
+                    return Err(WebMcpGateError::CdpTransport(formatted));
+                }
+                if let Some(exc) = msg.pointer("/result/exceptionDetails") {
+                    let summary = format_cdp_exception_details(exc);
+                    return Err(WebMcpGateError::CdpTransport(format!(
+                        "CDP {method} exception: {summary}"
+                    )));
+                }
 
-            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-        }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+        })();
+
+        let _ = self.stream.set_read_timeout(Some(self.timeout));
+        outcome
     }
 
     /// Returns the active monotonic navigation epoch observed on this CDP session (`SOTA-06`).
@@ -1488,6 +2132,15 @@ impl LoopbackCdpClient {
         expression: &str,
         context_id: Option<u64>,
     ) -> Result<Value, WebMcpGateError> {
+        self.evaluate_async_json_in_context_with_timeout(expression, context_id, self.timeout)
+    }
+
+    fn evaluate_async_json_in_context_with_timeout(
+        &mut self,
+        expression: &str,
+        context_id: Option<u64>,
+        eval_timeout: Duration,
+    ) -> Result<Value, WebMcpGateError> {
         let params = match context_id {
             Some(ctx_id) => json!({
                 "expression": expression,
@@ -1501,7 +2154,7 @@ impl LoopbackCdpClient {
                 "returnByValue": true,
             }),
         };
-        let res = self.send_cdp_command("Runtime.evaluate", params)?;
+        let res = self.send_cdp_command_with_timeout("Runtime.evaluate", params, eval_timeout)?;
         let raw_str = res
             .pointer("/result/value")
             .and_then(Value::as_str)
@@ -1521,33 +2174,71 @@ impl LoopbackCdpClient {
     }
 
     fn drain_incoming_events_briefly(&mut self, window: Duration) -> Result<(), WebMcpGateError> {
-        let _ = self.stream.set_read_timeout(Some(window));
         let deadline = Instant::now() + window;
         let mut outcome = Ok(());
 
-        while Instant::now() < deadline {
-            let mut header = [0u8; 2];
-            match self.stream.read_exact(&mut header) {
-                Ok(()) => {
-                    if let Err(e) = self.finish_reading_prefixed_frame(header) {
-                        outcome = Err(e);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            if self.preread_buf.is_empty() {
+                let rem = deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                let _ = self.stream.set_read_timeout(Some(rem));
+                let mut probe = [0_u8; 1];
+                match self.stream.read(&mut probe) {
+                    Ok(0) => break,
+                    Ok(1) => {
+                        self.preread_buf.push_back(probe[0]);
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(err) => {
+                        outcome = Err(WebMcpGateError::CdpTransport(format!(
+                            "failed reading CDP event stream: {err}"
+                        )));
                         break;
                     }
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::UnexpectedEof
-                    ) =>
-                {
-                    break;
+            }
+
+            let frame_deadline = Instant::now() + self.timeout;
+            match self.read_next_ws_message_until(frame_deadline) {
+                Ok((0x1, payload)) => {
+                    let payload_len = payload.len();
+                    match serde_json::from_slice::<Value>(&payload) {
+                        Ok(msg) => {
+                            if msg.get("id").is_none()
+                                && msg.get("method").is_some()
+                                && let Err(cap_err) =
+                                    self.push_pending_event_with_size(payload_len, msg)
+                            {
+                                outcome = Err(cap_err);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            outcome = Err(WebMcpGateError::InvalidJson(e.to_string()));
+                            break;
+                        }
+                    }
                 }
-                Err(err) => {
-                    outcome = Err(WebMcpGateError::CdpTransport(format!(
-                        "failed reading CDP event stream: {err}"
-                    )));
+                Ok(_) => {}
+                Err(e) => {
+                    outcome = Err(e);
                     break;
                 }
             }
@@ -1555,29 +2246,6 @@ impl LoopbackCdpClient {
 
         let _ = self.stream.set_read_timeout(Some(self.timeout));
         outcome
-    }
-
-    fn finish_reading_prefixed_frame(&mut self, header: [u8; 2]) -> Result<(), WebMcpGateError> {
-        let _ = self.stream.set_read_timeout(Some(self.timeout));
-        let mut chained = std::io::Cursor::new(header).chain(&mut self.stream);
-        let (opcode, payload) = read_server_ws_frame(&mut chained)?;
-        match opcode {
-            0x9 => self.handle_ping_frame(&payload)?,
-            0x8 => {
-                return Err(WebMcpGateError::CdpTransport(
-                    "CDP WebSocket closed by peer".to_string(),
-                ));
-            }
-            0x1 => {
-                let msg: Value = serde_json::from_slice(&payload)
-                    .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
-                if msg.get("id").is_none() && msg.get("method").is_some() {
-                    self.push_pending_event(msg);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Creates an isolated V8 execution world (`grantUniveralAccess: false`) on `frame_id` so
@@ -1747,7 +2415,7 @@ impl LoopbackCdpClient {
     ) -> Result<(String, Vec<ProjectedWebMcpTool>), WebMcpGateError> {
         match self.send_cdp_command("WebMCP.enable", json!({})) {
             Ok(_) => {
-                let has_buffered = self.pending_events.iter().any(|ev| {
+                let has_buffered = self.pending_events.iter().any(|(_, ev)| {
                     ev.get("method").and_then(Value::as_str) == Some("WebMCP.toolsAdded")
                 });
                 let drain_window = if has_buffered {
@@ -1759,16 +2427,19 @@ impl LoopbackCdpClient {
 
                 let mut raw_tool_entries = Vec::new();
                 let mut retained_events = VecDeque::new();
-                while let Some(ev) = self.pending_events.pop_front() {
+                let mut retained_bytes: usize = 0;
+                while let Some((ev_bytes, ev)) = self.pending_events.pop_front() {
                     if ev.get("method").and_then(Value::as_str) == Some("WebMCP.toolsAdded") {
                         if let Some(arr) = ev.pointer("/params/tools").and_then(Value::as_array) {
                             raw_tool_entries.extend(arr.iter().cloned());
                         }
                     } else {
-                        retained_events.push_back(ev);
+                        retained_bytes = retained_bytes.saturating_add(ev_bytes);
+                        retained_events.push_back((ev_bytes, ev));
                     }
                 }
                 self.pending_events = retained_events;
+                self.pending_event_bytes = retained_bytes;
 
                 // RT-08 & RT-14: Always query Page.getFrameTree authoritatively; never trust
                 // inline `origin` claims to skip frame-tree verification.
@@ -1885,12 +2556,13 @@ impl LoopbackCdpClient {
         let deadline = Instant::now() + timeout_dur;
 
         loop {
-            if let Some(pos) = self.pending_events.iter().position(|ev| {
+            if let Some(pos) = self.pending_events.iter().position(|(_, ev)| {
                 ev.get("method").and_then(Value::as_str) == Some("WebMCP.toolResponded")
                     && ev.pointer("/params/invocationId").and_then(Value::as_str)
                         == Some(invocation_id)
-            }) && let Some(ev) = self.pending_events.remove(pos)
+            }) && let Some((ev_bytes, ev)) = self.pending_events.remove(pos)
             {
+                self.pending_event_bytes = self.pending_event_bytes.saturating_sub(ev_bytes);
                 let params = ev.get("params").cloned().unwrap_or(Value::Null);
                 return Self::parse_cdp_tool_responded(&params, origin);
             }
@@ -1906,31 +2578,23 @@ impl LoopbackCdpClient {
                 )));
             }
 
-            let remaining = deadline.saturating_duration_since(now);
-            let _ = self.stream.set_read_timeout(Some(remaining));
-            let frame_res = read_server_ws_frame(&mut self.stream);
+            let frame_res = self.read_next_ws_message_until(deadline);
             let _ = self.stream.set_read_timeout(Some(self.timeout));
 
             match frame_res {
-                Ok((0x9, payload)) => {
-                    self.handle_ping_frame(&payload)?;
-                }
-                Ok((0x8, _)) => {
-                    return Err(WebMcpGateError::CdpTransport(
-                        "CDP WebSocket closed by peer during WebMCP.invokeTool".to_string(),
-                    ));
-                }
                 Ok((0x1, payload)) => {
+                    let payload_len = payload.len();
                     let msg: Value = serde_json::from_slice(&payload)
                         .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
                     if msg.get("id").is_none() && msg.get("method").is_some() {
-                        self.push_pending_event(msg);
+                        self.push_pending_event_with_size(payload_len, msg)?;
                     }
                 }
                 Ok(_) => {}
                 Err(WebMcpGateError::CdpTransport(ref msg))
                     if msg.to_ascii_lowercase().contains("timed out")
                         || msg.to_ascii_lowercase().contains("would block")
+                        || msg.to_ascii_lowercase().contains("wall-clock deadline")
                         || msg.contains("10060") =>
                 {
                     let _ = self.send_cdp_command(
@@ -2149,7 +2813,14 @@ impl LoopbackCdpClient {
             input_object,
             abort_timeout_ms,
         )?;
-        let val = self.evaluate_async_json(&expr)?;
+        let eval_timeout = self.timeout.max(Duration::from_millis(
+            abort_timeout_ms.saturating_add(1_000),
+        ));
+        let val = self.evaluate_async_json_in_context_with_timeout(
+            &expr,
+            self.isolated_world_context_id,
+            eval_timeout,
+        )?;
         if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             if val.get("rugPull").and_then(Value::as_bool) == Some(true) {
                 let actual_digest = val
@@ -2425,10 +3096,21 @@ mod tests {
 
     fn accept_ws_upgrade(stream: &mut TcpStream) -> Result<String, WebMcpGateError> {
         let req = read_http_headers(stream)?;
+        let ws_key = req
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| val.trim().to_string())
+            })
+            .unwrap_or_default();
+        let accept = compute_sec_websocket_accept(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
         stream
-            .write_all(
-                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
-            )
+            .write_all(resp.as_bytes())
             .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
         Ok(req)
     }
@@ -4431,6 +5113,308 @@ mod tests {
                 )));
             }
         }
+
+        handle
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        Ok(())
+    }
+
+    fn encode_unmasked_server_fragment(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut frame = Vec::with_capacity(len + 10);
+        let fin_bit = if fin { 0x80 } else { 0x00 };
+        frame.push(fin_bit | (opcode & 0x0f));
+        if len <= 125 {
+            frame.push(len as u8);
+        } else if len <= 65_535 {
+            frame.push(126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn rt46_sha1_rfc6455_vectors_and_connect_rejects_bad_sec_websocket_accept_and_missing_headers()
+    -> Result<(), WebMcpGateError> {
+        // RFC 6455 §1.3 normative Sec-WebSocket-Accept vector + multi-block RFC 3174 SHA-1 vector.
+        assert_eq!(
+            compute_sec_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        assert_eq!(
+            hex::encode(sha1_digest(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            for mode in 0..4 {
+                let (mut sock, _) = listener
+                    .accept()
+                    .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+                let req = read_http_headers(&mut sock)?;
+                let ws_key = req
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| val.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let valid_accept = compute_sec_websocket_accept(&ws_key);
+                let resp = match mode {
+                    // 0: Bogus `"Sec-WebSocket-Accept: mock"`
+                    0 => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n".to_string(),
+                    // 1: Missing `Upgrade: websocket`
+                    1 => format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {valid_accept}\r\n\r\n"),
+                    // 2: Missing `Connection: Upgrade`
+                    2 => format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {valid_accept}\r\n\r\n"),
+                    // 3: Unrequested `Sec-WebSocket-Extensions`
+                    _ => format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: {valid_accept}\r\n\r\n"),
+                };
+                sock.write_all(resp.as_bytes())
+                    .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            }
+            Ok(())
+        });
+
+        let policy = WebMcpGatePolicy {
+            cdp_endpoint_url: format!("ws://127.0.0.1:{port}/devtools/page/tab-rt46"),
+            ..WebMcpGatePolicy::default()
+        };
+        let ep = policy.validate_cdp_endpoint()?;
+        for _ in 0..4 {
+            assert!(matches!(
+                LoopbackCdpClient::connect(&ep, Duration::from_secs(2)),
+                Err(WebMcpGateError::CdpTransport(_))
+            ));
+        }
+
+        handle
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        Ok(())
+    }
+
+    #[test]
+    fn rt46_reassembles_multiframe_continuations_services_interleaved_ping_and_rejects_rsv_or_masked()
+    -> Result<(), WebMcpGateError> {
+        // 1. Direct frame validator checks: RSV != 0, server-masked, orphan 0x0, fragmented Ping, and interleaved data frame.
+        for bad_wire in [
+            vec![0xC1, 0x02, b'{', b'}'],                     // RSV1 != 0
+            encode_client_ws_text_frame(b"{}", [1, 2, 3, 4]), // server-masked frame
+            vec![0x80, 0x02, b'{', b'}'],                     // orphan continuation (0x0)
+            vec![0x09, 0x02, b'h', b'i'],                     // fragmented Ping control frame
+            vec![0x01, 0x01, b'{', 0x81, 0x01, b'}'],         // new 0x1 before FIN=1
+        ] {
+            let mut cur = std::io::Cursor::new(bad_wire);
+            assert!(read_server_ws_frame(&mut cur).is_err());
+        }
+
+        // 2. Live socket reassembly across 3 fragments (`FIN=0,0x1` -> `Ping 0x9` -> `FIN=0,0x0` -> `FIN=1,0x0`)
+        //    plus post-`\r\n\r\n` pipelined notification preservation!
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            let (mut sock, _) = listener
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let req = read_http_headers(&mut sock)?;
+            let ws_key = req
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| val.trim().to_string())
+                })
+                .unwrap_or_default();
+            let accept = compute_sec_websocket_accept(&ws_key);
+            let pipelined_event = encode_unmasked_server_frame(
+                0x1,
+                br#"{"method":"Runtime.consoleAPICalled","params":{}}"#,
+            );
+            let mut upgrade_plus_pipelined = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .into_bytes();
+            upgrade_plus_pipelined.extend_from_slice(&pipelined_event);
+            sock.write_all(&upgrade_plus_pipelined)
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+
+            let (_op, _mask, cmd_bytes) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            let cmd: Value = serde_json::from_slice(&cmd_bytes)
+                .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+            let id = cmd.get("id").and_then(Value::as_u64).unwrap_or(1);
+
+            let large_str = "SOTA-FRAGMENT-OK-".repeat(300);
+            let full_json = json!({
+                "id": id,
+                "result": { "assembled": large_str }
+            })
+            .to_string();
+            let bytes = full_json.as_bytes();
+            let split1 = bytes.len() / 3;
+            let split2 = (bytes.len() * 2) / 3;
+
+            // Fragment 1: FIN=0, opcode=0x1 (Text)
+            sock.write_all(&encode_unmasked_server_fragment(
+                false,
+                0x1,
+                &bytes[..split1],
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            // Interleaved Ping (FIN=1, opcode=0x9) mid-fragmentation!
+            sock.write_all(&encode_unmasked_server_fragment(
+                true,
+                0x9,
+                b"mid-frag-ping",
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let (pong_op, _pong_mask, pong_body) = read_raw_client_ws_frame_with_mask(&mut sock)?;
+            assert_eq!(pong_op, 0xA);
+            assert_eq!(pong_body, b"mid-frag-ping");
+
+            // Fragment 2: FIN=0, opcode=0x0 (Continuation)
+            sock.write_all(&encode_unmasked_server_fragment(
+                false,
+                0x0,
+                &bytes[split1..split2],
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            // Fragment 3: FIN=1, opcode=0x0 (Final Continuation)
+            sock.write_all(&encode_unmasked_server_fragment(
+                true,
+                0x0,
+                &bytes[split2..],
+            ))
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            Ok(())
+        });
+
+        let policy = WebMcpGatePolicy {
+            cdp_endpoint_url: format!("ws://127.0.0.1:{port}/devtools/page/tab-frag"),
+            ..WebMcpGatePolicy::default()
+        };
+        let ep = policy.validate_cdp_endpoint()?;
+        let mut client = LoopbackCdpClient::connect(&ep, Duration::from_secs(3))?;
+        let res = client.send_cdp_command("Browser.getVersion", json!({}))?;
+        assert_eq!(
+            res.get("assembled").and_then(Value::as_str),
+            Some("SOTA-FRAGMENT-OK-".repeat(300).as_str())
+        );
+        assert!(client.buffered_event_bytes() > 0);
+
+        handle
+            .join()
+            .map_err(|_| WebMcpGateError::CdpTransport("mock thread panicked".to_string()))??;
+        Ok(())
+    }
+
+    #[test]
+    fn rt33_rt35_from_origins_filtering_8mib_event_cap_and_drain_window_deadline_restoration()
+    -> Result<(), WebMcpGateError> {
+        let policy = WebMcpGatePolicy {
+            cdp_endpoint_url: "ws://127.0.0.1:9222/devtools/browser".to_string(),
+            allow_cross_origin_iframes: true,
+            allow_loopback_http_testing: true,
+            allowed_https_domains: BTreeSet::from([
+                "HTTPS://SHOP.EXAMPLE.COM:443".to_string(),
+                "http://evil.example.com".to_string(),
+                "127.0.0.1:8080".to_string(),
+                "127.0.0.1:9222".to_string(),
+                "shop.example.com/illegal-path".to_string(),
+                "127.0.0.1:19443".to_string(),
+            ]),
+            ..WebMcpGatePolicy::default()
+        };
+        let from_origins = policy_allowed_from_origins(&policy);
+        assert_eq!(
+            from_origins,
+            vec![
+                "http://127.0.0.1:19443".to_string(),
+                "https://127.0.0.1:19443".to_string(),
+                "https://shop.example.com".to_string(),
+            ]
+        );
+
+        // Verify 8 MiB buffered CDP event cap and drain_incoming_events_briefly remaining-window restoration.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?
+            .port();
+
+        let handle = thread::spawn(move || -> Result<(), WebMcpGateError> {
+            let (mut sock, _) = listener
+                .accept()
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            let _ = accept_ws_upgrade(&mut sock)?;
+            // Emit 1 immediate event, then keep socket open idle for 400ms to prove drain_incoming_events_briefly
+            // restores its short 50ms remaining window instead of blocking for client.timeout (3s)!
+            let ev = encode_unmasked_server_frame(
+                0x1,
+                br#"{"method":"Network.requestWillBeSent","params":{}}"#,
+            );
+            sock.write_all(&ev)
+                .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
+            thread::sleep(Duration::from_millis(250));
+            Ok(())
+        });
+
+        let ep_policy = WebMcpGatePolicy {
+            cdp_endpoint_url: format!("ws://127.0.0.1:{port}/devtools/page/tab-drain"),
+            ..WebMcpGatePolicy::default()
+        };
+        let ep = ep_policy.validate_cdp_endpoint()?;
+        let mut client = LoopbackCdpClient::connect(&ep, Duration::from_secs(3))?;
+
+        let started = Instant::now();
+        client.drain_incoming_events_briefly(Duration::from_millis(50))?;
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "drain_incoming_events_briefly must restore remaining short window instead of waiting 3s"
+        );
+
+        // Pushing multiple 3 MiB synthetic events evicts older entries so buffered_event_bytes <= 8 MiB,
+        // and a single > 8 MiB event fails closed with CapacityExceeded!
+        for idx in 0..4 {
+            client.push_pending_event_with_size(
+                3 * 1024 * 1024,
+                json!({ "method": "Log.entryAdded", "seq": idx }),
+            )?;
+            assert!(client.buffered_event_bytes() <= MAX_BUFFERED_CDP_EVENT_BYTES);
+        }
+        assert!(matches!(
+            client.push_pending_event_with_size(
+                MAX_BUFFERED_CDP_EVENT_BYTES + 1,
+                json!({ "method": "Log.huge" }),
+            ),
+            Err(WebMcpGateError::CapacityExceeded {
+                limit: MAX_BUFFERED_CDP_EVENT_BYTES,
+                ..
+            })
+        ));
 
         handle
             .join()

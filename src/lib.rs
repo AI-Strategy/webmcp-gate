@@ -118,13 +118,14 @@ pub fn sanitize_discovered_tools(
 ) -> Result<(Vec<ProjectedWebMcpTool>, WebMcpAuditReceipt), WebMcpGateError> {
     policy.validate_caller(caller_id)?;
     policy.validate_cdp_endpoint()?;
-    policy.validate_origin(origin)?;
+    let canon_origin = policy.validate_origin(origin)?;
 
     let mut sanitized = Vec::with_capacity(raw_tools.len());
-    for tool in raw_tools {
+    for mut tool in raw_tools {
         if !policy.should_admit_discovered_tool(&tool) {
             continue;
         }
+        tool.origin = policy.validate_origin(&tool.origin)?;
         validate_projected_tool(&tool, policy)?;
         let pinned = if tool.schema_jcs_blake3.is_empty() {
             tool.with_computed_schema_digest()?
@@ -149,7 +150,7 @@ pub fn sanitize_discovered_tools(
     let receipt = WebMcpAuditReceipt::seal(
         "discover_tools",
         caller_id,
-        origin,
+        &canon_origin,
         None,
         policy.read_only_only_mvp,
         true,
@@ -330,6 +331,110 @@ pub fn invoke_pinned_readonly_cdp_tool(
     Ok((sanitized, receipt))
 }
 
+/// Builds a spec-compliant MCP `2025-11-25` `elicitation/create` server-to-client JSON-RPC 2.0
+/// request payload bridging a consequential browser WebMCP or A2A Human-in-the-Loop (`HITL`)
+/// confirmation prompt to the MCP host UI (`SOTA-07`).
+///
+/// Enforces strict JSON-RPC request ID typing (non-empty string or integer), RFC 6454 origin
+/// canonicalization via [`WebMcpGatePolicy::validate_origin`] (`RT-33`), 64-hex lowercase action
+/// digest pinning ([`crate::types::CanonicalHex64`]), length bounds, and zero invisible/Bidi or
+/// control characters in `tool_name` and `reason`.
+pub fn build_mcp_elicitation_create_hitl_request(
+    request_id: serde_json::Value,
+    origin: &str,
+    tool_name: &str,
+    action_digest_blake3: &str,
+    nav_epoch: u64,
+    reason: &str,
+    policy: &WebMcpGatePolicy,
+) -> Result<serde_json::Value, WebMcpGateError> {
+    let valid_id = match &request_id {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    };
+    if !valid_id {
+        return Err(WebMcpGateError::InvalidJson(
+            "MCP elicitation/create 'id' must be a non-empty string or integer".to_string(),
+        ));
+    }
+
+    let canonical_origin = policy.validate_origin(origin)?;
+
+    if tool_name.is_empty()
+        || tool_name != tool_name.trim()
+        || tool_name.chars().count() > policy.max_tool_name_chars
+        || crate::unicode_guard::has_invisible_bidi_or_control(tool_name)
+        || tool_name
+            .chars()
+            .any(crate::unicode_guard::is_any_control_char)
+    {
+        return Err(WebMcpGateError::InvalidJson(
+            "MCP elicitation/create 'tool_name' must be canonical single-line printable text within max_tool_name_chars"
+                .to_string(),
+        ));
+    }
+
+    let digest = crate::types::CanonicalHex64::parse(action_digest_blake3)?;
+
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty()
+        || trimmed_reason.chars().count() > 500
+        || crate::unicode_guard::has_invisible_bidi_or_control(trimmed_reason)
+        || trimmed_reason
+            .chars()
+            .any(crate::unicode_guard::is_any_control_char)
+    {
+        return Err(WebMcpGateError::InvalidJson(
+            "MCP elicitation/create 'reason' must be non-empty single-line printable text (<= 500 chars)"
+                .to_string(),
+        ));
+    }
+
+    Ok(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": format!(
+                "Human-in-the-Loop (HITL) approval required for WebMCP tool '{tool_name}' on '{canonical_origin}': {trimmed_reason}"
+            ),
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "approved": {
+                        "type": "boolean",
+                        "title": "Approve Consequential Action",
+                        "description": "Confirm explicit human approval for this browser WebMCP / A2A action."
+                    },
+                    "approver_id": {
+                        "type": "string",
+                        "title": "Approver Principal ID",
+                        "description": "Canonical human approver identifier bound into the HITL ticket."
+                    },
+                    "expected_action_digest_blake3": {
+                        "type": "string",
+                        "title": "Pinned Action Digest (BLAKE3)",
+                        "description": "64-hex RFC 8785 JCS BLAKE3 digest of the pinned tool or checkout context.",
+                        "default": digest.as_str()
+                    }
+                },
+                "required": ["approved", "approver_id", "expected_action_digest_blake3"]
+            },
+            "_meta": {
+                "webmcpGate": {
+                    "protocolVersion": "2025-11-25",
+                    "origin": canonical_origin,
+                    "toolName": tool_name,
+                    "actionDigestBlake3": digest.as_str(),
+                    "navEpoch": nav_epoch
+                }
+            }
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -475,8 +580,16 @@ mod tests {
         assert!(!js.contains("navigator.modelContext"));
 
         let payload = br#"{"id":1,"method":"Runtime.evaluate"}"#;
-        let encoded = encode_client_ws_text_frame(payload, [0x11, 0x22, 0x33, 0x44]);
-        let mut cursor = Cursor::new(encoded);
+        let encoded_client = encode_client_ws_text_frame(payload, [0x11, 0x22, 0x33, 0x44]);
+        // RT-46 / RFC 6455 §5.1: server-to-client reader MUST reject masked frames.
+        let mut masked_cursor = Cursor::new(encoded_client);
+        assert!(read_server_ws_frame(&mut masked_cursor).is_err());
+
+        let mut unmasked_server_frame = Vec::with_capacity(payload.len() + 2);
+        unmasked_server_frame.push(0x81);
+        unmasked_server_frame.push(u8::try_from(payload.len()).unwrap_or(0));
+        unmasked_server_frame.extend_from_slice(payload);
+        let mut cursor = Cursor::new(unmasked_server_frame);
         let (opcode, decoded) = read_server_ws_frame(&mut cursor)?;
         assert_eq!(opcode, 0x1);
         assert_eq!(decoded, payload);
@@ -548,5 +661,79 @@ mod tests {
             r_shift_left.receipt_blake3_hex,
             r_shift_right.receipt_blake3_hex
         );
+    }
+
+    #[test]
+    fn sota07_elicitation_create_hitl_builder_canonicalizes_origin_and_rejects_malformed_inputs()
+    -> Result<(), WebMcpGateError> {
+        let policy = sample_policy();
+        let digest = "a".repeat(64);
+        let payload = build_mcp_elicitation_create_hitl_request(
+            serde_json::json!("elicit-42"),
+            "https://PORTAL.EXAMPLE.COM:443",
+            "complete_checkout",
+            &digest,
+            3,
+            "Requires explicit human sign-off before committing payment.",
+            &policy,
+        )?;
+        assert_eq!(payload["method"], "elicitation/create");
+        assert_eq!(payload["params"]["mode"], "form");
+        assert_eq!(
+            payload["params"]["_meta"]["webmcpGate"]["origin"],
+            "https://portal.example.com"
+        );
+        assert_eq!(payload["params"]["_meta"]["webmcpGate"]["navEpoch"], 3);
+
+        // Null request_id, unallowlisted/path origin, bad digest, or Bidi in reason MUST fail closed.
+        assert!(
+            build_mcp_elicitation_create_hitl_request(
+                serde_json::Value::Null,
+                "https://portal.example.com",
+                "complete_checkout",
+                &digest,
+                0,
+                "ok",
+                &policy,
+            )
+            .is_err()
+        );
+        assert!(
+            build_mcp_elicitation_create_hitl_request(
+                serde_json::json!(1),
+                "https://portal.example.com/checkout",
+                "complete_checkout",
+                &digest,
+                0,
+                "ok",
+                &policy,
+            )
+            .is_err()
+        );
+        assert!(
+            build_mcp_elicitation_create_hitl_request(
+                serde_json::json!(1),
+                "https://portal.example.com",
+                "complete_checkout",
+                "not-64-hex",
+                0,
+                "ok",
+                &policy,
+            )
+            .is_err()
+        );
+        assert!(
+            build_mcp_elicitation_create_hitl_request(
+                serde_json::json!(1),
+                "https://portal.example.com",
+                "complete_checkout",
+                &digest,
+                0,
+                "trojan \u{202E} prompt",
+                &policy,
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }
