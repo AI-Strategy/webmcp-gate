@@ -49,6 +49,12 @@ jobs:
       - name: Run Clippy across workspace & all targets (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy across minimal feature matrix (-D warnings)
+        run: |
+          cargo clippy --no-default-features -p webmcp-gate --all-targets -- -D warnings
+          cargo clippy --no-default-features -p webmcp-gate --features "core-verify,negotiation" --all-targets -- -D warnings
+          cargo clippy --no-default-features -p webmcp-gate --features "core-verify,producer" --all-targets -- -D warnings
+
       - name: Run Rust unit, integration, E2E & security regression tests across workspace
         run: cargo test --workspace --all-targets
 

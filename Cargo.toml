@@ -116,6 +116,22 @@ required-features = ["full"]
 name = "parser_proptest_fuzz"
 required-features = ["full"]
 
+[[test]]
+name = "audit_security_regressions"
+required-features = ["http-server"]
+
+[[test]]
+name = "gemini_decision_classifier_stress"
+required-features = ["gemini-decision-core"]
+
+[[test]]
+name = "owasp_genai_hardening"
+required-features = ["gemini-decision-core"]
+
+[[bench]]
+name = "hotpath_microbench"
+harness = false
+
 [dependencies]
 base64 = "0.22"
 blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
@@ -148,3 +164,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
