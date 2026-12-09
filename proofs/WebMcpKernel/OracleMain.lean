@@ -32,7 +32,7 @@ namespace WebMcpKernel.OracleMain
 open WebMcpKernel.Types
 
 /-- Synchronized with `Cargo.toml` `CARGO_PKG_VERSION` (`RT2-38`, `RT2-53`). -/
-def ORACLE_VERSION : String := "0.5.1"
+def ORACLE_VERSION : String := "0.6.0"
 
 /-!
 ## 1. Pure Total `Init`-Only Strict I-JSON AST, Parser & Serializer (`RT2-38`)

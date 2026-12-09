@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.0] — 2026-12-08
+
+### Security & Added
+- **Round-2 Red-Team Hardening Closure (`53/53` `RT2-01`–`RT2-53`, `0` Waivers):** Closed all 15 P0, 26 P1, 11 P2, and 1 P3 findings across every runtime surface, edge verifier, financial settlement rail, formal oracle, and CI pipeline (`tests/security_regression_round2_v060.rs`, `docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`).
+- **Unified Cross-Transport Mediation & 17th MCP Tool (`webmcp_emergency_halt`):** Wired a single `OwaspSecurityMonitor` (`AdmittedOwaspGuard`) across stdio MCP, HTTP `POST /mcp`, and HTTP `/a2a*`, backed by Ed25519-signed `SignedOperatorEmergencyCommand` operator kill-switch control, bounded HTTP worker pool (Slowloris defense), RFC 9112 smuggling rejection, and `CanonicalRoutePath` normalization in `webmcp-gate-middleware`.
+- **2024–2026 Autonomous Financial Fraud Defenses & Batch 7 `FinancialFraudTriage`:** Added 3-tier non-evicting rolling HNP structuring budgets, `CreditExposureLedger` Net-60 bust-out caps, `ServerSealedX402Challenge` + `AdmittedX402Settlement` BEC payout pinning, `SettledCheckoutRegistry` cross-rail mutual exclusion, explicit `[min, max]` Tax Corridor + recurring HITL guards, Tarjan SCC + hop-decayed Dinic max-flow wash-ring detection, and opt-in `gemini-decision-1` Batch 7 `financial-fraud` triage.
+- **282-Theorem (269 Exported) Lean 4 Kernel, Zero-Glue `OracleMain` & 15 Kani Harnesses:** Expanded `proofs/` with 8 Round-2 theorems, zero-glue `Init`-only `OracleMain` (`webmcp-spec-oracle v0.6.0`), `.olean` `Lean.Environment` axiom auditor (`5,277` audited constants in `scripts/verify_zero_axioms.py`), `16,501+` 13-domain Rust-vs-Lean differential vectors, and 15 `#[cfg(kani)]` CBMC harnesses.
+- **Live Fraud Flood Stress Harness & Environment Template:** Added `tests/malicious_fraud_endpoint_flood_stress.rs`, `docs/MALICIOUS_FRAUD_FLOOD_STRESS_REPORT.md`, and `config/webmcp-gate.env.example` (with `.env` ignore rules in `.gitignore`).
+
+---
+
 ## [0.5.1] — 2026-12-08
 
 ### Security & Fixes

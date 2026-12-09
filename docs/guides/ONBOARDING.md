@@ -179,6 +179,8 @@ Exposed routes:
 
 ### Essential Environment Variables
 
+> **Copy-Paste Template:** See [`config/webmcp-gate.env.example`](../../config/webmcp-gate.env.example) for a complete, commented reference of every supported variable. Because `webmcp-gate` intentionally has no `dotenv` dependency, `.env` files are **not** auto-loaded — source them in your shell, pass `--env-file` to Docker/systemd, or copy values into [`plugin/mcp_config.json`](../../plugin/mcp_config.json).
+
 | Category | Variables | Default | Notes |
 | :--- | :--- | :--- | :--- |
 | **Browser & Origin Safety** | `WEBMCP_GATE_CDP_URL`, `WEBMCP_GATE_ALLOWED_DOMAINS`, `WEBMCP_GATE_ALLOW_LOOPBACK_HTTP_TESTING` | `ws://127.0.0.1:9222/devtools/browser`, empty, `false` | Fail-closed; HTTPS origins required unless loopback testing is explicitly enabled. |

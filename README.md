@@ -1,4 +1,4 @@
-# `webmcp-gate` (`v0.5.1`) — Zero-Trust W3C WebMCP Bridge, Verified Security Kernel, Loopback A2A/MCP Server, Progressive MCP Skills, AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
+# `webmcp-gate` (`v0.6.0`) — Zero-Trust W3C WebMCP Bridge, Verified Security Kernel, Loopback A2A/MCP Server, Progressive MCP Skills, AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
 
 [![Formal Assurance](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml)
 [![Cross-Platform CI](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml)
@@ -9,14 +9,49 @@
 
 > **New to `webmcp-gate`?** Start with the **[New User Onboarding Guide](./docs/guides/ONBOARDING.md)** and **[Prerequisites & Required Libraries](./docs/guides/PREREQUISITES_AND_LIBRARIES.md)**. Core CLI, MCP, HTTP `serve`, evals, and simulations run **100% locally with zero API keys**.
 
-### Key Engineering Highlights (`v0.5.1`)
+### Key Engineering Highlights (`v0.6.0`)
 
-- **Two-Stage Complete-Mediation Reference Monitor (`SOTA-01`):** Every side-effecting transition (live CDP execution, output spotlighting, A2A task completion, AP2 settlement sealing, stateful negotiation signing, split-key bilateral deal compilation, and reputation ledger mutation) requires an unforgeable compile-time capability witness (`verified_kernel::capabilities::*`) minted solely inside [`src/verified_kernel.rs`](./src/verified_kernel.rs).
+- **Two-Stage Complete-Mediation Reference Monitor (`SOTA-01`):** Every side-effecting transition (live CDP execution, output spotlighting, A2A task completion, AP2 settlement sealing, stateful negotiation signing, split-key bilateral deal compilation, and reputation ledger mutation) requires an unforgeable compile-time capability witness (`verified_kernel::capabilities::*`) minted solely inside [`src/verified_kernel/`](./src/verified_kernel/).
 - **Zero Unsafe / Zero Panic Discipline:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, zero production `unreachable!()`, unified 48-variant `WebMcpGateError` (`http_status_code`, `jsonrpc_error_code`, `error_code_slug`), `Zeroizing` secret seed custody, and 100% checked integer arithmetic (zero floats) across financial, governance, and reputation paths.
 - **Lean Zero-Bloat Pure-Rust Workspace (3 Crates, 22 Core Modules):** Synchronous `std::net::TcpStream` / `TcpListener` loopback CDP & HTTP/A2A/SSE/MCP server with only **12 direct pure-Rust crates** (`base64`, `blake3`, `ed25519-dalek`, `getrandom`, `hex`, `serde`, `serde_json`, `sha2`, `thiserror`, `unicode-normalization`, `unicode-security`, `zeroize`) — zero `tokio`, zero `rustls`/OpenSSL in default builds, zero C/ASM build scripts, zero `serde_yaml`. Companion crates: [`webmcp-gate-middleware`](./crates/webmcp-gate-middleware/README.md) (framework-agnostic Seller HTTP middleware) and [`webmcp-gate-wasm`](./crates/webmcp-gate-wasm/README.md) (`wasm32-wasip1` & `wasm32-unknown-unknown` zero-I/O edge verifier).
 - **4-Version MCP Backward Compatibility & 17 Hardened Tools:** Dynamically negotiates wire fields across MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (`elicitation/create` HITL bridge + `SEP-2640` `io.modelcontextprotocol/skills`), sharing one unified `OwaspSecurityMonitor` & caller-gating choke-point across stdio `webmcp-gate mcp`, HTTP `POST /mcp`, and HTTP `/a2a*`, including Ed25519-signed `webmcp_emergency_halt`.
-- **OWASP GenAI 2026 & 7-Batch `gemini-decision-1` One-Way Safety Ratchet:** `19/19` applicable OWASP LLM & ASI 2026 controls (`src/owasp_guard.rs`) plus opt-in `--features gemini-decisions` (`src/gemini_decision/`) System-1 classifier across **7 calibrated batches** (adding Batch 7 `FinancialFraudTriage` / `financial-fraud`) that can only tighten—never relax—deterministic Rust/Lean bounds.
-- **282-Theorem (269 Exported) Lean 4 Kernel + 15,000-Vector Differential Oracle + 15 Kani Harnesses:** [`proofs/`](./proofs/README.md) mechanizes **282 zero-`sorry` (269 exported), zero-axiom Lean 4.20 theorems** (pure `Init` stdlib, zero Mathlib; **5,277** compiled `.olean` constants audited) verified against Rust across **15,000+ `proptest` JSONL vectors across 13 domains** ([`tests/lean_differential_oracle.rs`](./tests/lean_differential_oracle.rs)), **15 `#[cfg(kani)]` CBMC harnesses**, **53/53 Round-2 security regressions (`RT2-01`–`RT2-53`)**, parser fuzzing, and `cargo audit` + `cargo deny` supply-chain gates (see [`docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md), [`docs/testing/TEST_LOG_v5.0.md`](./docs/testing/TEST_LOG_v5.0.md), and [`docs/release_notes/v0.5.1.md`](./docs/release_notes/v0.5.1.md)).
+- **Beyond OWASP — Defense-in-Depth & Red-Team Proven Security:** OWASP GenAI 2026 (`19/19` applicable LLM & ASI controls in [`src/owasp_guard.rs`](./src/owasp_guard.rs)) is treated strictly as a **baseline starting point, not the goal**. `webmcp-gate` stacks **102/102** closed red-team findings (Round 1 `49/49` + Round 2 `53/53`, `0` waivers), 6 real-world 2024–2026 financial fraud defenses, an opt-in **7-batch** `gemini-decision-1` (`src/gemini_decision/`, including Batch 7 `financial-fraud`) one-way safety ratchet, and formal proofs over every critical invariant.
+- **282-Theorem (269 Exported) Lean 4 Kernel + 16,501-Vector Differential Oracle + 15 Kani Harnesses:** [`proofs/`](./proofs/README.md) mechanizes **282 zero-`sorry` (269 exported), zero-axiom Lean 4.20 theorems** (pure `Init` stdlib, zero Mathlib; **5,277** compiled `.olean` constants audited) verified against Rust across **16,501+ `proptest` JSONL vectors across 13 domains** ([`tests/lean_differential_oracle.rs`](./tests/lean_differential_oracle.rs)), **15 `#[cfg(kani)]` CBMC harnesses**, **53/53 Round-2 security regressions (`RT2-01`–`RT2-53`)**, **550+ workspace tests**, live endpoint-flood & financial-fraud stress harnesses ([`tests/malicious_fraud_endpoint_flood_stress.rs`](./tests/malicious_fraud_endpoint_flood_stress.rs)), parser fuzzing, and `cargo audit` + `cargo deny` supply-chain gates (see [`docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md), [`docs/testing/TEST_LOG_ROUND2_HARDENING.md`](./docs/testing/TEST_LOG_ROUND2_HARDENING.md), and [`docs/release_notes/v0.6.0.md`](./docs/release_notes/v0.6.0.md)).
+
+---
+
+## Security Philosophy & Red-Team Hardening (Beyond OWASP)
+
+> **OWASP Is the Starting Point, Not the Finish Line.**
+> Meeting the OWASP Top 10 for LLM & Agentic Applications (`LLM01`–`LLM10` and `ASI01`–`ASI10`) is table-stakes hygiene — **not** a complete security architecture for autonomous browser and financial agents. Real-world adversaries exploit cross-protocol smuggling, multi-agent spend structuring, Net-60 bust-out credit fraud, BEC stablecoin payout redirection, long-cycle wash-trading rings, Unicode/entity parser differentials, and supply-chain drift that static compliance checklists never catch.
+
+To push far beyond checklist compliance, `webmcp-gate` has undergone **two full-scope adversarial red-team audits** with **`102 / 102` findings closed at their architectural root causes (`0` waivers, `0` deferred)**:
+- **Round 1 (`v0.4.0` — `49 / 49` `RT-01`–`RT-49` + `12 / 12` SOTA Upgrades):** Established the Two-Stage Verified Security Kernel, isolated-world CDP + 8-field JCS+BLAKE3 rug-pull pinning, `O_NOFOLLOW` descriptor-pinned binary launcher, parse-first AST secret scrubbing + 128-bit CSPRNG nonce spotlighting, Behavioral-DP Two-Brain negotiation, and Dinic Max-Flow KYA reputation (`55/55` regressions in [`tests/security_regression_v040.rs`](./tests/security_regression_v040.rs)).
+- **Round 2 (`v0.6.0` — `53 / 53` `RT2-01`–`RT2-53`: `15 P0`, `26 P1`, `11 P2`, `1 P3`):** Hardened every runtime surface, edge verifier, financial settlement rail, formal oracle, and CI pipeline ([`RED_TEAM_AUDIT_ROUND2_v0.5.1.md`](./docs/security/RED_TEAM_AUDIT_ROUND2_v0.5.1.md) → [`POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md), verified by `53/53` regressions in [`tests/security_regression_round2_v060.rs`](./tests/security_regression_round2_v060.rs)):
+
+### Key Round-2 Security Fixes
+
+1. **Unified Cross-Transport Mediation, Kill Switch & HTTP Hardening (`RT2-01`, `RT2-02`, `RT2-04`, `RT2-17`, `RT2-18`):**
+   - Wired a single `OwaspSecurityMonitor` minting mandatory `AdmittedOwaspGuard` witnesses across **stdio MCP**, **HTTP `POST /mcp`**, and **all HTTP `/a2a*` endpoints**, paired with Ed25519-signed operator kill-switch control (`webmcp_emergency_halt`, 17th MCP tool).
+   - Replaced the single-threaded accept loop with a bounded worker pool (Slowloris defense), rejected RFC 9112 smuggling (`obs-fold`, bare `LF`, pre-colon whitespace, duplicate security headers), enforced exact-URI DPoP `htu` + `Sec-Fetch-Site` + `CORP`, and normalized percent-encoded / matrix-parameter routes via `CanonicalRoutePath` in `webmcp-gate-middleware`.
+2. **2024–2026 Autonomous Financial Fraud Defense-in-Depth (`RT2-10`–`RT2-15`, `RT2-28`, `RT2-30`–`RT2-32`, `RT2-49`, `RT2-50`):**
+
+   | Fraud Typology | Deterministic Kernel & Ledger Defense | Formal / AI Triage Layer |
+   | :--- | :--- | :--- |
+   | **Structuring / Smurfing (`RT2-15`)** | Per-tenant non-evicting **3-tier rolling HNP budgets**: `(company, agent, currency)`, `(company, agent)` micro-USD, and `company`-wide micro-USD. | Lean `hnp_three_tier_structuring_non_bypass` + Kani + Batch 7 `financial-fraud` |
+   | **Net-60 B2B Bust-Out (`RT2-14`)** | `CreditExposureLedger` capping open `InvoiceNetTerms` per pair & globally (`min(cap, k * 90d_paid)`), rejecting missing `negotiated_terms`, and forcing WebAuthn HITL at `> 2x` velocity. | Lean `credit_exposure_net_terms_conservation` + Kani + Batch 7 |
+   | **BEC `x402` Redirection & Typosquatting (`RT2-11`, `RT2-50`)** | `ServerSealedX402Challenge` + `AdmittedX402Settlement` bound to server-sealed merchant tariff, allowlisted payout destinations, and CAIP-19 asset contracts; ASCII confusable merchant registration rejection (`acrne-corp`, `paypa1`). | Kani `kani_decide_x402_settlement_parity_and_expiry` + Batch 7 |
+   | **Cross-Rail Double-Invoicing & Replay (`RT2-10`, `RT2-13`, `RT2-28`)** | `SettledCheckoutRegistry` enforcing mutual exclusion across `CardNetworkAp2`, `AchWireB2b`, and `UsdcX402`; hard `<= 24h` AP2 mandate TTL cap; `SpentDealLedger` non-zero wall-clock enforcement. | Lean `cross_rail_checkout_mutual_exclusion` + Kani + Batch 7 |
+   | **Drip-Pricing & Subscription Traps (`RT2-32`)** | Explicit `[min, max]` Tax Corridor, extended CaMeL `ProvenanceRecord` pinning `(unit, tax, discount, total, is_recurring)`, mandatory HITL for `is_recurring`, and `u128` discount math. | Kani `kani_cart_checked_math_conservation_u64` + Batch 7 |
+   | **Long-Cycle Wash Rings & Trust Cloning (`RT2-30`, `RT2-31`, `RT2-49`)** | Unified micro-USD $O(V+E)$ Tarjan SCC + 90-day macro-window screen ($k \ge 7$, diamond split-flows), hop-decayed split-node Dinic max-flow, settlement-time `(company, epoch)` receipt binding, and Ed25519-signed TTL-bounded `FxRateTable`. | Lean `dinic_min_cut_certificate_and_scc_flow_soundness` + Kani + Batch 7 |
+
+3. **Browser CDP, Parser/Sanitizer, Negotiation & WebAuthn Hardening (`RT2-03`, `RT2-07`–`RT2-09`, `RT2-12`, `RT2-19`–`RT2-27`, `RT2-45`–`RT2-48`):**
+   - Poisoned CDP WebSocket streams on mid-frame read timeout, persisted sticky rug-pull tombstones across event floods & `clear_origin`, tracked authoritative `Page.getFrameTree` `loaderId` for `nav_epoch`, eliminated main-world `Runtime.evaluate` fallback, and pinned declarative `<form action>` / `formaction` in the 8-field digest.
+   - Decoded HTML numeric entities and stripped `Mn`/`Me` combining marks before scanning, neutralized CommonMark list-nested EchoLeak beacons, added linear-time PCI-DSS Luhn PAN + HTTP query secret scrubbing, and added post-sanitization Draft 2020-12 `outputSchema` re-verification.
+   - Separated hardware `expected_passkey_vk` from software surface keys (`UP`/`UV=1`, zero trailing bytes, non-evicting `sign_count`), pre-verified `DoaHitlApprovalTicket` + rationale hashes before private BATNA evaluation (closing the stateless 1-bit oracle), enforced explicit non-zero `now_unix` and strict I-JSON float-safe closure across host & `webmcp-gate-wasm`.
+4. **Formal Oracle, Supply-Chain & Live Flood Stress Hardening (`RT2-05`, `RT2-06`, `RT2-16`, `RT2-35`–`RT2-41`, `RT2-51`–`RT2-53`):**
+   - Rewrote `OracleMain.lean` to pure `Init`-only Strict I-JSON with zero shadow glue across **13 JSONL domains**, upgraded `scripts/verify_zero_axioms.py` to audit **5,277 compiled `.olean` `Lean.Environment` constants**, and expanded bit-precise Kani harnesses to **15**.
+   - Pinned the trusted Ed25519 release root public key in `webmcp-gate-launcher.mjs`, committed `Cargo.lock` with `--locked` builds, pinned all GitHub Actions to 40-char commit SHAs, enforced `cargo deny` + `cargo audit`, and validated resilience under live HTTP/MCP/financial-fraud/Sybil floods ([`tests/malicious_fraud_endpoint_flood_stress.rs`](./tests/malicious_fraud_endpoint_flood_stress.rs)).
 
 ---
 
@@ -147,9 +182,9 @@ Run `webmcp-gate serve --bind 127.0.0.1:9440` to start the pure-Rust loopback da
 
 ---
 
-## Core Capabilities (`v0.5.1`)
+## Core Capabilities (`v0.6.0`)
 
-| Capability Domain | What `webmcp-gate v0.5.1` Delivers |
+| Capability Domain | What `webmcp-gate v0.6.0` Delivers |
 | :--- | :--- |
 | **Two-Stage Verified Security Kernel (`SOTA-01`)** | Pure functional [`src/verified_kernel/`](./src/verified_kernel/) minting private-`_seal` capability witnesses paired 1-to-1 with **282 zero-`sorry` (269 exported) Lean 4 theorems**, **5,277 `.olean`-audited constants**, **15,000+ `proptest` DRT JSONL vectors across 13 domains**, **15 Kani CBMC harnesses**, and optional live `LeanSpecSidecar` high-value settlement co-signing (`>= $10,000.00`). |
 | **Loopback HTTP/A2A/SSE/MCP Server & Workspace Split (`v0.5.x`)** | Pure `std::net::TcpListener` `webmcp-gate serve` daemon with bounded worker pool, RFC 9112 smuggling & DNS-rebinding guards, unified `OwaspSecurityMonitor`, and unified 48-variant `WebMcpGateError`, plus companion crates `webmcp-gate-middleware` (`CanonicalRoutePath` Seller HTTP adapter) and `webmcp-gate-wasm` (`wasm32-wasip1` / `wasm32-unknown-unknown` edge verifier). |
@@ -180,10 +215,10 @@ cd webmcp-gate
 lake --dir proofs build
 python3 scripts/verify_zero_axioms.py
 
-# 2. Run Rust formatting, Clippy (-D warnings), all 406+ workspace tests + 10,500-vector Lean 4 oracle
+# 2. Run Rust formatting, Clippy (-D warnings), all 550+ workspace tests + 16,501-vector Lean 4 oracle
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+WEBMCP_REQUIRE_LEAN_ORACLE=1 WEBMCP_REQUIRE_DRIFT_CHECK=1 cargo test --workspace --all-targets --locked
 
 # 3. Verify wasm32 edge verifier targets & run the offline 6-stage Two-Brain Negotiator demo
 cargo check -p webmcp-gate-wasm --target wasm32-wasip1
@@ -233,7 +268,7 @@ webmcp-gate serve --bind 127.0.0.1:9440
 webmcp-gate mcp
 ```
 
-### Environment Variables (`v0.5.1`)
+### Environment Variables (`v0.6.0`)
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -256,7 +291,7 @@ webmcp-gate mcp
 
 ## Antigravity Plugin Integration (`plugin/`)
 
-Plug `webmcp-gate v0.5.1` directly into **Google Antigravity** as a global cross-project plugin exposing **2 custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **17 hardened MCP tools**, **3 `SEP-2640` skills**, **always-on `AGENTS.md` zero-trust invariants**, and an **`O_NOFOLLOW` descriptor-pinned Ed25519 + SHA-256 launcher**.
+Plug `webmcp-gate v0.6.0` directly into **Google Antigravity** as a global cross-project plugin exposing **2 custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **17 hardened MCP tools**, **3 `SEP-2640` skills**, **always-on `AGENTS.md` zero-trust invariants**, and an **`O_NOFOLLOW` descriptor-pinned Ed25519 + SHA-256 launcher**.
 
 See the complete macOS, Linux, and Windows PowerShell installation and binary-pinning guide in **[`plugin/README.md`](./plugin/README.md)**.
 
@@ -271,7 +306,7 @@ cp ./target/release/webmcp-gate ~/.gemini/config/plugins/webmcp-gate/bin/webmcp-
 
 ---
 
-## MCP Server Surface (`webmcp-gate mcp` & `POST /mcp` — `v0.5.1`)
+## MCP Server Surface (`webmcp-gate mcp` & `POST /mcp` — `v0.6.0`)
 
 Both `webmcp-gate mcp` (stdio) and `webmcp-gate serve` (`POST /mcp`) share the exact same `McpSessionState`, `4 MiB` JSON-RPC framing cap (`-32600`), universal 17-tool `CanonicalCallerId` / `WEBMCP_GATE_AUTHENTICATED_CALLER` & unified `OwaspSecurityMonitor` validation at the top dispatch choke-point, and full **4-version MCP backward compatibility** (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`).
 
@@ -331,14 +366,14 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 ### Getting Started & Prerequisites (`docs/guides/`)
 - **[`docs/guides/ONBOARDING.md`](./docs/guides/ONBOARDING.md)** — New user onboarding guide: 5-minute first run, CLI/MCP/HTTP modes, live browser WebMCP setup, governance configuration, and troubleshooting.
 - **[`docs/guides/PREREQUISITES_AND_LIBRARIES.md`](./docs/guides/PREREQUISITES_AND_LIBRARIES.md)** — Complete OS, toolchain, Rust crate, Cargo feature-flag, WASM, Lean 4, Kani, and optional library reference.
-- **[`docs/release_notes/v0.5.1.md`](./docs/release_notes/v0.5.1.md)** & **[`docs/release_notes/v0.5.0.md`](./docs/release_notes/v0.5.0.md)** — Latest release highlights, verification summaries, and prebuilt binary notes.
+- **[`docs/release_notes/v0.6.0.md`](./docs/release_notes/v0.6.0.md)**, **[`docs/release_notes/v0.5.1.md`](./docs/release_notes/v0.5.1.md)** & **[`docs/release_notes/v0.5.0.md`](./docs/release_notes/v0.5.0.md)** — Latest release highlights, verification summaries, and prebuilt binary notes.
 
 ### Architecture, Security Audits, Formal Proofs & Verification Ledgers
 - **[`docs/architecture/ARCHITECTURE_v5.0.md`](./docs/architecture/ARCHITECTURE_v5.0.md)** — Current `v0.5.x` ecosystem architecture (`webmcp-gate serve`, `webmcp-gate-middleware`, `webmcp-gate-wasm`, `gemini-decision-1` adapter, unified 48-variant error taxonomy, and `ADR-16`–`ADR-19`).
 - **[`docs/architecture/ARCHITECTURE_v4.0.md`](./docs/architecture/ARCHITECTURE_v4.0.md)** — `v0.4.0` Two-Stage Imperative Cryptographic Shell + Pure Verified Security Kernel architecture and 252-theorem Lean 4 inventory.
-- **[`docs/testing/TEST_LOG_v5.0.md`](./docs/testing/TEST_LOG_v5.0.md)** & **[`docs/testing/TEST_LOG_v4.0.md`](./docs/testing/TEST_LOG_v4.0.md)** — Formal verification ledgers (`406/406` workspace tests across 23 targets, `252/252` `#print axioms`-audited Lean 4 theorems, `10,500+` Rust-vs-Lean differential vectors, and `RT-01`..`RT-49` regression traceability).
-- **[`proofs/README.md`](./proofs/README.md)** — Complete 282-theorem (269 exported) Lean 4 (`leanprover/lean4:v4.20.0`) reference monitor inventory, `5,277` `.olean`-audited constants, `webmcp-spec-oracle --batch-jsonl` 13-domain DRT workflow (`15,000+` vectors), and 15 Kani CBMC bit-precise harnesses.
-- **[`docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md)** & **[`RED_TEAM_AUDIT_ROUND2_v0.5.1.md`](./docs/security/RED_TEAM_AUDIT_ROUND2_v0.5.1.md)** — Round-2 autonomous AI zero-day & 2024–2026 financial fraud audit (`53/53` `RT2-01`–`RT2-53` remediated), 6 financial fraud defenses + Batch 7 `FinancialFraudTriage`, and formal assurance sign-off.
+- **[`docs/testing/TEST_LOG_ROUND2_HARDENING.md`](./docs/testing/TEST_LOG_ROUND2_HARDENING.md)**, **[`TEST_LOG_v5.0.md`](./docs/testing/TEST_LOG_v5.0.md)** & **[`TEST_LOG_v4.0.md`](./docs/testing/TEST_LOG_v4.0.md)** — Formal verification ledgers (`550/550` workspace tests, `53/53` Round-2 security regressions, `16,501` Rust-vs-Lean 13-domain differential vectors, `5,277` `.olean`-audited Lean constants, and `RT-01`..`RT-49` + `RT2-01`..`RT2-53` traceability).
+- **[`proofs/README.md`](./proofs/README.md)** — Complete 282-theorem (269 exported) Lean 4 (`leanprover/lean4:v4.20.0`) reference monitor inventory, `5,277` `.olean`-audited constants, `webmcp-spec-oracle --batch-jsonl` 13-domain DRT workflow (`16,501+` vectors), and 15 Kani CBMC bit-precise harnesses.
+- **[`docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md)** & **[`RED_TEAM_AUDIT_ROUND2_v0.5.1.md`](./docs/security/RED_TEAM_AUDIT_ROUND2_v0.5.1.md)** — Round-2 autonomous AI zero-day & 2024–2026 financial fraud audit (`53/53` `RT2-01`–`RT2-53` remediated), 6 financial fraud defenses + Batch 7 `FinancialFraudTriage`, and formal assurance sign-off (plus live flood stress suite [`tests/malicious_fraud_endpoint_flood_stress.rs`](./tests/malicious_fraud_endpoint_flood_stress.rs)).
 - **[`docs/security/ERROR_HANDLING_AUDIT_v0.5.0.md`](./docs/security/ERROR_HANDLING_AUDIT_v0.5.0.md)** — Project-wide `v0.5.0` error-handling, zero-panic, and 48-variant `WebMcpGateError` remediation audit (`EH-01`–`EH-12`).
 - **[`docs/security/OWASP_GENAI_COVERAGE_AND_PLAN_v0.5.0.md`](./docs/security/OWASP_GENAI_COVERAGE_AND_PLAN_v0.5.0.md)** & **[`docs/forms/OWASP_SECURITY_SETTINGS_FORM.md`](./docs/forms/OWASP_SECURITY_SETTINGS_FORM.md)** — OWASP GenAI 2026 (`LLM01`–`LLM10` & `ASI01`–`ASI10`) full coverage matrix (`19/19` applicable controls STRONG) and user-editable default settings page (`src/owasp_guard.rs`).
 - **[`docs/security/POST_REMEDIATION_AUDIT_v0.4.0.md`](./docs/security/POST_REMEDIATION_AUDIT_v0.4.0.md)**, **[`REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md`](./docs/security/REMEDIATION_AND_SOTA_HARDENING_PLAN_v0.4.0.md)** & **[`RED_TEAM_AUDIT_v0.3.0.md`](./docs/security/RED_TEAM_AUDIT_v0.3.0.md)** — Independent 5-axis security audit, 49-finding remediation blueprint, and 12 SOTA upgrades (`SOTA-01`–`SOTA-12`).

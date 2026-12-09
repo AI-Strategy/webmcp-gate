@@ -1,6 +1,6 @@
 [package]
 name = "webmcp-gate"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Crispin Courtenay", "Gemini"]
@@ -142,6 +142,10 @@ required-features = ["gemini-decision-core"]
 
 [[test]]
 name = "repo_drift_check"
+required-features = ["full"]
+
+[[test]]
+name = "malicious_fraud_endpoint_flood_stress"
 required-features = ["full"]
 
 [[bench]]

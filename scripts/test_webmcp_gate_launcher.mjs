@@ -50,7 +50,7 @@ function makeTempDir(prefix = "webmcp-launcher-test-") {
 function makeSignedManifest(targetEntries, keyPair) {
   const manifest = {
     schemaVersion: "webmcp-gate.binary-manifest.v1",
-    packageVersion: "0.5.1",
+    packageVersion: "0.6.0",
     hashAlgorithm: "sha256",
     signatureAlgorithm: "ed25519",
     releasePublicKeyPem: keyPair.publicKey
@@ -165,7 +165,7 @@ test("loadAndVerifyReleaseManifest rejects malformed JSON, schemas, keys, signat
 
     const baseManifest = {
       schemaVersion: "webmcp-gate.binary-manifest.v1",
-      packageVersion: "0.5.1",
+      packageVersion: "0.6.0",
       hashAlgorithm: "sha256",
       signatureAlgorithm: "ed25519",
       releasePublicKeyPem: "",

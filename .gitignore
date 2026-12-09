@@ -2,6 +2,10 @@
 /target_lanes
 /.sccache
 *.log
+.env
+.env.*
+!.env.example
+!*.env.example
 proofs/.lake/
 proofs/build/
 proofs/lake-manifest.json

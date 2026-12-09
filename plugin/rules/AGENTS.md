@@ -1,4 +1,4 @@
-# WebMCP Gate `v0.5.1` Core Safety, Verified Security Kernel, Negotiation & A2A Commerce Invariants
+# WebMCP Gate `v0.6.0` Core Safety, Verified Security Kernel, Negotiation & A2A Commerce Invariants
 
 1. **Loopback-Only RFC 6455 CDP & Descriptor-Pinned Binary Boundary (`127.0.0.1` / `[::1]`):**
    - `webmcp-gate` connects strictly to loopback CDP endpoints (`ws://127.0.0.1:<port>/devtools/(browser|page/<id>)` or `ws://[::1]:<port>/devtools/...`), validates RFC 6455 `Sec-WebSocket-Accept` SHA-1 handshakes, pins `/json/list` resolved `(host, port)` to the base endpoint (`RT-10`), requires exact-origin tab matching on tool invocation (`RT-14`), and permanently rejects standard host ports (`3000`, `5432`, `7474`, `7687`, `8080`).
