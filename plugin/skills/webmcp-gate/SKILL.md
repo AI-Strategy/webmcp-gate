@@ -1,6 +1,6 @@
 ---
 name: webmcp-gate
-description: "Zero-trust W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) isolated-world progressive discovery, 8-field JCS+BLAKE3 rug-pull pinning, controlled origin re-pinning, 261-theorem Lean 4 Verified Security Kernel, SEP-2640 MCP skills delivery, Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales gating, server-sealed Behavioral-DP B2B negotiation arbitration, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation across any Antigravity workspace."
+description: "Zero-trust W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) isolated-world progressive discovery, 8-field JCS+BLAKE3 rug-pull pinning, controlled origin re-pinning, 282-theorem (269 exported) Lean 4 Verified Security Kernel, SEP-2640 MCP skills delivery, Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales gating, server-sealed Behavioral-DP B2B negotiation arbitration, and Tarjan SCC + Dinic max-flow KYA/ERC-8004 receipt-backed reputation across any Antigravity workspace."
 license: Apache-2.0
 compatibility: W3C WebMCP document.modelContext (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, @w3c/webmcp-polyfill) + MCP 2024-11-05 to 2025-11-25 + Google A2A v1.0 + UCP-E-000006 AP2 v0.2
 allowed-tools:
@@ -20,6 +20,7 @@ allowed-tools:
   - webmcp_negotiate_brief
   - webmcp_negotiate_validate_move
   - webmcp_reputation_evaluate
+  - webmcp_emergency_halt
 metadata:
   version: "0.5.1"
   extension: "io.modelcontextprotocol/skills"
@@ -29,18 +30,20 @@ metadata:
 
 # WebMCP Gate Zero-Trust, Verified Kernel, Negotiation & Reputation Playbook (`v0.5.1`)
 
-Operate W3C WebMCP `document.modelContext` pages (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, `@w3c/webmcp-polyfill`) over loopback CDP and execute deterministic Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales, server-sealed Behavioral-DP multi-round B2B negotiations, and Dinic max-flow KYA/ERC-8004 receipt-backed reputation checks mediated by a **261-theorem Lean 4 Verified Security Kernel** (`verified_kernel::capabilities::*`).
+Operate W3C WebMCP `document.modelContext` pages (Chrome 149+ OT, Edge 150+ OT, Brave 1.102.2+, `@w3c/webmcp-polyfill`) over loopback CDP and execute deterministic Google A2A v1.0 + DPoP + UCP/AP2 v0.2 sales, server-sealed Behavioral-DP multi-round B2B negotiations, and Tarjan SCC + Dinic max-flow KYA/ERC-8004 receipt-backed reputation checks mediated by a **282-theorem (269 exported) Lean 4 Verified Security Kernel** (`verified_kernel::capabilities::*`).
 
 ## Configuration (Environment Variables)
 - `WEBMCP_GATE_CDP_URL`: Loopback WebSocket URL (default `ws://127.0.0.1:9222/devtools/browser`; enforces `/devtools/(browser|page/<id>)` grammar and pins `/json/list` `(host, port)`).
 - `WEBMCP_GATE_ALLOWED_DOMAINS`: Comma-separated RFC 6454 HTTPS domains allowlisted for discovery/invocation (empty = fail closed).
-- `WEBMCP_GATE_FORBIDDEN_CALLERS` / `WEBMCP_GATE_AUTHENTICATED_CALLER`: Universal 16-tool `CanonicalCallerId` denylist and host-attested MCP caller principal (`SOTA-07`).
+- `WEBMCP_GATE_FORBIDDEN_CALLERS` / `WEBMCP_GATE_AUTHENTICATED_CALLER`: Universal 17-tool `CanonicalCallerId` denylist and host-attested MCP caller principal (`SOTA-07`, `RT2-01`).
+- `WEBMCP_GATE_OPERATOR_VKS`: Ed25519 operator verifying keys authorized to sign `SignedOperatorEmergencyCommand` payloads for `webmcp_emergency_halt` (`RT2-01`, `RT2-02`).
 - `WEBMCP_GATE_ALLOW_LOOPBACK_HTTP_TESTING`: Set `true` only for local `http://127.0.0.1:<safe_port>` / `http://[::1]:<safe_port>` harnesses (requires explicit `host:port` allowlisting).
 - `WEBMCP_GATE_ENABLE_AP2_GATED_SALES`: Fail-closed default `false`; set `true` only when executing Phase 2 AP2-mandate-gated sales flows.
 - `WEBMCP_GATE_KEY_FILE` / `WEBMCP_GATE_NEGOTIATION_PROFILES_FILE`: Server-side `Zeroizing` Ed25519 seed custody and operator-sealed `SealedNegotiationProfile` definitions (`RT-03`).
 
 ## 1. Pre-Flight Loopback, Caller & Origin Verification
-1. Call `webmcp_doctor` (passing `caller_id` when caller policy is active) before any browser interaction to confirm loopback-only CDP (`127.0.0.1`/`[::1]`), reserved port rejection (`3000`, `5432`, `7474`, `7687`, `8080`), universal 16-tool caller enforcement, and explicit `allowed_https_domains`.
+1. Call `webmcp_doctor` (passing `caller_id` when caller policy is active) before any browser interaction to confirm loopback-only CDP (`127.0.0.1`/`[::1]`), reserved port rejection (`3000`, `5432`, `7474`, `7687`, `8080`), universal 17-tool caller enforcement, and explicit `allowed_https_domains`.
+2. In incident-response scenarios, invoke `webmcp_emergency_halt({ caller_id?, signed_command })` with an Ed25519-signed `SignedOperatorEmergencyCommand` (`halt`, `resume`, or `reset_scope`) to control the unified `OwaspSecurityMonitor` kill switch across stdio MCP, HTTP `/mcp`, and HTTP `/a2a*`.
 
 ## 2. Progressive Tool Disclosure & Pinned-Only Rug-Pull Defense (`CVE-2025-54136`, `RT-08`, `SOTA-06`)
 1. Call `webmcp_discover_tools({ caller_id, preferred_origin })` to discover W3C WebMCP `document.modelContext` tools via isolated V8 worlds (`Page.createIsolatedWorld`) and pin their 8-field RFC 8785 JCS + BLAKE3 digests (`schema_jcs_blake3`) and `nav_epoch` into the session `PinnedToolRegistry`.

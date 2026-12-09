@@ -21,6 +21,8 @@ All project documentation is organized under `docs/` by domain. Standard GitHub 
 - **[`ADR-001-stateless-gate-sales-payment-endpoints.md`](./decisions/ADR-001-stateless-gate-sales-payment-endpoints.md)** — Architectural decision record for stateless gate sales & payment endpoints.
 
 ## 3. Security Audits & Hardening ([`docs/security/`](./security))
+- **[`POST_REMEDIATION_AUDIT_ROUND2.md`](./security/POST_REMEDIATION_AUDIT_ROUND2.md)** — Round-2 post-remediation security audit and formal assurance sign-off (`53/53` `RT2-01`–`RT2-53` remediated, 6 2024–2026 financial fraud defenses + Gemini Decision 1 Batch 7 `FinancialFraudTriage`, `269` exported / `282` mechanized Lean 4.20 theorems, `5,277` `.olean`-audited constants, `15` Kani harnesses, `15,000+` 13-domain DRT vectors).
+- **[`RED_TEAM_AUDIT_ROUND2_v0.5.1.md`](./security/RED_TEAM_AUDIT_ROUND2_v0.5.1.md)** — Round-2 6-track autonomous AI zero-day & financial fraud red-team audit (`53/53` findings `RT2-01`–`RT2-53`, all marked REMEDIATED).
 - **[`ERROR_HANDLING_AUDIT_v0.5.0.md`](./security/ERROR_HANDLING_AUDIT_v0.5.0.md)** — Project-wide `v0.5.0` error-handling, panic-surface, and 48-variant `WebMcpGateError` remediation audit (`EH-01`–`EH-12`).
 - **[`OWASP_GENAI_COVERAGE_AND_PLAN_v0.5.0.md`](./security/OWASP_GENAI_COVERAGE_AND_PLAN_v0.5.0.md)** — OWASP GenAI 2026 (`LLM01`–`LLM10` & `ASI01`–`ASI10`) coverage matrix and `OWASP-01`–`OWASP-05` hardening implementation (`19/19` applicable controls STRONG).
 - **[`POST_REMEDIATION_AUDIT_v0.4.0.md`](./security/POST_REMEDIATION_AUDIT_v0.4.0.md)** — Independent 5-axis post-remediation security audit and `v0.4.0` release sign-off (`49/49` findings closed, `12/12` SOTA upgrades wired, `8/8` RC runtime gaps remediated).
