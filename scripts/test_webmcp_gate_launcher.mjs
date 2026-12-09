@@ -610,18 +610,36 @@ test("subprocess main() rejects WEBMCP_GATE_BIN, verifies+spawns pinned binary, 
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /security gate rejected binary launch/);
 
-  // 2. Verified pinned binary launch using process.execPath + its real SHA-256
-  const nodeSha = sha256File(process.execPath);
-  const spawned = spawnSync(process.execPath, [LAUNCHER_SCRIPT, "--version"], {
-    env: {
-      ...process.env,
-      WEBMCP_GATE_PINNED_BINARY_PATH: process.execPath,
-      WEBMCP_GATE_EXPECTED_SHA256: nodeSha,
-    },
-    encoding: "utf8",
-  });
-  assert.equal(spawned.status, 0, `expected exit 0, stderr=${spawned.stderr}`);
-  assert.equal(spawned.stdout.trim(), process.version);
+  // 2. Verified pinned binary launch using a 0o700-owned copy of process.execPath + its real SHA-256
+  // (Hosted CI runners such as ubuntu-latest install Node under 0o777 /opt/hostedtoolcache dirs,
+  // which the launcher's RT-15 ancestor-permission guard rightly rejects.)
+  const nodeTmpDir = makeTempDir("webmcp-launcher-node-");
+  try {
+    if (process.platform !== "win32") {
+      fs.chmodSync(nodeTmpDir, 0o700);
+    }
+    const copiedNode = join(
+      nodeTmpDir,
+      process.platform === "win32" ? "node.exe" : "node",
+    );
+    fs.copyFileSync(process.execPath, copiedNode);
+    if (process.platform !== "win32") {
+      fs.chmodSync(copiedNode, 0o755);
+    }
+    const nodeSha = sha256File(copiedNode);
+    const spawned = spawnSync(process.execPath, [LAUNCHER_SCRIPT, "--version"], {
+      env: {
+        ...process.env,
+        WEBMCP_GATE_PINNED_BINARY_PATH: copiedNode,
+        WEBMCP_GATE_EXPECTED_SHA256: nodeSha,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(spawned.status, 0, `expected exit 0, stderr=${spawned.stderr}`);
+    assert.equal(spawned.stdout.trim(), process.version);
+  } finally {
+    fs.rmSync(nodeTmpDir, { recursive: true, force: true });
+  }
 
   // 3. Fallback MCP stdio & missing-binary doctor exit when plugin/bin binary is absent
   if (!fs.existsSync(DEFAULT_PINNED_BIN)) {

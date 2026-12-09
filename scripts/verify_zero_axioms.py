@@ -365,6 +365,7 @@ def ensure_oleans_built(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         if proc.returncode != 0:
             sys.stderr.write(proc.stdout)
@@ -480,6 +481,7 @@ private def runOleanAudit : CoreM Unit := do
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if proc.returncode != 0:
         return (
@@ -560,6 +562,7 @@ def verify_kernel_axioms(
         env=lean_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if proc.returncode != 0:
         return (
