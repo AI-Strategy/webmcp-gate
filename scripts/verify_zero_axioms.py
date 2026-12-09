@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zero-Axiom, `.olean` Environment & Forbidden-Token Formal Verification Gate (`webmcp-gate v0.6.0`).
+Zero-Axiom, `.olean` Environment & Forbidden-Token Formal Verification Gate (`webmcp-gate v0.6.1`).
 
 Enforces four hard CI invariants across `proofs/**/*.lean` using Python 3 stdlib only (`RT2-39`):
   1. Lexical source audit (ignoring `--` line comments, nested `/- ... -/` block comments,

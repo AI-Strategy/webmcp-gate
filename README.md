@@ -1,4 +1,4 @@
-# `webmcp-gate` (`v0.6.0`) — Zero-Trust W3C WebMCP Bridge, Verified Security Kernel, Loopback A2A/MCP Server, Progressive MCP Skills, AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
+# `webmcp-gate` (`v0.6.1`) — Zero-Trust W3C WebMCP Bridge, Verified Security Kernel, Loopback A2A/MCP Server, Progressive MCP Skills, AP2 Sales Gate, Behavioral-DP Negotiation Arbiter & Dinic Max-Flow Reputation Engine
 
 [![Formal Assurance](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/formal-assurance.yml)
 [![Cross-Platform CI](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/AI-Strategy/webmcp-gate/actions/workflows/ci.yml)
@@ -9,14 +9,14 @@
 
 > **New to `webmcp-gate`?** Start with the **[New User Onboarding Guide](./docs/guides/ONBOARDING.md)** and **[Prerequisites & Required Libraries](./docs/guides/PREREQUISITES_AND_LIBRARIES.md)**. Core CLI, MCP, HTTP `serve`, evals, and simulations run **100% locally with zero API keys**.
 
-### Key Engineering Highlights (`v0.6.0`)
+### Key Engineering Highlights (`v0.6.1`)
 
 - **Two-Stage Complete-Mediation Reference Monitor (`SOTA-01`):** Every side-effecting transition (live CDP execution, output spotlighting, A2A task completion, AP2 settlement sealing, stateful negotiation signing, split-key bilateral deal compilation, and reputation ledger mutation) requires an unforgeable compile-time capability witness (`verified_kernel::capabilities::*`) minted solely inside [`src/verified_kernel/`](./src/verified_kernel/).
 - **Zero Unsafe / Zero Panic Discipline:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, zero production `unreachable!()`, unified 48-variant `WebMcpGateError` (`http_status_code`, `jsonrpc_error_code`, `error_code_slug`), `Zeroizing` secret seed custody, and 100% checked integer arithmetic (zero floats) across financial, governance, and reputation paths.
 - **Lean Zero-Bloat Pure-Rust Workspace (3 Crates, 22 Core Modules):** Synchronous `std::net::TcpStream` / `TcpListener` loopback CDP & HTTP/A2A/SSE/MCP server with only **12 direct pure-Rust crates** (`base64`, `blake3`, `ed25519-dalek`, `getrandom`, `hex`, `serde`, `serde_json`, `sha2`, `thiserror`, `unicode-normalization`, `unicode-security`, `zeroize`) — zero `tokio`, zero `rustls`/OpenSSL in default builds, zero C/ASM build scripts, zero `serde_yaml`. Companion crates: [`webmcp-gate-middleware`](./crates/webmcp-gate-middleware/README.md) (framework-agnostic Seller HTTP middleware) and [`webmcp-gate-wasm`](./crates/webmcp-gate-wasm/README.md) (`wasm32-wasip1` & `wasm32-unknown-unknown` zero-I/O edge verifier).
 - **4-Version MCP Backward Compatibility & 17 Hardened Tools:** Dynamically negotiates wire fields across MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (`elicitation/create` HITL bridge + `SEP-2640` `io.modelcontextprotocol/skills`), sharing one unified `OwaspSecurityMonitor` & caller-gating choke-point across stdio `webmcp-gate mcp`, HTTP `POST /mcp`, and HTTP `/a2a*`, including Ed25519-signed `webmcp_emergency_halt`.
 - **Beyond OWASP — Defense-in-Depth & Red-Team Proven Security:** OWASP GenAI 2026 (`19/19` applicable LLM & ASI controls in [`src/owasp_guard.rs`](./src/owasp_guard.rs)) is treated strictly as a **baseline starting point, not the goal**. `webmcp-gate` stacks **102/102** closed red-team findings (Round 1 `49/49` + Round 2 `53/53`, `0` waivers), 6 real-world 2024–2026 financial fraud defenses, an opt-in **7-batch** `gemini-decision-1` (`src/gemini_decision/`, including Batch 7 `financial-fraud`) one-way safety ratchet, and formal proofs over every critical invariant.
-- **282-Theorem (269 Exported) Lean 4 Kernel + 16,501-Vector Differential Oracle + 15 Kani Harnesses:** [`proofs/`](./proofs/README.md) mechanizes **282 zero-`sorry` (269 exported), zero-axiom Lean 4.20 theorems** (pure `Init` stdlib, zero Mathlib; **5,277** compiled `.olean` constants audited) verified against Rust across **16,501+ `proptest` JSONL vectors across 13 domains** ([`tests/lean_differential_oracle.rs`](./tests/lean_differential_oracle.rs)), **15 `#[cfg(kani)]` CBMC harnesses**, **53/53 Round-2 security regressions (`RT2-01`–`RT2-53`)**, **550+ workspace tests**, live endpoint-flood & financial-fraud stress harnesses ([`tests/malicious_fraud_endpoint_flood_stress.rs`](./tests/malicious_fraud_endpoint_flood_stress.rs)), parser fuzzing, and `cargo audit` + `cargo deny` supply-chain gates (see [`docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md), [`docs/testing/TEST_LOG_ROUND2_HARDENING.md`](./docs/testing/TEST_LOG_ROUND2_HARDENING.md), and [`docs/release_notes/v0.6.0.md`](./docs/release_notes/v0.6.0.md)).
+- **282-Theorem (269 Exported) Lean 4 Kernel + 16,501-Vector Differential Oracle + 15 Kani Harnesses:** [`proofs/`](./proofs/README.md) mechanizes **282 zero-`sorry` (269 exported), zero-axiom Lean 4.20 theorems** (pure `Init` stdlib, zero Mathlib; **5,277** compiled `.olean` constants audited) verified against Rust across **16,501+ `proptest` JSONL vectors across 13 domains** ([`tests/lean_differential_oracle.rs`](./tests/lean_differential_oracle.rs)), **15 `#[cfg(kani)]` CBMC harnesses**, **53/53 Round-2 security regressions (`RT2-01`–`RT2-53`)**, **550+ workspace tests**, live endpoint-flood & financial-fraud stress harnesses ([`tests/malicious_fraud_endpoint_flood_stress.rs`](./tests/malicious_fraud_endpoint_flood_stress.rs)), parser fuzzing, and `cargo audit` + `cargo deny` supply-chain gates (see [`docs/security/POST_REMEDIATION_AUDIT_ROUND2.md`](./docs/security/POST_REMEDIATION_AUDIT_ROUND2.md), [`docs/testing/TEST_LOG_ROUND2_HARDENING.md`](./docs/testing/TEST_LOG_ROUND2_HARDENING.md), and [`docs/release_notes/v0.6.1.md`](./docs/release_notes/v0.6.1.md)).
 
 ---
 
@@ -182,9 +182,9 @@ Run `webmcp-gate serve --bind 127.0.0.1:9440` to start the pure-Rust loopback da
 
 ---
 
-## Core Capabilities (`v0.6.0`)
+## Core Capabilities (`v0.6.1`)
 
-| Capability Domain | What `webmcp-gate v0.6.0` Delivers |
+| Capability Domain | What `webmcp-gate v0.6.1` Delivers |
 | :--- | :--- |
 | **Two-Stage Verified Security Kernel (`SOTA-01`)** | Pure functional [`src/verified_kernel/`](./src/verified_kernel/) minting private-`_seal` capability witnesses paired 1-to-1 with **282 zero-`sorry` (269 exported) Lean 4 theorems**, **5,277 `.olean`-audited constants**, **15,000+ `proptest` DRT JSONL vectors across 13 domains**, **15 Kani CBMC harnesses**, and optional live `LeanSpecSidecar` high-value settlement co-signing (`>= $10,000.00`). |
 | **Loopback HTTP/A2A/SSE/MCP Server & Workspace Split (`v0.5.x`)** | Pure `std::net::TcpListener` `webmcp-gate serve` daemon with bounded worker pool, RFC 9112 smuggling & DNS-rebinding guards, unified `OwaspSecurityMonitor`, and unified 48-variant `WebMcpGateError`, plus companion crates `webmcp-gate-middleware` (`CanonicalRoutePath` Seller HTTP adapter) and `webmcp-gate-wasm` (`wasm32-wasip1` / `wasm32-unknown-unknown` edge verifier). |
@@ -268,7 +268,7 @@ webmcp-gate serve --bind 127.0.0.1:9440
 webmcp-gate mcp
 ```
 
-### Environment Variables (`v0.6.0`)
+### Environment Variables (`v0.6.1`)
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -291,7 +291,7 @@ webmcp-gate mcp
 
 ## Antigravity Plugin Integration (`plugin/`)
 
-Plug `webmcp-gate v0.6.0` directly into **Google Antigravity** as a global cross-project plugin exposing **2 custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **17 hardened MCP tools**, **3 `SEP-2640` skills**, **always-on `AGENTS.md` zero-trust invariants**, and an **`O_NOFOLLOW` descriptor-pinned Ed25519 + SHA-256 launcher**.
+Plug `webmcp-gate v0.6.1` directly into **Google Antigravity** as a global cross-project plugin exposing **2 custom agents** (`webmcp-negotiator` and `webmcp-sales-auditor`), all **17 hardened MCP tools**, **3 `SEP-2640` skills**, **always-on `AGENTS.md` zero-trust invariants**, and an **`O_NOFOLLOW` descriptor-pinned Ed25519 + SHA-256 launcher**.
 
 See the complete macOS, Linux, and Windows PowerShell installation and binary-pinning guide in **[`plugin/README.md`](./plugin/README.md)**.
 
@@ -306,7 +306,7 @@ cp ./target/release/webmcp-gate ~/.gemini/config/plugins/webmcp-gate/bin/webmcp-
 
 ---
 
-## MCP Server Surface (`webmcp-gate mcp` & `POST /mcp` — `v0.6.0`)
+## MCP Server Surface (`webmcp-gate mcp` & `POST /mcp` — `v0.6.1`)
 
 Both `webmcp-gate mcp` (stdio) and `webmcp-gate serve` (`POST /mcp`) share the exact same `McpSessionState`, `4 MiB` JSON-RPC framing cap (`-32600`), universal 17-tool `CanonicalCallerId` / `WEBMCP_GATE_AUTHENTICATED_CALLER` & unified `OwaspSecurityMonitor` validation at the top dispatch choke-point, and full **4-version MCP backward compatibility** (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`).
 
@@ -366,7 +366,7 @@ All **4 scenarios** (`17/17` steps) execute real cryptographic primitives across
 ### Getting Started & Prerequisites (`docs/guides/`)
 - **[`docs/guides/ONBOARDING.md`](./docs/guides/ONBOARDING.md)** — New user onboarding guide: 5-minute first run, CLI/MCP/HTTP modes, live browser WebMCP setup, governance configuration, and troubleshooting.
 - **[`docs/guides/PREREQUISITES_AND_LIBRARIES.md`](./docs/guides/PREREQUISITES_AND_LIBRARIES.md)** — Complete OS, toolchain, Rust crate, Cargo feature-flag, WASM, Lean 4, Kani, and optional library reference.
-- **[`docs/release_notes/v0.6.0.md`](./docs/release_notes/v0.6.0.md)**, **[`docs/release_notes/v0.5.1.md`](./docs/release_notes/v0.5.1.md)** & **[`docs/release_notes/v0.5.0.md`](./docs/release_notes/v0.5.0.md)** — Latest release highlights, verification summaries, and prebuilt binary notes.
+- **[`docs/release_notes/v0.6.1.md`](./docs/release_notes/v0.6.1.md)**, **[`docs/release_notes/v0.6.0.md`](./docs/release_notes/v0.6.0.md)** & **[`docs/release_notes/v0.5.1.md`](./docs/release_notes/v0.5.1.md)** — Latest release highlights, verification summaries, and prebuilt binary notes.
 
 ### Architecture, Security Audits, Formal Proofs & Verification Ledgers
 - **[`docs/architecture/ARCHITECTURE_v5.0.md`](./docs/architecture/ARCHITECTURE_v5.0.md)** — Current `v0.5.x` ecosystem architecture (`webmcp-gate serve`, `webmcp-gate-middleware`, `webmcp-gate-wasm`, `gemini-decision-1` adapter, unified 48-variant error taxonomy, and `ADR-16`–`ADR-19`).

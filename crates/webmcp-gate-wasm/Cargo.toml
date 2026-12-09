@@ -1,6 +1,6 @@
 [package]
 name = "webmcp-gate-wasm"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Crispin Courtenay", "Gemini"]
@@ -15,7 +15,7 @@ description = "WASM32-verified zero-I/O cryptographic edge verifier for RFC 8785
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-webmcp-gate = { path = "../..", version = "0.6.0", default-features = false, features = ["core-verify", "negotiation"] }
+webmcp-gate = { path = "../..", version = "0.6.1", default-features = false, features = ["core-verify", "negotiation"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 

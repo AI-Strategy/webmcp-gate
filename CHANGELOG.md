@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.1] — 2026-12-08
+
+### Security & Release Pipeline Fixes
+- **Ed25519 Root Trust Anchor Rotation (`RT2-16`):** Rotated `PINNED_RELEASE_PUBLIC_KEY_PEM` in `plugin/scripts/webmcp-gate-launcher.mjs` to the official CI release Ed25519 SPKI verifying key (`MCowBQYDK2VwAyEAI/BWBNls2g+ByFcljecNYD+dmKS1a93EzKLfBI145NY=`) so official prebuilt release manifests verify zero-config out of the box without requiring `WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM`, and added unit regression coverage in `scripts/test_webmcp_gate_launcher.mjs`.
+- **Isolated Least-Privilege GitHub Release Publisher Fix (`RT2-40`):** Passed `--repo "$GH_REPO"` (`${{ github.repository }}`) to `gh release create` inside the checkout-less `publish-release` job in `.github/workflows/release.yml` (maintaining strict `contents: write` isolation from signing secrets), enabled `overwrite: true` for idempotent job re-runs, and upgraded `actions/upload-artifact` (`v7.0.2`) and `actions/download-artifact` (`v8.0.2`) to 40-char SHA-pinned Node 24-native releases.
+
+---
+
 ## [0.6.0] — 2026-12-08
 
 ### Security & Added

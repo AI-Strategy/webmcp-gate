@@ -12,7 +12,12 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, sign as signData } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  sign as signData,
+} from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,6 +28,7 @@ import {
   BIN_NAME,
   DEFAULT_PINNED_BIN,
   MAX_FALLBACK_LINE_BYTES,
+  PINNED_RELEASE_PUBLIC_KEY_PEM,
   assertNoSymlinkOrWritableAncestors,
   canonicalizeManifestPayload,
   handleFallbackJsonRpcLine,
@@ -50,7 +56,7 @@ function makeTempDir(prefix = "webmcp-launcher-test-") {
 function makeSignedManifest(targetEntries, keyPair) {
   const manifest = {
     schemaVersion: "webmcp-gate.binary-manifest.v1",
-    packageVersion: "0.6.0",
+    packageVersion: "0.6.1",
     hashAlgorithm: "sha256",
     signatureAlgorithm: "ed25519",
     releasePublicKeyPem: keyPair.publicKey
@@ -165,7 +171,7 @@ test("loadAndVerifyReleaseManifest rejects malformed JSON, schemas, keys, signat
 
     const baseManifest = {
       schemaVersion: "webmcp-gate.binary-manifest.v1",
-      packageVersion: "0.6.0",
+      packageVersion: "0.6.1",
       hashAlgorithm: "sha256",
       signatureAlgorithm: "ed25519",
       releasePublicKeyPem: "",
@@ -673,5 +679,38 @@ test("subprocess main() rejects WEBMCP_GATE_BIN, verifies+spawns pinned binary, 
     assert.equal(outLines[0].id, 10);
     assert.equal(outLines[1].error.code, -32600);
     assert.equal(outLines[2].id, 11);
+  }
+});
+
+test("PINNED_RELEASE_PUBLIC_KEY_PEM parses as Ed25519 SPKI and rejects mismatched releasePublicKeyPem (RT2-16)", () => {
+  const pub = createPublicKey(PINNED_RELEASE_PUBLIC_KEY_PEM);
+  assert.equal(pub.asymmetricKeyType, "ed25519");
+  const exported = pub.export({ type: "spki", format: "pem" }).toString().trim();
+  assert.equal(exported, PINNED_RELEASE_PUBLIC_KEY_PEM);
+
+  const tmpDir = makeTempDir("webmcp-rt216-");
+  try {
+    const rogueKp = generateKeyPairSync("ed25519");
+    const rogueManifest = makeSignedManifest(
+      {
+        "linux-x64": {
+          binary: "webmcp-gate",
+          sha256: "a".repeat(64),
+          sizeBytes: 1234,
+        },
+      },
+      rogueKp,
+    );
+    const mPath = join(tmpDir, "rogue-manifest.json");
+    fs.writeFileSync(mPath, JSON.stringify(rogueManifest, null, 2));
+    assert.throws(
+      () =>
+        loadAndVerifyReleaseManifest(mPath, {
+          WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM: PINNED_RELEASE_PUBLIC_KEY_PEM,
+        }),
+      /does not match pinned WEBMCP_GATE_RELEASE_PUBLIC_KEY_PEM trust anchor/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

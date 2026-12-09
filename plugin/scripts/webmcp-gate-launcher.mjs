@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency descriptor-pinned launcher for the WebMCP Gate Antigravity Plugin (v0.6.0).
+// Zero-dependency descriptor-pinned launcher for the WebMCP Gate Antigravity Plugin (v0.6.1).
 //
 // Architectural Rationale & Security Invariants (`RT-15`, `RT-35`, `RT-47`):
 // 1. Eliminates bare binary names (`PATH` / Windows CWD binary planting), `..` parent traversal,
@@ -50,7 +50,7 @@ export const DEFAULT_MANIFEST_PATH = resolve(
  */
 export const PINNED_RELEASE_PUBLIC_KEY_PEM = [
   "-----BEGIN PUBLIC KEY-----",
-  "MCowBQYDK2VwAyEAa3IG37BGwS4uVVlSa88vNjjWRExJGFPzLtVKiwO8Eoo=",
+  "MCowBQYDK2VwAyEAI/BWBNls2g+ByFcljecNYD+dmKS1a93EzKLfBI145NY=",
   "-----END PUBLIC KEY-----",
 ].join("\n");
 
@@ -716,7 +716,7 @@ export function handleFallbackJsonRpcLine(rawLine) {
     result = {
       protocolVersion,
       capabilities: { tools: {} },
-      serverInfo: { name: "webmcp-gate", version: "0.6.0-fallback" },
+      serverInfo: { name: "webmcp-gate", version: "0.6.1-fallback" },
     };
   } else if (req.method === "tools/list") {
     result = {

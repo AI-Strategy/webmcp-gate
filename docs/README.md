@@ -1,4 +1,4 @@
-# `webmcp-gate` Documentation Hub (`v0.6.0`)
+# `webmcp-gate` Documentation Hub (`v0.6.1`)
 
 All project documentation is organized under `docs/` by domain. Standard GitHub community files ([`README.md`](../README.md), [`CHANGELOG.md`](../CHANGELOG.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`SECURITY.md`](../SECURITY.md)), formal proofs ([`proofs/README.md`](../proofs/README.md)), companion crate READMEs ([`crates/webmcp-gate-middleware/README.md`](../crates/webmcp-gate-middleware/README.md), [`crates/webmcp-gate-wasm/README.md`](../crates/webmcp-gate-wasm/README.md)), and the Antigravity plugin bundle ([`plugin/README.md`](../plugin/README.md)) remain at their tool-required locations.
 
@@ -50,5 +50,5 @@ All project documentation is organized under `docs/` by domain. Standard GitHub 
 - **[`LEAN4_INVARIANTS_FORM.md`](./forms/LEAN4_INVARIANTS_FORM.md)** — Lean 4 proof-obligation specification form.
 
 ## 6. Release Notes & Visual Assets ([`docs/release_notes/`](./release_notes) & [`docs/assets/`](./assets))
-- **[`docs/release_notes/README.md`](./release_notes/README.md)** — Release history index ([`v0.6.0`](./release_notes/v0.6.0.md), [`v0.5.1`](./release_notes/v0.5.1.md), [`v0.5.0`](./release_notes/v0.5.0.md)).
+- **[`docs/release_notes/README.md`](./release_notes/README.md)** — Release history index ([`v0.6.1`](./release_notes/v0.6.1.md), [`v0.6.0`](./release_notes/v0.6.0.md), [`v0.5.1`](./release_notes/v0.5.1.md), [`v0.5.0`](./release_notes/v0.5.0.md)).
 - **[`docs/assets/`](./assets)** — Architecture diagrams and simulation charts referenced by the documentation and plugin READMEs.
