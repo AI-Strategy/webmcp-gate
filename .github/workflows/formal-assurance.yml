@@ -76,7 +76,11 @@ jobs:
           echo "${ELAN_INIT_SHA256}  elan-init.sh" | sha256sum -c -
           sh elan-init.sh -y --default-toolchain leanprover/lean4:v4.20.0
           rm -f elan-init.sh
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -91,7 +95,7 @@ jobs:
         run: lake --dir proofs build
 
       - name: Audit zero sorryAx / zero custom axioms across all Lean 4 theorems
-        run: python3 scripts/verify_zero_axioms.py
+        run: python scripts/verify_zero_axioms.py
 
       - name: Run full workspace Rust + security regression + Lean 4 differential oracle (--locked)
         env:

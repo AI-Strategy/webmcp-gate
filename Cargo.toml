@@ -121,6 +121,10 @@ name = "security_regression_v040"
 required-features = ["full"]
 
 [[test]]
+name = "security_regression_round2_v060"
+required-features = ["full"]
+
+[[test]]
 name = "parser_proptest_fuzz"
 required-features = ["full"]
 
