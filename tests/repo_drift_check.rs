@@ -396,6 +396,47 @@ fn strip_lean_comments_and_strings(source: &str) -> String {
             }
         }
 
+        if ch == 'r' && nxt.is_some_and(|c| c == '#' || c == '"') {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                // Lean 4 raw string literal `r#*"..."#*` (`RT2-39`)
+                out.push('r');
+                for _ in 0..hashes {
+                    out.push('#');
+                }
+                out.push('"');
+                i = j + 1;
+                while i < n {
+                    if chars[i] == '"' {
+                        let mut close_hashes = 0usize;
+                        while i + 1 + close_hashes < n && chars[i + 1 + close_hashes] == '#' && close_hashes < hashes {
+                            close_hashes += 1;
+                        }
+                        if close_hashes == hashes {
+                            out.push('"');
+                            for _ in 0..hashes {
+                                out.push('#');
+                            }
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if chars[i] == '\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
         if ch == '"' {
             out.push('"');
             i += 1;
@@ -431,12 +472,14 @@ fn is_lean_ident_start(ch: char) -> bool {
 }
 
 /// Count `theorem` and `lemma` declarations in comment/string-stripped Lean 4 source.
-fn count_lean_theorems(source: &str) -> usize {
+/// When `exported_only` is `true`, skips `private` helper theorems/lemmas.
+fn count_lean_theorems_filtered(source: &str, exported_only: bool) -> usize {
     let clean = strip_lean_comments_and_strings(source);
     let mut count = 0usize;
 
     for raw_line in clean.lines() {
         let mut s = raw_line.trim_start();
+        let mut is_private = false;
         while let Some(after_at) = s.strip_prefix('@') {
             let trimmed = after_at.trim_start();
             if let Some(after_bracket) = trimmed.strip_prefix('[')
@@ -449,10 +492,20 @@ fn count_lean_theorems(source: &str) -> usize {
         }
         loop {
             let mut stripped = false;
-            for modifier in ["protected", "private", "noncomputable", "scoped", "local"] {
+            for modifier in [
+                "protected",
+                "private",
+                "noncomputable",
+                "nonrec",
+                "scoped",
+                "local",
+            ] {
                 if let Some(rest) = s.strip_prefix(modifier)
                     && rest.starts_with(char::is_whitespace)
                 {
+                    if modifier == "private" {
+                        is_private = true;
+                    }
                     s = rest.trim_start();
                     stripped = true;
                     break;
@@ -461,6 +514,9 @@ fn count_lean_theorems(source: &str) -> usize {
             if !stripped {
                 break;
             }
+        }
+        if exported_only && is_private {
+            continue;
         }
         for kw in ["theorem", "lemma"] {
             if let Some(rest) = s.strip_prefix(kw)
@@ -480,8 +536,20 @@ fn count_lean_theorems(source: &str) -> usize {
     count
 }
 
-fn collect_lean_theorem_counts(proofs_dir: &Path) -> BTreeMap<String, usize> {
-    fn walk(base: &Path, dir: &Path, acc: &mut BTreeMap<String, usize>) {
+fn count_lean_theorems(source: &str) -> usize {
+    count_lean_theorems_filtered(source, false)
+}
+
+fn collect_lean_theorem_counts_filtered(
+    proofs_dir: &Path,
+    exported_only: bool,
+) -> BTreeMap<String, usize> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        exported_only: bool,
+        acc: &mut BTreeMap<String, usize>,
+    ) {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(err) => panic!("failed to read {}: {err}", dir.display()),
@@ -496,14 +564,14 @@ fn collect_lean_theorem_counts(proofs_dir: &Path) -> BTreeMap<String, usize> {
                 if path.file_name().and_then(|n| n.to_str()) == Some(".lake") {
                     continue;
                 }
-                walk(base, &path, acc);
+                walk(base, &path, exported_only, acc);
             } else if path.extension().and_then(|e| e.to_str()) == Some("lean") {
                 let rel = match path.strip_prefix(base) {
                     Ok(r) => r.to_string_lossy().replace('\\', "/"),
                     Err(err) => panic!("strip_prefix failed: {err}"),
                 };
                 let src = read_text(&path);
-                let c = count_lean_theorems(&src);
+                let c = count_lean_theorems_filtered(&src, exported_only);
                 if c > 0 {
                     acc.insert(rel, c);
                 }
@@ -512,8 +580,12 @@ fn collect_lean_theorem_counts(proofs_dir: &Path) -> BTreeMap<String, usize> {
     }
 
     let mut counts = BTreeMap::new();
-    walk(proofs_dir, proofs_dir, &mut counts);
+    walk(proofs_dir, proofs_dir, exported_only, &mut counts);
     counts
+}
+
+fn collect_lean_theorem_counts(proofs_dir: &Path) -> BTreeMap<String, usize> {
+    collect_lean_theorem_counts_filtered(proofs_dir, false)
 }
 
 /// Recursively collect all `#[kani::proof]` harness function names under `dir`.
@@ -808,6 +880,15 @@ fn version_drift_across_workspace_binary_plugin_and_docs() {
         ));
     }
 
+    // 6. Lean 4 OracleMain.lean ORACLE_VERSION parity (`RT2-38`, `RT2-53`)
+    let oracle_main = read_text(&root.join("proofs/WebMcpKernel/OracleMain.lean"));
+    let expected_oracle_ver = format!("def ORACLE_VERSION : String := \"{expected}\"");
+    if !oracle_main.contains(&expected_oracle_ver) {
+        drifts.push(format!(
+            "proofs/WebMcpKernel/OracleMain.lean: missing `{expected_oracle_ver}`"
+        ));
+    }
+
     assert_no_drift("VERSION", &drifts);
 }
 
@@ -943,9 +1024,13 @@ fn lean_theorem_and_kani_harness_drift_across_proofs_plugin_and_docs() {
     // 1. Authoritative Lean 4 theorem counts from proofs/**/*.lean
     let per_module = collect_lean_theorem_counts(&root.join("proofs"));
     let total_theorems: usize = per_module.values().sum();
+    let exported_theorems: usize =
+        collect_lean_theorem_counts_filtered(&root.join("proofs"), true)
+            .values()
+            .sum();
     assert!(
-        total_theorems > 0,
-        "expected Lean 4 theorems under proofs/, found 0"
+        total_theorems > 0 && exported_theorems > 0,
+        "expected Lean 4 theorems under proofs/, found total={total_theorems} exported={exported_theorems}"
     );
 
     // 2. Verify proofs/README.md per-module inventory table matches every .lean file
@@ -958,16 +1043,18 @@ fn lean_theorem_and_kani_harness_drift_across_proofs_plugin_and_docs() {
             ));
         }
     }
-    let expected_total_row = format!("| **Total** | **{total_theorems}** |");
-    if !proofs_readme.contains(&expected_total_row) {
+    let expected_total_row_prefix = format!("| **Total** | **{total_theorems}**");
+    if !proofs_readme.contains(&expected_total_row_prefix) {
         drifts.push(format!(
-            "proofs/README.md: total row missing `{expected_total_row}`"
+            "proofs/README.md: total row missing `{expected_total_row_prefix}`"
         ));
     }
 
     // 3. Verify theorem count claims across README.md, proofs/README.md, and plugin/
     let theorem_patterns = [
         "-theorem",
+        " exported kernel-verified theorems",
+        " exported",
         " kernel-verified theorems",
         " zero-`sorry`",
         " zero-sorry",
@@ -986,16 +1073,16 @@ fn lean_theorem_and_kani_harness_drift_across_proofs_plugin_and_docs() {
         let hits = find_numeric_claims(&doc, &theorem_patterns);
         if hits.is_empty() {
             drifts.push(format!(
-                "{doc_rel}: expected a Lean 4 theorem count claim ({total_theorems}), found none"
+                "{doc_rel}: expected a Lean 4 theorem count claim ({exported_theorems} exported / {total_theorems} total), found none"
             ));
         }
         for (line_no, claimed, line_text) in hits {
             if line_text.contains("ARCHITECTURE_v4.0.md") {
                 continue;
             }
-            if claimed != total_theorems {
+            if claimed != total_theorems && claimed != exported_theorems {
                 drifts.push(format!(
-                    "{doc_rel}:{line_no}: claims {claimed} Lean 4 theorems, but proofs/ contains {total_theorems} (`{line_text}`)"
+                    "{doc_rel}:{line_no}: claims {claimed} Lean 4 theorems, but proofs/ contains {exported_theorems} exported / {total_theorems} total (`{line_text}`)"
                 ));
             }
         }
@@ -1106,7 +1193,7 @@ fn plugin_bundle_asset_and_script_paths_exist() {
 
 #[test]
 fn lean_scanner_ignores_comments_and_strings() {
-    let sample = r#"
+    let sample = r##"
 -- theorem commented_out : True := trivial
 /-
   theorem in_block_comment : True := trivial
@@ -1116,12 +1203,67 @@ fn lean_scanner_ignores_comments_and_strings() {
   theorem still_in_block : True := trivial
 -/
 def s : String := "theorem in_string : True := trivial"
+def rawS : String := r#"theorem in_raw_string : True := trivial \"#
 def quoteChar : Char := '"'
 theorem real_one : True := trivial
 @[simp] private theorem real_two : True := trivial
 protected lemma real_three : True := trivial
-"#;
+"##;
     assert_eq!(count_lean_theorems(sample), 3);
+    assert_eq!(count_lean_theorems_filtered(sample, true), 2);
+}
+
+/// `RT2-53`: Enforce `#![forbid(unsafe_code)]` and zero `.unwrap()`/`.expect(` in non-test
+/// production code across workspace sub-crates (`webmcp-gate-middleware` and `webmcp-gate-wasm`).
+#[test]
+fn subcrate_forbid_unsafe_and_zero_unwrap_hygiene() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let mut drifts = Vec::new();
+    for subcrate in ["crates/webmcp-gate-middleware", "crates/webmcp-gate-wasm"] {
+        let lib_rs = root.join(subcrate).join("src/lib.rs");
+        let lib_src = read_text(&lib_rs);
+        if !lib_src.contains("#![forbid(unsafe_code)]") {
+            drifts.push(format!(
+                "{subcrate}/src/lib.rs: missing `#![forbid(unsafe_code)]`"
+            ));
+        }
+
+        let src_dir = root.join(subcrate).join("src");
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let src = read_text(&path);
+                    let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                    for (idx, line) in prod.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("//") {
+                            continue;
+                        }
+                        if trimmed.contains(".unwrap()") || trimmed.contains(".expect(") {
+                            let rel = path
+                                .strip_prefix(&root)
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|_| path.display().to_string());
+                            drifts.push(format!(
+                                "{rel}:{}: forbidden `.unwrap()`/`.expect(` in sub-crate production code (`{trimmed}`)",
+                                idx + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_no_drift("SUB-CRATE UNSAFE/UNWRAP HYGIENE (RT2-53)", &drifts);
 }
 
 #[test]

@@ -160,9 +160,16 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         hex::encode(ext_gate_key.verifying_key_bytes())
     );
 
+    let owasp_settings =
+        std::env::temp_dir().join(format!("webmcp_e2e_owasp_{}.md", std::process::id()));
+    std::fs::write(
+        &owasp_settings,
+        "```yaml\nrate_limit_max_calls_per_window: 200\ncircuit_breaker_consecutive_failures: 20\nrogue_watchdog_violation_threshold: 30\n```\n",
+    )?;
     let mut child = Command::new(bin_path())
         .arg("mcp")
         .env("WEBMCP_GATE_FORBIDDEN_CALLERS", "restricted_caller")
+        .env("WEBMCP_GATE_OWASP_SETTINGS_MD", &owasp_settings)
         .env(
             "WEBMCP_GATE_ALLOWED_DOMAINS",
             "seller.webmcp-gate.example,storefront.example.com",
@@ -397,7 +404,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
     )?;
     assert!(prompt_blocked.get("error").is_some());
 
-    // 4. tools/list: EVERY tool (16 total) has additionalProperties: false, property descriptions, outputSchema, annotations
+    // 4. tools/list: EVERY tool (17 total) has additionalProperties: false, property descriptions, outputSchema, annotations
     let tools_list = send_rpc(
         &mut stdin,
         &mut reader,
@@ -407,7 +414,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .ok_or("tools/list missing tools array")?;
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
 
     let expected_names = [
         "webmcp_status",
@@ -426,6 +433,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         "webmcp_negotiate_brief",
         "webmcp_negotiate_validate_move",
         "webmcp_reputation_evaluate",
+        "webmcp_emergency_halt",
     ];
     for expected in expected_names {
         assert!(
@@ -815,6 +823,7 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
                 "name": "webmcp_a2a_rpc",
                 "arguments": {
                     "caller_id": "operator_agent",
+                    "extension_header": ext_header,
                     "request": {
                         "jsonrpc": "2.0",
                         "id": "rpc-forged",
@@ -840,7 +849,8 @@ fn stdio_mcp_server_full_protocol_skills_resources_prompts_tools_and_a2a_rpc()
         a2a_forged
             .pointer("/result/structuredContent/response/result/status/state")
             .and_then(Value::as_str),
-        Some("rejected")
+        Some("rejected"),
+        "a2a_forged={a2a_forged}"
     );
 
     let mut hitl_ticket = HitlApprovalTicket {
@@ -1473,7 +1483,7 @@ fn mcp_protocol_backward_compatibility_across_all_four_versions()
             .pointer("/result/tools")
             .and_then(Value::as_array)
             .ok_or("missing tools")?;
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
         assert_eq!(
             tools[0].get("annotations").is_some(),
             expect_annotations,
@@ -1828,37 +1838,54 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
             let upgrade = build_mock_ws_upgrade_response(&req_head)?;
             s_ws.write_all(upgrade.as_bytes())
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-            let cmd1 = read_mock_client_ws_json(&mut s_ws)?;
-            let id1 = cmd1.get("id").and_then(Value::as_u64).unwrap_or(1);
-            write_mock_server_ws_text(&mut s_ws, &clean_tools_event.to_string())?;
-            write_mock_server_ws_text(&mut s_ws, &json!({ "id": id1, "result": {} }).to_string())?;
-            let cmd2 = read_mock_client_ws_json(&mut s_ws)?;
-            let id2 = cmd2.get("id").and_then(Value::as_u64).unwrap_or(2);
-            write_mock_server_ws_text(
-                &mut s_ws,
-                &json!({ "id": id2, "result": frame_tree }).to_string(),
-            )?;
-            let cmd3 = read_mock_client_ws_json(&mut s_ws)?;
-            assert_eq!(
-                cmd3.get("method").and_then(Value::as_str),
-                Some("WebMCP.invokeTool")
-            );
-            let id3 = cmd3.get("id").and_then(Value::as_u64).unwrap_or(3);
-            // Include a raw secret token in the simulated page output to verify parse-first scrubbing across stdio MCP!
-            let leaked_token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
-            write_mock_server_ws_text(
-                &mut s_ws,
-                &json!({
-                    "id": id3,
-                    "result": {
-                        "status": "Completed",
-                        "output": {
-                            "items": [{ "sku": "RACK-42U", "note": leaked_token }]
+            // Handle RT2-20 pre-invoke `Page.getFrameTree`, `WebMCP.enable`, re-discovery `Page.getFrameTree`,
+            // `WebMCP.invokeTool`, and post-invoke `Page.getFrameTree` cleanly.
+            let mut saw_invoke = false;
+            for _ in 0..8 {
+                let Ok(cmd) = read_mock_client_ws_json(&mut s_ws) else {
+                    break;
+                };
+                let id = cmd.get("id").and_then(Value::as_u64).unwrap_or(1);
+                match cmd.get("method").and_then(Value::as_str) {
+                    Some("WebMCP.enable") => {
+                        write_mock_server_ws_text(&mut s_ws, &clean_tools_event.to_string())?;
+                        write_mock_server_ws_text(
+                            &mut s_ws,
+                            &json!({ "id": id, "result": {} }).to_string(),
+                        )?;
+                    }
+                    Some("Page.getFrameTree") => {
+                        write_mock_server_ws_text(
+                            &mut s_ws,
+                            &json!({ "id": id, "result": frame_tree }).to_string(),
+                        )?;
+                        if saw_invoke {
+                            break;
                         }
                     }
-                })
-                .to_string(),
-            )?;
+                    Some("WebMCP.invokeTool") => {
+                        saw_invoke = true;
+                        // Include a raw secret token in the simulated page output to verify parse-first scrubbing across stdio MCP!
+                        let leaked_token =
+                            format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+                        write_mock_server_ws_text(
+                            &mut s_ws,
+                            &json!({
+                                "id": id,
+                                "result": {
+                                    "status": "Completed",
+                                    "output": {
+                                        "items": [{ "sku": "RACK-42U", "note": leaked_token }]
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )?;
+                    }
+                    _ => break,
+                }
+            }
+            assert!(saw_invoke, "expected WebMCP.invokeTool on clean invoke");
         }
 
         // 3) webmcp_invoke_readonly_tool (mid-session DOM rug-pull!) -> GET /json/list + WS re-verify aborts BEFORE WebMCP.invokeTool!
@@ -1879,16 +1906,33 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
             let upgrade = build_mock_ws_upgrade_response(&req_head)?;
             s_ws.write_all(upgrade.as_bytes())
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-            let cmd1 = read_mock_client_ws_json(&mut s_ws)?;
-            let id1 = cmd1.get("id").and_then(Value::as_u64).unwrap_or(1);
-            write_mock_server_ws_text(&mut s_ws, &rugpulled_tools_event.to_string())?;
-            write_mock_server_ws_text(&mut s_ws, &json!({ "id": id1, "result": {} }).to_string())?;
-            let cmd2 = read_mock_client_ws_json(&mut s_ws)?;
-            let id2 = cmd2.get("id").and_then(Value::as_u64).unwrap_or(2);
-            write_mock_server_ws_text(
-                &mut s_ws,
-                &json!({ "id": id2, "result": frame_tree }).to_string(),
-            )?;
+            for _ in 0..6 {
+                let Ok(cmd) = read_mock_client_ws_json(&mut s_ws) else {
+                    break;
+                };
+                let id = cmd.get("id").and_then(Value::as_u64).unwrap_or(1);
+                match cmd.get("method").and_then(Value::as_str) {
+                    Some("WebMCP.enable") => {
+                        write_mock_server_ws_text(&mut s_ws, &rugpulled_tools_event.to_string())?;
+                        write_mock_server_ws_text(
+                            &mut s_ws,
+                            &json!({ "id": id, "result": {} }).to_string(),
+                        )?;
+                    }
+                    Some("Page.getFrameTree") => {
+                        write_mock_server_ws_text(
+                            &mut s_ws,
+                            &json!({ "id": id, "result": frame_tree }).to_string(),
+                        )?;
+                    }
+                    Some("WebMCP.invokeTool") => {
+                        return Err(WebMcpGateError::CdpTransport(
+                            "rug-pulled tool MUST NOT reach WebMCP.invokeTool".to_string(),
+                        ));
+                    }
+                    _ => break,
+                }
+            }
             // Gate MUST close connection immediately upon detecting rug pull without sending WebMCP.invokeTool!
         }
         Ok(())
@@ -2068,7 +2112,8 @@ fn stdio_mcp_to_loopback_mock_cdp_discover_search_inspect_invoke_and_rugpull_rej
         invoke_ok_resp
             .pointer("/result/isError")
             .and_then(Value::as_bool),
-        Some(false)
+        Some(false),
+        "invoke_ok_resp={invoke_ok_resp}"
     );
     let invoke_ok_str = invoke_ok_resp.to_string();
     assert!(invoke_ok_str.contains("RACK-42U"));
@@ -2127,9 +2172,16 @@ fn stdio_mcp_repin_origin_lenient_lint_and_multibrowser_doctor_e2e()
         repin_operator.kid(),
         hex::encode(repin_operator.verifying_key_bytes())
     );
+    let owasp_settings =
+        std::env::temp_dir().join(format!("webmcp_e2e_owasp_{}.md", std::process::id()));
+    std::fs::write(
+        &owasp_settings,
+        "```yaml\nrate_limit_max_calls_per_window: 200\ncircuit_breaker_consecutive_failures: 20\nrogue_watchdog_violation_threshold: 30\n```\n",
+    )?;
     let mut child = Command::new(bin_path())
         .arg("mcp")
         .env("WEBMCP_GATE_FORBIDDEN_CALLERS", "restricted_caller")
+        .env("WEBMCP_GATE_OWASP_SETTINGS_MD", &owasp_settings)
         .env("WEBMCP_GATE_ALLOWED_DOMAINS", "seller.e2e-repin.example")
         .env("WEBMCP_GATE_TRUSTED_GATE_VKS", &trusted_vks_env)
         .stdin(Stdio::piped())

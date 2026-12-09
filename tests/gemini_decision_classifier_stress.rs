@@ -463,12 +463,20 @@ fn make_triage_response(
     social_eng: f64,
 ) -> CreateDecisionResponse {
     let mut answers = BTreeMap::new();
+    let mut route_probs = BTreeMap::new();
+    let other_route = if route == "info_only" {
+        "human_desk"
+    } else {
+        "info_only"
+    };
+    route_probs.insert(route.to_string(), route_conf);
+    route_probs.insert(other_route.to_string(), (1.0 - route_conf).max(0.0));
     answers.insert(
         Q_SALES_INTENT_ROUTE.to_string(),
         DecisionAnswer::Choice {
             choice: route.to_string(),
             confidence: route_conf,
-            probabilities: BTreeMap::new(),
+            probabilities: route_probs,
         },
     );
     answers.insert(
@@ -478,12 +486,15 @@ fn make_triage_response(
             confidence: 0.95,
         },
     );
+    let mut score_probs = BTreeMap::new();
+    score_probs.insert("0".to_string(), 0.95);
+    score_probs.insert("1".to_string(), 0.05);
     answers.insert(
         Q_QUOTE_ANOMALY_SCORE.to_string(),
         DecisionAnswer::Score {
             score: anomaly_score,
             confidence: 0.95,
-            probabilities: BTreeMap::new(),
+            probabilities: score_probs,
             legend: BTreeMap::new(),
         },
     );
@@ -521,9 +532,9 @@ fn stress_pre_checkout_triage_ratchet_and_probability_boundaries() -> Result<(),
     assert!(score_to_normalized_bps(1.0, 0, "s").is_err());
     assert!(score_to_normalized_bps(4.1, 4, "s").is_err());
 
-    // 2. Clean proceed -> ProceedToDeterministicGate
+    // 2. Clean proceed (`checkout_ready` declared choice) -> ProceedToDeterministicGate
     let clean_clf = GeminiDecisionClassifier::new(FixedTriageTransport(make_triage_response(
-        "autonomous_checkout",
+        "checkout_ready",
         0.96,
         0.02,
         0.2,
@@ -534,6 +545,22 @@ fn stress_pre_checkout_triage_ratchet_and_probability_boundaries() -> Result<(),
         clean_clf.evaluate_pre_checkout_triage("Standard 10-unit order.")?,
         SalesTriageAction::ProceedToDeterministicGate { .. }
     ));
+
+    // 2b. RT2-08 fail-closed: undeclared choice (`autonomous_checkout`) MUST be rejected!
+    let undeclared_clf = GeminiDecisionClassifier::new(FixedTriageTransport(make_triage_response(
+        "autonomous_checkout",
+        0.96,
+        0.02,
+        0.2,
+        0.01,
+        0.05,
+    )));
+    assert!(
+        undeclared_clf
+            .evaluate_pre_checkout_triage("Standard 10-unit order.")
+            .is_err(),
+        "undeclared sales_intent_route choice must fail closed (RT2-08)"
+    );
 
     // 3. human_desk route -> EscalateToHitl
     let desk_clf = GeminiDecisionClassifier::new(FixedTriageTransport(make_triage_response(
@@ -551,7 +578,7 @@ fn stress_pre_checkout_triage_ratchet_and_probability_boundaries() -> Result<(),
 
     // 4. Legal redline -> EscalateToHitl
     let legal_clf = GeminiDecisionClassifier::new(FixedTriageTransport(make_triage_response(
-        "autonomous_checkout",
+        "checkout_ready",
         0.95,
         0.02,
         0.2,
@@ -565,7 +592,7 @@ fn stress_pre_checkout_triage_ratchet_and_probability_boundaries() -> Result<(),
 
     // 5. High mid-chain failure -> HaltAndRequote / EscalateToHitl (never Proceed!)
     let fail_clf = GeminiDecisionClassifier::new(FixedTriageTransport(make_triage_response(
-        "autonomous_checkout",
+        "checkout_ready",
         0.95,
         0.91,
         0.2,

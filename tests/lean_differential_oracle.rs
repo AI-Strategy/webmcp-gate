@@ -22,15 +22,17 @@ use webmcp_gate::jcs::{
     parse_strict_ijson,
 };
 use webmcp_gate::lean_cosigner::{
-    Ap2AndA2aKernelInput, DEFAULT_COSIGN_THRESHOLD_MINOR, KernelErrorClass, KernelOracleRequest,
-    KernelOracleResponse, LeanCosignerMode, LeanSpecSidecar, NegotiationMoveKernelInput,
-    ReputationMutationKernelInput, SanitizerKernelInput, ToolInvocationKernelInput,
-    TypesProbeKernelInput, ZERO_DECISION_DIGEST_HEX, evaluate_rust_kernel_oracle_request,
-    verify_pinned_oracle_binary,
+    Ap2AndA2aKernelInput, BilateralDealKernelInput, DEFAULT_COSIGN_THRESHOLD_MINOR,
+    KernelErrorClass, KernelOracleRequest, KernelOracleResponse, LeanCosignerMode,
+    LeanSpecSidecar, NegotiationMoveKernelInput, OwaspGuardKernelInput,
+    ReputationMutationKernelInput, RoutePathKernelInput, SanitizerKernelInput,
+    ToolInvocationKernelInput, TypesProbeKernelInput, X402SettlementKernelInput,
+    ZERO_DECISION_DIGEST_HEX, evaluate_rust_kernel_oracle_request, verify_pinned_oracle_binary,
 };
 use webmcp_gate::types::CanonicalHex64;
 use webmcp_gate::verified_kernel::{
     KernelA2aTaskLifecycle, KernelDoaPolicy, KernelSafetyTier, KernelToolSourceKind,
+    NetTermsCreditExposureInput, ThreeTierHnpBudgetInput,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1277,6 +1279,318 @@ fn arb_types_probe_request() -> impl Strategy<Value = KernelOracleRequest> {
     ]
 }
 
+fn arb_bilateral_deal_request() -> impl Strategy<Value = KernelOracleRequest> {
+    let g1 = (
+        arb_hex64(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        0_u32..=10_u32,
+        0_u32..=10_u32,
+        any::<bool>(),
+    );
+    let g2 = (
+        arb_u64_boundary(),
+        prop_oneof![Just(0_u64), 1_u64..=20_u64, Just(u64::MAX)],
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        prop_oneof![Just(0_u64), 1_700_000_000_u64..=1_700_000_100_u64],
+        prop_oneof![Just(0_u64), 1_700_000_000_u64..=1_700_000_100_u64],
+        prop_oneof![Just(0_u64), 1_700_000_000_u64..=1_700_000_100_u64],
+        any::<bool>(),
+    );
+    (g1, g2).prop_map(
+        |(
+            (
+                accepted_proposal_hash_hex,
+                offer_and_accept_signatures_verified,
+                roles_are_distinct,
+                offer_is_offer,
+                accept_is_accept,
+                offer_round,
+                accept_round,
+                parameters_equal,
+            ),
+            (
+                unit_price_minor,
+                quantity,
+                discount_minor,
+                tax_minor,
+                offer_expires_unix,
+                accept_expires_unix,
+                now_unix,
+                already_spent,
+            ),
+        )| {
+            KernelOracleRequest::BilateralDeal(BilateralDealKernelInput {
+                accepted_proposal_hash_hex,
+                offer_and_accept_signatures_verified,
+                roles_are_distinct,
+                offer_is_offer,
+                accept_is_accept,
+                offer_round,
+                accept_round,
+                parameters_equal,
+                unit_price_minor,
+                quantity,
+                discount_minor,
+                tax_minor,
+                offer_expires_unix,
+                accept_expires_unix,
+                now_unix,
+                already_spent,
+            })
+        },
+    )
+}
+
+fn arb_owasp_guard_request() -> impl Strategy<Value = KernelOracleRequest> {
+    let g1 = (
+        arb_caller_id(),
+        prop::collection::vec(arb_caller_id(), 0..=3),
+        prop_oneof![
+            Just("https://shop.example".to_string()),
+            Just("__unallowlisted_origin__".to_string()),
+            Just("global".to_string()),
+            Just("".to_string()),
+        ],
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+    );
+    let g2 = (
+        any::<bool>(),
+        0_u32..=120_u32,
+        prop_oneof![Just(0_u32), Just(1_u32), 2_u32..=100_u32],
+        0_u32..=10_u32,
+        prop_oneof![Just(0_u32), 1_u32..=8_u32],
+    );
+    (g1, g2).prop_map(
+        |(
+            (
+                caller_id,
+                forbidden_callers,
+                circuit_key,
+                emergency_halted,
+                caller_quarantined,
+                table_saturated,
+            ),
+            (
+                circuit_open,
+                rate_count,
+                rate_limit,
+                consecutive_failures,
+                max_consecutive_failures,
+            ),
+        )| {
+            KernelOracleRequest::OwaspGuard(OwaspGuardKernelInput {
+                caller_id,
+                forbidden_callers,
+                circuit_key,
+                emergency_halted,
+                caller_quarantined,
+                table_saturated,
+                circuit_open,
+                rate_count,
+                rate_limit,
+                consecutive_failures,
+                max_consecutive_failures,
+            })
+        },
+    )
+}
+
+fn arb_route_path_request() -> impl Strategy<Value = KernelOracleRequest> {
+    let raw_path = prop_oneof![
+        Just("/".to_string()),
+        Just("/catalog".to_string()),
+        Just("/a2a/v1/rpc".to_string()),
+        Just("/admin/keys".to_string()),
+        Just("/%61dmin/keys".to_string()),
+        Just("/%41DMIN/users".to_string()),
+        Just("/admin;v=1/users".to_string()),
+        Just("/%73ecurity/audit".to_string()),
+        Just("/auth/login".to_string()),
+        Just("/%61uth/token".to_string()),
+        Just("/api/../admin".to_string()),
+        Just("/api/%2e%2e/admin".to_string()),
+        Just("/api/%2fadmin".to_string()),
+        Just("/api/%5cadmin".to_string()),
+        Just("/api/%00null".to_string()),
+        Just("/api/%ZZbad".to_string()),
+        Just("/products/item-123".to_string()),
+        Just("/products/%69tem-123".to_string()),
+        Just("no-leading-slash".to_string()),
+        Just("/a//b".to_string()),
+    ];
+    let locked = prop_oneof![
+        Just(vec![
+            "/admin".to_string(),
+            "/security".to_string(),
+            "/auth".to_string(),
+        ]),
+        Just(vec!["/internal".to_string()]),
+        Just(Vec::new()),
+    ];
+    (raw_path, locked).prop_map(|(raw_path, locked_down_prefixes)| {
+        KernelOracleRequest::RoutePath(RoutePathKernelInput {
+            raw_path,
+            locked_down_prefixes,
+        })
+    })
+}
+
+fn arb_x402_settlement_request() -> impl Strategy<Value = KernelOracleRequest> {
+    let g1 = (
+        arb_hex64(),
+        arb_hex64(),
+        arb_hex64(),
+        arb_hex64(),
+        arb_hex64(),
+        arb_hex64(),
+    );
+    let g2 = (
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        prop_oneof![Just(0_u64), 1_700_000_000_u64..=1_700_000_100_u64],
+        prop_oneof![Just(0_u64), 1_700_000_000_u64..=1_700_000_100_u64],
+        any::<bool>(),
+        any::<bool>(),
+    );
+    (g1, g2).prop_map(
+        |(
+            (
+                checkout_hash_hex,
+                expected_checkout_hash_hex,
+                payee_destination_hash_hex,
+                allowed_payee_destination_hash_hex,
+                asset_and_network_hash_hex,
+                expected_asset_and_network_hash_hex,
+            ),
+            (
+                amount_minor,
+                expected_cart_total_minor,
+                now_unix,
+                expires_at_unix,
+                signature_and_receipt_verified,
+                already_replayed_or_settled_on_other_rail,
+            ),
+        )| {
+            KernelOracleRequest::X402Settlement(X402SettlementKernelInput {
+                checkout_hash_hex,
+                expected_checkout_hash_hex,
+                payee_destination_hash_hex,
+                allowed_payee_destination_hash_hex,
+                asset_and_network_hash_hex,
+                expected_asset_and_network_hash_hex,
+                amount_minor,
+                expected_cart_total_minor,
+                now_unix,
+                expires_at_unix,
+                signature_and_receipt_verified,
+                already_replayed_or_settled_on_other_rail,
+            })
+        },
+    )
+}
+
+fn arb_hnp_three_tier_request() -> impl Strategy<Value = KernelOracleRequest> {
+    let g1 = (
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+    );
+    let g2 = (
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+    );
+    (g1, g2).prop_map(
+        |(
+            (
+                tx_amount_minor,
+                tier1_rolling_spent_minor,
+                tier1_max_per_tx_minor,
+                tier1_max_rolling_window_minor,
+                tx_amount_micro_usd,
+                tier2_agent_rolling_micro_usd,
+            ),
+            (
+                tier2_agent_max_per_tx_micro_usd,
+                tier2_agent_max_rolling_micro_usd,
+                tier3_company_rolling_micro_usd,
+                tier3_company_max_per_tx_micro_usd,
+                tier3_company_max_rolling_micro_usd,
+            ),
+        )| {
+            KernelOracleRequest::HnpThreeTier(ThreeTierHnpBudgetInput {
+                tx_amount_minor,
+                tier1_rolling_spent_minor,
+                tier1_max_per_tx_minor,
+                tier1_max_rolling_window_minor,
+                tx_amount_micro_usd,
+                tier2_agent_rolling_micro_usd,
+                tier2_agent_max_per_tx_micro_usd,
+                tier2_agent_max_rolling_micro_usd,
+                tier3_company_rolling_micro_usd,
+                tier3_company_max_per_tx_micro_usd,
+                tier3_company_max_rolling_micro_usd,
+            })
+        },
+    )
+}
+
+fn arb_net_terms_credit_request() -> impl Strategy<Value = KernelOracleRequest> {
+    let g1 = (
+        any::<bool>(),
+        prop_oneof![Just(0_u16), Just(15_u16), Just(30_u16), Just(60_u16), Just(90_u16)],
+        prop_oneof![Just(0_u16), Just(30_u16), Just(60_u16)],
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+    );
+    let g2 = (
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        arb_u64_boundary(),
+        prop_oneof![Just(0_u32), Just(5_000_u32), Just(10_000_u32), Just(20_000_u32), Just(u32::MAX)],
+    );
+    (g1, g2).prop_map(
+        |(
+            (
+                has_negotiated_terms,
+                payment_net_days,
+                max_allowed_net_days,
+                order_amount_micro_usd,
+                pair_open_credit_micro_usd,
+            ),
+            (
+                global_open_credit_micro_usd,
+                policy_max_open_credit_micro_usd,
+                trailing_90d_paid_upfront_micro_usd,
+                credit_multiplier_bps,
+            ),
+        )| {
+            KernelOracleRequest::NetTermsCredit(NetTermsCreditExposureInput {
+                has_negotiated_terms,
+                payment_net_days,
+                max_allowed_net_days,
+                order_amount_micro_usd,
+                pair_open_credit_micro_usd,
+                global_open_credit_micro_usd,
+                policy_max_open_credit_micro_usd,
+                trailing_90d_paid_upfront_micro_usd,
+                credit_multiplier_bps,
+            })
+        },
+    )
+}
+
 fn run_domain_drt_sweep<S>(
     sidecar: &LeanSpecSidecar,
     domain_label: &str,
@@ -1311,7 +1625,7 @@ where
 }
 
 #[test]
-fn proptest_10500_vectors_rust_vs_lean_differential_oracle_parity() -> TestResult {
+fn proptest_15000_vectors_rust_vs_lean_differential_oracle_parity() -> TestResult {
     let Some((sidecar, _pin)) = spawn_verified_oracle_or_skip()? else {
         return Ok(());
     };
@@ -1319,6 +1633,9 @@ fn proptest_10500_vectors_rust_vs_lean_differential_oracle_parity() -> TestResul
     let started = Instant::now();
     let mut total_vectors = 0_usize;
 
+    // 7 original domains (10,500+ vectors)
+    let _ = assert_oracle_parity(&sidecar, &KernelOracleRequest::Health, "health_drt")?;
+    total_vectors += 1;
     total_vectors += run_domain_drt_sweep(&sidecar, "tool_guard", 2_000, arb_tool_guard_request())?;
     total_vectors += run_domain_drt_sweep(&sidecar, "sanitizer", 2_000, arb_sanitizer_request())?;
     total_vectors +=
@@ -1328,13 +1645,43 @@ fn proptest_10500_vectors_rust_vs_lean_differential_oracle_parity() -> TestResul
     total_vectors += run_domain_drt_sweep(&sidecar, "reputation", 2_000, arb_reputation_request())?;
     total_vectors += run_domain_drt_sweep(&sidecar, "types_probe", 500, arb_types_probe_request())?;
 
+    // 6 new Round-2 domains (6,000 vectors -> 16,501 total across all 13 JSONL domains)
+    total_vectors += run_domain_drt_sweep(
+        &sidecar,
+        "bilateral_deal",
+        1_000,
+        arb_bilateral_deal_request(),
+    )?;
+    total_vectors +=
+        run_domain_drt_sweep(&sidecar, "owasp_guard", 1_000, arb_owasp_guard_request())?;
+    total_vectors +=
+        run_domain_drt_sweep(&sidecar, "route_path", 1_000, arb_route_path_request())?;
+    total_vectors += run_domain_drt_sweep(
+        &sidecar,
+        "x402_settlement",
+        1_000,
+        arb_x402_settlement_request(),
+    )?;
+    total_vectors += run_domain_drt_sweep(
+        &sidecar,
+        "hnp_three_tier",
+        1_000,
+        arb_hnp_three_tier_request(),
+    )?;
+    total_vectors += run_domain_drt_sweep(
+        &sidecar,
+        "net_terms_credit",
+        1_000,
+        arb_net_terms_credit_request(),
+    )?;
+
     let elapsed = started.elapsed();
     assert!(
-        total_vectors >= 10_500,
-        "expected >= 10,500 evaluated DRT vectors, observed {total_vectors}"
+        total_vectors >= 15_000,
+        "expected >= 15,000 evaluated DRT vectors across all 13 domains, observed {total_vectors}"
     );
     eprintln!(
-        "[lean_differential_oracle] Verified {total_vectors} Rust-vs-Lean JSONL vectors with 100% parity in {elapsed:.2?}"
+        "[lean_differential_oracle] Verified {total_vectors} Rust-vs-Lean JSONL vectors across all 13 domains with 100% parity in {elapsed:.2?}"
     );
 
     Ok(())

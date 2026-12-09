@@ -427,7 +427,7 @@ fn live_mcp_subprocess_enforces_owasp_rate_limit_from_markdown_settings()
         );
     }
 
-    // 3. Third tool call in same window MUST fail closed with RateLimitExceeded!
+    // 3. Third tool call in same window MUST fail closed via unified `OwaspSecurityMonitor`!
     let blocked = send(
         &mut stdin,
         &mut reader,
@@ -441,10 +441,15 @@ fn live_mcp_subprocess_enforces_owasp_rate_limit_from_markdown_settings()
             }
         }),
     )?;
+    assert_eq!(
+        blocked.pointer("/result/isError"),
+        Some(&serde_json::json!(true)),
+        "expected isError=true on 3rd call when rate_limit_max_calls_per_window=2, got: {blocked}"
+    );
     let blocked_str = blocked.to_string();
     assert!(
-        blocked_str.contains("RateLimitExceeded"),
-        "expected RateLimitExceeded on 3rd call, got: {blocked_str}"
+        blocked_str.contains("RateLimitExceeded") || blocked_str.contains("owasp_security_monitor"),
+        "expected unified OwaspSecurityMonitor rate-limit rejection on 3rd call, got: {blocked_str}"
     );
 
     drop(stdin);

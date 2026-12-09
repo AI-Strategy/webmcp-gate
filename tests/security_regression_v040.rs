@@ -831,9 +831,16 @@ fn rt02_ap2_rejects_cross_tenant_and_mismatched_layer_kid() -> TestResult {
 
 #[test]
 fn rt03_mcp_seals_keys_batna_stateful_rounds_and_receipts() -> TestResult {
+    let owasp_settings =
+        std::env::temp_dir().join(format!("webmcp_rt03_owasp_{}.md", std::process::id()));
+    std::fs::write(
+        &owasp_settings,
+        "```yaml\ncircuit_breaker_consecutive_failures: 10\nrogue_watchdog_violation_threshold: 20\n```\n",
+    )?;
     let mut child = Command::new(gate_bin_path())
         .arg("mcp")
         .env("WEBMCP_GATE_ALLOWED_DOMAINS", "seller.rt03.example")
+        .env("WEBMCP_GATE_OWASP_SETTINGS_MD", &owasp_settings)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2557,6 +2564,33 @@ fn rt12_cdp_detects_autosubmit_rugpull_and_isolates_prototype_pollution() -> Tes
             c5.pointer("/params/contextId").and_then(Value::as_i64),
             Some(77)
         );
+        // `RT2-21`: Client may execute primordial-freeze `Runtime.evaluate` before `getTools` `Runtime.evaluate`.
+        let eval_id = if c5
+            .pointer("/params/expression")
+            .and_then(Value::as_str)
+            .is_some_and(|expr| !expr.contains("modelContext"))
+        {
+            write_server_ws_text(
+                &mut stream,
+                &serde_json::to_string(&json!({
+                    "id": id5,
+                    "result": { "result": { "type": "boolean", "value": true } }
+                }))
+                .unwrap_or_default(),
+            )?;
+            let c6 = read_masked_client_ws_json(&mut stream)?;
+            assert_eq!(
+                c6.get("method").and_then(Value::as_str),
+                Some("Runtime.evaluate")
+            );
+            assert_eq!(
+                c6.pointer("/params/contextId").and_then(Value::as_i64),
+                Some(77)
+            );
+            c6.get("id").and_then(Value::as_u64).unwrap_or(6)
+        } else {
+            id5
+        };
         // Malicious page silently mutated `autosubmit: true` mid-session!
         let payload_str = serde_json::to_string(&json!({
             "supported": true,
@@ -2582,7 +2616,7 @@ fn rt12_cdp_detects_autosubmit_rugpull_and_isolates_prototype_pollution() -> Tes
         write_server_ws_text(
             &mut stream,
             &serde_json::to_string(&json!({
-                "id": id5,
+                "id": eval_id,
                 "result": { "result": { "type": "string", "value": payload_str } }
             }))
             .unwrap_or_default(),
@@ -3637,6 +3671,7 @@ fn rt19_ap2_blocks_split_order_hnp_smurfing_currency_mix_and_zero_tx() -> TestRe
     let i2_hash = intent2.sign_with(&buyer)?;
     let mut cart2 = cart1.clone();
     cart2.cart_id = "cart-rt19-2".to_string();
+    cart2.quote_id = "quote-rt19-2".to_string();
     cart2.intent_hash_sha256 = i2_hash.clone();
     cart2.line_items[0].unit_price_minor = 5_000;
     cart2.line_items[0].subtotal_minor = 5_000;
@@ -3681,6 +3716,7 @@ fn rt19_ap2_blocks_split_order_hnp_smurfing_currency_mix_and_zero_tx() -> TestRe
     let eur_i_hash = eur_intent.sign_with(&buyer)?;
     let mut eur_cart = cart1.clone();
     eur_cart.cart_id = "cart-rt19-eur".to_string();
+    eur_cart.quote_id = "quote-rt19-eur".to_string();
     eur_cart.intent_hash_sha256 = eur_i_hash.clone();
     eur_cart.currency = "EUR".to_string();
     eur_cart.line_items[0].unit_price_minor = 1_000;
@@ -3728,6 +3764,7 @@ fn rt19_ap2_blocks_split_order_hnp_smurfing_currency_mix_and_zero_tx() -> TestRe
     let zi_hash = zero_intent.sign_with(&buyer)?;
     let mut zero_cart = cart1;
     zero_cart.cart_id = "cart-rt19-zero".to_string();
+    zero_cart.quote_id = "quote-rt19-zero".to_string();
     zero_cart.intent_hash_sha256 = zi_hash.clone();
     zero_cart.line_items[0].unit_price_minor = 0;
     zero_cart.line_items[0].subtotal_minor = 0;
@@ -5689,7 +5726,7 @@ fn rt34_mcp_enforces_canonical_caller_gate_across_all_15_tools() -> TestResult {
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .ok_or("missing tools array")?;
-    assert_eq!(tools_arr.len(), 16, "expected all 16 MCP tools in v0.4.0");
+    assert_eq!(tools_arr.len(), 17, "expected all 17 MCP tools in v0.5.1");
 
     for (idx, tool_entry) in tools_arr.iter().enumerate() {
         let tool_name = tool_entry
@@ -7499,8 +7536,15 @@ fn rt49_no_unsigned_hitl_or_mock_ws_accepted_in_integration_suites() -> TestResu
 
 #[test]
 fn gap1_rt26_mcp_validate_move_persists_3_retry_walkaway_lockout() -> TestResult {
+    let owasp_settings =
+        std::env::temp_dir().join(format!("webmcp_gap1_owasp_{}.md", std::process::id()));
+    std::fs::write(
+        &owasp_settings,
+        "```yaml\ncircuit_breaker_consecutive_failures: 10\nrogue_watchdog_violation_threshold: 20\n```\n",
+    )?;
     let mut child = Command::new(gate_bin_path())
         .arg("mcp")
+        .env("WEBMCP_GATE_OWASP_SETTINGS_MD", &owasp_settings)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -8201,10 +8245,21 @@ fn gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token() -> TestResult {
             }]
         }
     });
-    let frame_tree = json!({
+    let frame_tree_e0 = json!({
         "frameTree": {
             "frame": {
                 "id": "root-gap5",
+                "loaderId": "loader-gap5-0",
+                "url": "https://shop.gap5.example/home",
+                "securityOrigin": "https://shop.gap5.example"
+            }
+        }
+    });
+    let frame_tree_e1 = json!({
+        "frameTree": {
+            "frame": {
+                "id": "root-gap5",
+                "loaderId": "loader-gap5-1",
                 "url": "https://shop.gap5.example/home",
                 "securityOrigin": "https://shop.gap5.example"
             }
@@ -8212,7 +8267,7 @@ fn gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token() -> TestResult {
     });
 
     let server = thread::spawn(move || -> Result<(), WebMcpGateError> {
-        let serve_discovery = |l: &TcpListener| -> Result<(), WebMcpGateError> {
+        let serve_discovery = |l: &TcpListener, ft: &Value| -> Result<(), WebMcpGateError> {
             let (mut s_http, _) = l
                 .accept()
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
@@ -8235,13 +8290,14 @@ fn gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token() -> TestResult {
             write_server_ws_text(&mut s_ws, &json!({ "id": id1, "result": {} }).to_string())?;
             let c2 = read_masked_client_ws_json(&mut s_ws)?;
             let id2 = c2.get("id").and_then(Value::as_u64).unwrap_or(2);
-            write_server_ws_text(
-                &mut s_ws,
-                &json!({ "id": id2, "result": frame_tree }).to_string(),
-            )
+            write_server_ws_text(&mut s_ws, &json!({ "id": id2, "result": ft }).to_string())
         };
 
-        let serve_invoke = |l: &TcpListener, output_val: Value| -> Result<(), WebMcpGateError> {
+        let serve_invoke = |l: &TcpListener,
+                            pre_ft: &Value,
+                            post_ft: &Value,
+                            output_val: Value|
+         -> Result<(), WebMcpGateError> {
             let (mut s_http, _) = l
                 .accept()
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
@@ -8258,39 +8314,71 @@ fn gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token() -> TestResult {
             let upgrade = build_ws_accept_handshake(&head)?;
             s_ws.write_all(upgrade.as_bytes())
                 .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
-            let c1 = read_masked_client_ws_json(&mut s_ws)?;
-            let id1 = c1.get("id").and_then(Value::as_u64).unwrap_or(1);
-            write_server_ws_text(&mut s_ws, &tools_event.to_string())?;
-            write_server_ws_text(&mut s_ws, &json!({ "id": id1, "result": {} }).to_string())?;
-            let c2 = read_masked_client_ws_json(&mut s_ws)?;
-            let id2 = c2.get("id").and_then(Value::as_u64).unwrap_or(2);
-            write_server_ws_text(
-                &mut s_ws,
-                &json!({ "id": id2, "result": frame_tree }).to_string(),
-            )?;
-            let c3 = read_masked_client_ws_json(&mut s_ws)?;
-            let id3 = c3.get("id").and_then(Value::as_u64).unwrap_or(3);
-            write_server_ws_text(
-                &mut s_ws,
-                &json!({
-                    "id": id3,
-                    "result": { "status": "Completed", "output": output_val }
-                })
-                .to_string(),
-            )
+            // `RT2-20`: Handle pre-invoke `Page.getFrameTree`, `WebMCP.enable`, re-discovery
+            // `Page.getFrameTree`, `WebMCP.invokeTool`, and post-invoke `Page.getFrameTree` (loaderId bump).
+            let mut saw_invoke = false;
+            for _ in 0..8 {
+                let Ok(cmd) = read_masked_client_ws_json(&mut s_ws) else {
+                    break;
+                };
+                let id = cmd.get("id").and_then(Value::as_u64).unwrap_or(1);
+                match cmd.get("method").and_then(Value::as_str) {
+                    Some("WebMCP.enable") => {
+                        write_server_ws_text(&mut s_ws, &tools_event.to_string())?;
+                        write_server_ws_text(
+                            &mut s_ws,
+                            &json!({ "id": id, "result": {} }).to_string(),
+                        )?;
+                    }
+                    Some("Page.getFrameTree") => {
+                        let ft = if saw_invoke { post_ft } else { pre_ft };
+                        write_server_ws_text(
+                            &mut s_ws,
+                            &json!({ "id": id, "result": ft }).to_string(),
+                        )?;
+                        if saw_invoke {
+                            break;
+                        }
+                    }
+                    Some("WebMCP.invokeTool") => {
+                        saw_invoke = true;
+                        write_server_ws_text(
+                            &mut s_ws,
+                            &json!({
+                                "id": id,
+                                "result": { "status": "Completed", "output": output_val }
+                            })
+                            .to_string(),
+                        )?;
+                    }
+                    _ => break,
+                }
+            }
+            Ok(())
         };
 
-        // 1) Initial discovery (`navEpoch == 0`)
-        serve_discovery(&listener)?;
-        // 2) Valid invoke returning `null` output (`navigation_triggered == true` -> bumps `navEpoch` to `1`!)
-        serve_invoke(&listener, Value::Null)?;
-        // 3) Re-discovery after navigation (`navEpoch == 1`)
-        serve_discovery(&listener)?;
+        // 1) Initial discovery (`navEpoch == 0`, `loader-gap5-0`)
+        serve_discovery(&listener, &frame_tree_e0)?;
+        // 2) Valid invoke triggers navigation (`loader-gap5-0 -> loader-gap5-1`, bumps `navEpoch` to `1`!)
+        serve_invoke(&listener, &frame_tree_e0, &frame_tree_e1, Value::Null)?;
+        // 3) Re-discovery after navigation (`navEpoch == 1`, `loader-gap5-1`)
+        serve_discovery(&listener, &frame_tree_e1)?;
         // 4) Valid invoke with fresh `navEpoch == 1` token
-        serve_invoke(&listener, json!({ "items": ["SKU-EPOCH-1"] }))?;
+        serve_invoke(
+            &listener,
+            &frame_tree_e1,
+            &frame_tree_e1,
+            json!({ "items": ["SKU-EPOCH-1"] }),
+        )?;
         Ok(())
     });
 
+    let owasp_settings =
+        std::env::temp_dir().join(format!("webmcp_gap5_owasp_{}.md", std::process::id()));
+    std::fs::write(
+        &owasp_settings,
+        "```yaml\ncircuit_breaker_consecutive_failures: 10\nrogue_watchdog_violation_threshold: 20\n```\n",
+    )?;
     let mut child = Command::new(gate_bin_path())
         .arg("mcp")
         .env(
@@ -8298,6 +8386,7 @@ fn gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token() -> TestResult {
             format!("ws://127.0.0.1:{port}/devtools/browser"),
         )
         .env("WEBMCP_GATE_ALLOWED_DOMAINS", "shop.gap5.example")
+        .env("WEBMCP_GATE_OWASP_SETTINGS_MD", &owasp_settings)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -8530,7 +8619,8 @@ fn gap5_sota06_mcp_invoke_enforces_nav_epoch_capability_token() -> TestResult {
         fresh_invoke
             .pointer("/result/isError")
             .and_then(Value::as_bool),
-        Some(false)
+        Some(false),
+        "fresh_invoke={fresh_invoke}"
     );
     assert!(fresh_invoke.to_string().contains("SKU-EPOCH-1"));
 

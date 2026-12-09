@@ -192,7 +192,14 @@ proptest! {
             return Ok(());
         };
         prop_assert!(p.net_unit_price_minor <= p.list_unit_price_minor);
-        prop_assert_eq!(p.subtotal_minor, p.net_unit_price_minor * p.quantity);
+        // `RT2-32`: Line-level `u128` discount arithmetic `(list_unit * qty) - floor(list_unit * qty * discount_bps / 10_000)`.
+        let expected_list_sub = u128::from(p.quantity) * u128::from(p.list_unit_price_minor);
+        let expected_line_disc = (expected_list_sub * u128::from(p.discount_bps)) / 10_000u128;
+        prop_assert_eq!(
+            u128::from(p.subtotal_minor),
+            expected_list_sub - expected_line_disc
+        );
+        prop_assert_eq!(p.net_unit_price_minor, p.subtotal_minor / p.quantity);
         prop_assert_eq!(p.total_minor, p.subtotal_minor + p.tax_minor);
         prop_assert!(p.verify_checked_math().is_ok());
 

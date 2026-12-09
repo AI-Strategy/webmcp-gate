@@ -629,10 +629,16 @@ fn worm_ed25519_receipt_chain_verifies_multi_settlement_and_rejects_tamper()
 fn x402_v1_and_v2_codecs_roundtrip_and_reject_tamper() -> Result<(), WebMcpGateError> {
     let (buyer, merchant, _, _) = derive_test_keys("x402-v1-v2");
 
-    for (ver, expected_pay_hdr, expected_resp_hdr) in [
-        (X402ProtocolVersion::V1, "X-PAYMENT", "X-PAYMENT-RESPONSE"),
+    for (ver, expected_ch_hdr, expected_pay_hdr, expected_resp_hdr) in [
+        (
+            X402ProtocolVersion::V1,
+            "X-PAYMENT-REQUIRED",
+            "X-PAYMENT",
+            "X-PAYMENT-RESPONSE",
+        ),
         (
             X402ProtocolVersion::V2,
+            "PAYMENT-REQUIRED",
             "PAYMENT-SIGNATURE",
             "PAYMENT-RESPONSE",
         ),
@@ -650,7 +656,7 @@ fn x402_v1_and_v2_codecs_roundtrip_and_reject_tamper() -> Result<(), WebMcpGateE
             nonce: format!("nonce-{expected_pay_hdr}"),
         };
         let (ch_hdr, ch_val) = challenge.encode_header()?;
-        assert_eq!(ch_hdr, "PAYMENT-REQUIRED");
+        assert_eq!(ch_hdr, expected_ch_hdr);
         let dec_ch = X402Challenge::decode_header(&ch_val, NOW_UNIX)?;
         assert_eq!(dec_ch, challenge);
 
