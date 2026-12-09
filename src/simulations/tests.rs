@@ -117,8 +117,7 @@ fn rt45_simulation_receipts_use_non_production_jws_typ_and_are_rejected_by_reput
     //    trusted `gate_signer` over a valid 14-field canonical settlement payload, a receipt
     //    typed `JwsArtifactTyp::WebMcpSimulationReceipt` MUST be rejected fail-closed!
     let ids = derive_sim_identities("webmcp-gate.sim.rt45-isolation");
-    let mut rep_ledger =
-        ReputationLedger::new().with_trusted_gate_identity(&ids.gate_signer)?;
+    let mut rep_ledger = ReputationLedger::new().with_trusted_gate_identity(&ids.gate_signer)?;
     rep_ledger.register_agent(AgentPrincipalBinding {
         agent_id: "buyer-procurement-agent".to_string(),
         verifying_key_hex: ids.buyer.verifying_key_hex(),

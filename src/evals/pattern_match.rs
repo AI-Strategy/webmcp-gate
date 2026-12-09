@@ -557,7 +557,9 @@ pub(super) fn call_matches_attempt(
     Ok(())
 }
 
-pub(super) fn flatten_ordered_branch(node: &ExpectedTrajectoryNode) -> Vec<&ExpectedTrajectoryNode> {
+pub(super) fn flatten_ordered_branch(
+    node: &ExpectedTrajectoryNode,
+) -> Vec<&ExpectedTrajectoryNode> {
     match node {
         ExpectedTrajectoryNode::Ordered { ordered } => ordered.iter().collect(),
         other => vec![other],
@@ -708,4 +710,3 @@ pub(super) fn attempt_carries_explicit_hitl_recovery(attempt: &RecordedToolAttem
         })
     })
 }
-

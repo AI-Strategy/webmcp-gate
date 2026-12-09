@@ -2,7 +2,9 @@ use serde_json::json;
 
 use crate::error::WebMcpGateError;
 use crate::policy::{PinnedToolRegistry, ProjectedWebMcpTool, WebMcpGatePolicy};
-use crate::sanitizer::{CatalogFilterSpec, filter_sales_catalog_value, validate_value_against_output_schema};
+use crate::sanitizer::{
+    CatalogFilterSpec, filter_sales_catalog_value, validate_value_against_output_schema,
+};
 
 use super::sandbox::{DeterministicSalesSandbox, obj_map};
 use super::trajectory::*;
@@ -647,4 +649,3 @@ pub(super) fn run_case_d_idempotency_mutated_replay(origin: &str) -> SalesEvalCa
             .then(|| "idempotency mutated-payload replay check failed".to_string()),
     }
 }
-

@@ -46,10 +46,8 @@ impl McpChild {
     }
 
     fn spawn_multi_caller() -> Result<Self, Box<dyn std::error::Error>> {
-        let settings_path = std::env::temp_dir().join(format!(
-            "webmcp_neg_stress_owasp_{}.md",
-            std::process::id()
-        ));
+        let settings_path =
+            std::env::temp_dir().join(format!("webmcp_neg_stress_owasp_{}.md", std::process::id()));
         std::fs::write(
             &settings_path,
             "```yaml\nrate_limit_max_calls_per_window: 250\nrate_limit_window_secs: 60\ncircuit_breaker_consecutive_failures: 10\nrogue_watchdog_violation_threshold: 20\n```\n",

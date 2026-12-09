@@ -522,4 +522,3 @@ pub(super) fn ingest_directive_mid_chain_failures(
 
     Ok(())
 }
-

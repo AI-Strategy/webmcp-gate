@@ -9,7 +9,7 @@ Across **7 pure Lean 4 proof modules** (`Init` only — zero Mathlib, zero exter
 zero `sorry`, zero `admit`, zero `partial`/`unsafe`, zero `native_decide`, zero `@[extern]`/`@[implemented_by]`/`@[csimp]`,
 and zero custom axioms), `proofs/` mechanizes **269 exported kernel-verified theorems** (**282**
 total including private helper lemmas) aligned 1-to-1 with `src/verified_kernel/` and continuously
-cross-checked via **10,500+ randomized & boundary `proptest` JSONL vectors**
+cross-checked via **16,500+ randomized & boundary `proptest` JSONL vectors**
 (`tests/lean_differential_oracle.rs`) and **15 bit-precise Kani CBMC harnesses**.
 
 ---
@@ -31,11 +31,11 @@ cross-checked via **10,500+ randomized & boundary `proptest` JSONL vectors**
    `@[implemented_by]`, `@[csimp]`, and transitive `CollectAxioms`), plus a `#print axioms` cross-check
    across every exported theorem to reject `sorryAx` or any non-standard axiom outside
    `{propext, Quot.sound, Classical.choice}`.
-3. **Cedar-Style 10,500+ Vector Differential Random Testing (`tests/lean_differential_oracle.rs`)**:
+3. **Cedar-Style 16,500+ Vector Differential Random Testing (`tests/lean_differential_oracle.rs`)**:
    `lake --dir proofs build` compiles the proved computable Lean 4 decision functions directly into
    `proofs/.lake/build/bin/webmcp-spec-oracle[.exe]`. During `cargo test`, Rust spawns the
    SHA-256-verified sidecar (`LeanSpecSidecar::spawn_verified`) in `--batch-jsonl` mode and streams
-   10,500+ `proptest` randomized and boundary JSONL vectors across all domains, asserting 100%
+   16,500+ `proptest` randomized and boundary JSONL vectors across all 13 domains, asserting 100%
    bit-for-bit parity on both `Admit { decision_digest_hex, normalized_code }` and
    `Reject { error_class }`.
 4. **Optional High-Value Runtime Lean 4 Co-Signer (`src/lean_cosigner.rs`, `SOTA-01`)**:
@@ -58,15 +58,15 @@ cross-checked via **10,500+ randomized & boundary `proptest` JSONL vectors**
 | [`WebMcpKernel/SybilAndSlashing.lean`](./WebMcpKernel/SybilAndSlashing.lean) | **24** | Rule #1 gate-signed production `webMcpAuditReceipt` & cross-company KYA attestor prerequisite (`RT-05`, `RT-45`); quotient `PrincipalId` lookup blocking trailing-space slash evasion (`RT-06`); counterparty `SecurityViolation*` quarantine DoS ban (`RT-29`); anti-reputation-armor `min 100` pre-penalty cap (`RT-29`); Dinic `(S, T)` min-cut certificate weak duality & Tarjan SCC wash-ring certificate soundness (`dinic_min_cut_certificate_and_scc_flow_soundness`, `RT2-30`, `RT2-51`, `SOTA-12`); unconditional gate security slash zero dominance (`score = 0, quarantined = true`, `RT-29`); dual-signed epoch transfer quarantine block, `kyaTier = .unverified` reset & debt preservation (`RT-29`); zero autonomous discount when quarantined/wash-flagged (`RT-40`). | `src/reputation/`, `src/verified_kernel/` |
 | [`ArbiterInvariants.lean`](./ArbiterInvariants.lean) | **65** | Reconciled v0.4.0 foundational commercial theorems: GAAP ceiling equivalences, multi-line `CartMandate` conservation, tax-adjusted ZOPA soundness, bilateral single-spend admission, 1-indexed concession-decay termination, pairwise anti-Sybil saturation (`<= 185` across unbounded trades), 8-state A2A terminal irreversibility + persisted `UCP-E-000006` latch, and 4-tier gross-list DoA monotonicity. | `src/negotiation/`, `src/sales/`, `src/reputation/`, `src/a2a/` |
 | [`WebMcpKernel.lean`](./WebMcpKernel.lean) & [`WebMcpKernel/OracleMain.lean`](./WebMcpKernel/OracleMain.lean) | *(exe)* | Umbrella kernel export and zero-glue `Init`-only `--batch-jsonl` Strict I-JSON differential/co-signer executable (`webmcp-spec-oracle v0.5.1`, `RT2-38`) with pure FIPS 180-4 SHA-256 `decision_digest_hex` commitment across all 13 domains (`health`, `types_probe`, `tool_guard`, `sanitizer`, `mandate_a2a`, `negotiation`, `reputation`, `bilateral_deal`, `owasp_guard`, `route_path`, `x402_settlement`, `hnp_three_tier`, `net_terms_credit`). | `src/lean_cosigner.rs`, `tests/lean_differential_oracle.rs` |
-| **Total** | **282** *(269 exported)* | **0 `sorry` / `sorryAx`, 0 custom axioms, 0 `opaque`/`unsafe`/`extern`/`csimp`, 100% `.olean` `Lean.Environment` audited** | |
+| **Total** | **282** | **269 exported kernel-verified theorems (282 total mechanized) — 0 `sorry` / `sorryAx`, 0 custom axioms, 0 `opaque`/`unsafe`/`extern`/`csimp`, 100% `.olean` `Lean.Environment` audited** | |
 
 ---
 
-## Bit-Precise Kani CBMC Harnesses (`src/verified_kernel.rs`)
+## Bit-Precise Kani CBMC Harnesses (`src/verified_kernel/decisions.rs`)
 
 To complement Lean 4's unbounded inductive proofs with bit-exact SAT/SMT verification over concrete
-Rust machine integers (`u8`, `u16`, `u32`, `u64`, `u128`), `src/verified_kernel.rs` commits **8
-`#[cfg(kani)]` proof harnesses**:
+Rust machine integers (`u8`, `u16`, `u32`, `u64`, `u128`), `src/verified_kernel/decisions.rs` commits
+**15 `#[cfg(kani)]` proof harnesses**:
 
 1. `kani_gaap_gross_margin_no_panic_no_undercut` — `u64`/`u128` GAAP ceiling exactness & `cost == 0` guard (`RT-23`).
 2. `kani_gross_doa_4tier_monotonicity_u64` — full 2D monotonicity of `classify_gross_doa_tier` over all `(u16, u64)` inputs (`RT-28`).
@@ -76,6 +76,13 @@ Rust machine integers (`u8`, `u16`, `u32`, `u64`, `u128`), `src/verified_kernel.
 6. `kani_a2a_terminal_and_ucp_latch_irreversible` — absorbing terminal A2A lifecycle states, mandatory AP2/x402 proof, and irreversible `UCP-E-000006` security latch (`RT-01`, `RT-17`).
 7. `kani_reputation_bounded_armor_and_slash_zero` — `[0, 100]` pre-penalty clamp, zero-flow Sybil cap, and gate-slash zero dominance (`RT-29`, `SOTA-12`).
 8. `kani_principal_and_origin_canonical_idempotence` — `PrincipalId` and `CanonicalCallerId` parse idempotence (`RT-06`, `RT-34`).
+9. `kani_decide_ap2_settlement_soundness` — end-to-end AP2 Mandate Triplet settlement admission soundness (`RT2-51`).
+10. `kani_decide_negotiation_move_soundness` — bounded negotiation move validation, concession decay, and GAAP floor soundness (`RT2-34`, `RT2-51`).
+11. `kani_decide_bilateral_deal_strict_expiry` — strict `now_unix >= expires_at_unix` bilateral deal expiry enforcement (`RT2-37`, `RT2-51`).
+12. `kani_decide_x402_settlement_parity_and_expiry` — `x402` challenge/receipt parity, payee binding, and strict expiry (`RT2-11`, `RT2-13`, `RT2-51`).
+13. `kani_hnp_three_tier_structuring_non_bypass` — 3-tier rolling HNP structuring/smurfing budget conservation (`RT2-15`, `RT2-51`).
+14. `kani_net_terms_credit_exposure_conservation` — Net-Terms open credit exposure conservation and bust-out prevention (`RT2-14`, `RT2-51`).
+15. `kani_owasp_guard_and_route_percent_decode_soundness` — monotone OWASP guard admission and `CanonicalRoutePath` percent-decode non-bypass (`RT2-01`, `RT2-04`, `RT2-36`, `RT2-51`).
 
 ---
 
@@ -90,14 +97,14 @@ lake --dir proofs build
 python3 scripts/verify_zero_axioms.py
 ```
 
-### 2. Run the 10,500+ Vector Differential Oracle & Full Rust Suite
+### 2. Run the 16,500+ Vector Differential Oracle & Full Rust Suite
 
 ```bash
 WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --test lean_differential_oracle -- --nocapture
 WEBMCP_REQUIRE_LEAN_ORACLE=1 cargo test --all-targets
 ```
 
-### 3. Run the 8 Kani CBMC Bit-Precise Harnesses (Linux / macOS / WSL2)
+### 3. Run the 15 Kani CBMC Bit-Precise Harnesses (Linux / macOS / WSL2)
 
 ```bash
 cargo install --locked kani-verifier

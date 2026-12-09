@@ -835,7 +835,9 @@ fn parse_strict_tcp_port(raw_origin: &str, port_str: &str) -> Result<u16, WebMcp
     {
         return Err(WebMcpGateError::OriginNotAllowed {
             origin: raw_origin.to_string(),
-            reason: format!("invalid TCP port '{port_str}' (leading zeros and non-digits forbidden)"),
+            reason: format!(
+                "invalid TCP port '{port_str}' (leading zeros and non-digits forbidden)"
+            ),
         });
     }
     let port: u16 = port_str

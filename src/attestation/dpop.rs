@@ -159,9 +159,7 @@ pub(super) fn canonicalize_dpop_htu(raw_htu: &str) -> Result<String, WebMcpGateE
     // double slashes (`//`), and malformed or unnormalized `%XX` percent-encodings in `htu`.
     if let Some((_, port_str)) = authority.rsplit_once(':')
         && !authority.ends_with(']')
-        && (port_str.is_empty()
-            || port_str.starts_with('0')
-            || port_str.parse::<u16>().is_err())
+        && (port_str.is_empty() || port_str.starts_with('0') || port_str.parse::<u16>().is_err())
     {
         return Err(WebMcpGateError::DpopVerificationFailed(format!(
             "invalid or leading-zero port in DPoP 'htu' authority '{authority}' (RT2-48)"
@@ -428,4 +426,3 @@ pub fn verify_dpop_proof(
         claims,
     })
 }
-

@@ -62,7 +62,6 @@ pub struct ReputationScoreBreakdown {
     pub revoked: bool,
 }
 
-
 /// slashes, rolling-window `2 <= k <= 6` flow-conserving wash-trading cycle detection, and
 /// `SOTA-12` Dinic Max-Flow Min-Cut Sybil trust bounding (`RT-05`, `RT-06`, `RT-29`, `SOTA-01`, `SOTA-12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -881,13 +880,11 @@ impl ReputationLedger {
             .insert(attestation.attestation_id.clone());
         self.seen_tx_subject_attestor.insert(dedup_key);
 
-        let buyer_owner_epoch = settlement_binding
-            .map(|b| b.buyer_owner_epoch)
-            .or_else(|| {
-                self.bindings
-                    .get(&receipt.buyer_agent_id)
-                    .map(|b| b.principal_owner_epoch)
-            });
+        let buyer_owner_epoch = settlement_binding.map(|b| b.buyer_owner_epoch).or_else(|| {
+            self.bindings
+                .get(&receipt.buyer_agent_id)
+                .map(|b| b.principal_owner_epoch)
+        });
         let seller_owner_epoch = settlement_binding
             .map(|b| b.seller_owner_epoch)
             .or_else(|| {
@@ -895,13 +892,10 @@ impl ReputationLedger {
                     .get(&receipt.merchant_id)
                     .map(|b| b.principal_owner_epoch)
             });
-        let buyer_company_id = Some(
-            settlement_binding
-                .map_or_else(
-                    || receipt.buyer_company_id.clone(),
-                    |b| b.buyer_company_id.clone(),
-                ),
-        );
+        let buyer_company_id = Some(settlement_binding.map_or_else(
+            || receipt.buyer_company_id.clone(),
+            |b| b.buyer_company_id.clone(),
+        ));
         let seller_company_id = settlement_binding
             .map(|b| b.merchant_company_id.clone())
             .or_else(|| {

@@ -45,7 +45,6 @@
 //!   remaining drain windows), caps buffered CDP event bytes at `8 MiB`, and filters `fromOrigins`
 //!   through [`WebMcpGatePolicy::validate_origin`].
 
-
 mod client;
 mod client_webmcp;
 mod discovery;
@@ -69,24 +68,7 @@ pub use self::ws_frame::{
 
 #[cfg(test)]
 #[allow(unused_imports)]
-use self::{
-    client::*, discovery::*, error_channel::*, js_builders::*, ws_frame::*,
-};
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::collections::{BTreeMap, VecDeque};
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::io::{Read, Write};
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::time::{Duration, Instant};
-#[cfg(test)]
-#[allow(unused_imports)]
-use serde_json::json;
+use self::{client::*, discovery::*, error_channel::*, js_builders::*, ws_frame::*};
 #[cfg(test)]
 #[allow(unused_imports)]
 use crate::error::WebMcpGateError;
@@ -108,6 +90,21 @@ use crate::unicode_guard::{contains_ignore_ascii_case, starts_with_ignore_ascii_
 #[cfg(test)]
 #[allow(unused_imports)]
 use crate::verified_kernel::capabilities::AdmittedToolInvocation;
+#[cfg(test)]
+#[allow(unused_imports)]
+use serde_json::json;
+#[cfg(test)]
+#[allow(unused_imports)]
+use std::collections::{BTreeMap, VecDeque};
+#[cfg(test)]
+#[allow(unused_imports)]
+use std::io::{Read, Write};
+#[cfg(test)]
+#[allow(unused_imports)]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+#[cfg(test)]
+#[allow(unused_imports)]
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -248,7 +245,6 @@ pub struct CdpBrowserProbeReport {
     pub model_context_execute_tool_available: bool,
     pub transport_mode: String,
 }
-
 
 #[cfg(test)]
 mod tests;

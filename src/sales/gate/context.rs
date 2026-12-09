@@ -273,4 +273,3 @@ pub(super) fn build_scoped_hitl_challenge_artifact(
     }
     art
 }
-

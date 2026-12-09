@@ -1706,7 +1706,11 @@ fn rt2_23_neutralizes_list_nested_echoleak_refs_and_leading_zero_entities() {
     );
     assert!(cleaned.contains("[BLOCKED_MARKDOWN_IMAGE host=\"evil.tld\"]"));
     assert!(cleaned.contains("[BLOCKED_MARKDOWN_IMAGE_REF id=\"pixel\" host=\"evil.tld\"]"));
-    assert!(hazards.iter().any(|h| h.contains("blocked_markdown_ref_def")));
+    assert!(
+        hazards
+            .iter()
+            .any(|h| h.contains("blocked_markdown_ref_def"))
+    );
 
     let ordered_beacon = "1. ![p2]\n2. [p2]: https://attacker.example/x.png\n";
     let (cleaned_ord, _) = neutralize_markdown_and_zero_html(ordered_beacon);
@@ -1735,20 +1739,24 @@ fn rt2_23_neutralizes_list_nested_echoleak_refs_and_leading_zero_entities() {
 }
 
 #[test]
-fn rt2_24_scrubs_luhn_pans_http_query_secrets_hex_keys_and_js_escapes() -> Result<(), WebMcpGateError>
-{
+fn rt2_24_scrubs_luhn_pans_http_query_secrets_hex_keys_and_js_escapes()
+-> Result<(), WebMcpGateError> {
     // Synthetic Luhn-valid test PANs (split via concat! for clean hygiene).
     let visa_dashed = concat!("4111", "-1111-", "1111-", "1111");
     let mc_spaced = concat!("5500", " 0000 ", "0000 ", "0004");
     let amex_compact = concat!("3782", "822463", "10005");
-    let pan_text = format!("Cards: {visa_dashed}, {mc_spaced}, {amex_compact}, safe_id=1735689600123");
+    let pan_text =
+        format!("Cards: {visa_dashed}, {mc_spaced}, {amex_compact}, safe_id=1735689600123");
     let (scrubbed_pan, pan_spans) = scrub_secrets_linear(&pan_text);
     assert!(!scrubbed_pan.contains(visa_dashed));
     assert!(!scrubbed_pan.contains(mc_spaced));
     assert!(!scrubbed_pan.contains(amex_compact));
     assert!(scrubbed_pan.contains("safe_id=1735689600123"));
     assert_eq!(
-        pan_spans.iter().filter(|s| s.kind == "PAYMENT_CARD_PAN").count(),
+        pan_spans
+            .iter()
+            .filter(|s| s.kind == "PAYMENT_CARD_PAN")
+            .count(),
         3
     );
 
@@ -1770,7 +1778,14 @@ fn rt2_24_scrubs_luhn_pans_http_query_secrets_hex_keys_and_js_escapes() -> Resul
     assert!(hex_spans.iter().any(|s| s.kind == "HEX_SECRET_TOKEN"));
 
     // Plain-text `\x5f` and `\u{5f}` escaped synthetic secrets decoded & redacted.
-    let escaped_tok = concat!("Error: ", "sk", "\\x5f", "live", "\\u{5f}", "1234567890abcdef12345678");
+    let escaped_tok = concat!(
+        "Error: ",
+        "sk",
+        "\\x5f",
+        "live",
+        "\\u{5f}",
+        "1234567890abcdef12345678"
+    );
     let out = sanitize_output_pipeline(
         "https://shop.example.com",
         "checkout",

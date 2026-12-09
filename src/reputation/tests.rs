@@ -4992,9 +4992,15 @@ fn rt2_30_unified_micro_usd_catches_cross_currency_usd_eur_gbp_wash_rings()
 
     // 3-hop tri-currency wash ring: A --($100 USD)--> B --(€95 EUR)--> C --(£80 GBP)--> A.
     let legs = [
-        ("tx-fx-1", "fxwash-a", "fxwash-b", 10_000_u64, "USD", &a, 0_u64),
-        ("tx-fx-2", "fxwash-b", "fxwash-c", 9_500_u64, "EUR", &b, 60_u64),
-        ("tx-fx-3", "fxwash-c", "fxwash-a", 8_000_u64, "GBP", &c, 120_u64),
+        (
+            "tx-fx-1", "fxwash-a", "fxwash-b", 10_000_u64, "USD", &a, 0_u64,
+        ),
+        (
+            "tx-fx-2", "fxwash-b", "fxwash-c", 9_500_u64, "EUR", &b, 60_u64,
+        ),
+        (
+            "tx-fx-3", "fxwash-c", "fxwash-a", 8_000_u64, "GBP", &c, 120_u64,
+        ),
     ];
     for (tx_id, buyer, seller, amt, ccy, buyer_key, offset) in legs {
         let rec = make_sequenced_settlement_receipt(
@@ -5024,7 +5030,10 @@ fn rt2_30_unified_micro_usd_catches_cross_currency_usd_eur_gbp_wash_rings()
 
     for name in ["fxwash-a", "fxwash-b", "fxwash-c"] {
         let bd = ledger.evaluate_agent_reputation(name)?;
-        assert!(bd.wash_trading_flagged, "{name} must be flagged for cross-currency wash");
+        assert!(
+            bd.wash_trading_flagged,
+            "{name} must be flagged for cross-currency wash"
+        );
         assert!(!bd.wash_trading_cycles.is_empty());
         assert_eq!(bd.score, 40); // 60 KYB prior + 0 circular gain - 20 wash penalty
         assert_eq!(
@@ -5078,12 +5087,19 @@ fn rt2_30_tarjan_scc_catches_k8_long_cycle_diamond_split_flow_kickback_and_90d_s
             now + (i as u64) * 100 + 5,
             &k8_keys[i],
         )?;
-        ledger_k8.record_receipt_backed_attestation(att, &rec, &k8_keys[i].verifying_key_bytes())?;
+        ledger_k8.record_receipt_backed_attestation(
+            att,
+            &rec,
+            &k8_keys[i].verifying_key_bytes(),
+        )?;
     }
     for name in &k8_names {
         let pid = PrincipalId::parse(name)?;
         let detail = ledger_k8.detect_wash_trading_for_agent_detailed(&pid, 1);
-        assert!(detail.flagged && detail.scc_flagged, "{name} must be flagged by Tarjan SCC");
+        assert!(
+            detail.flagged && detail.scc_flagged,
+            "{name} must be flagged by Tarjan SCC"
+        );
         let bd = ledger_k8.evaluate_agent_reputation(name)?;
         assert!(bd.wash_trading_flagged);
         assert_eq!(bd.wash_trading_cycles[0].len(), 9); // 8 unique nodes + closing node
@@ -5139,7 +5155,10 @@ fn rt2_30_tarjan_scc_catches_k8_long_cycle_diamond_split_flow_kickback_and_90d_s
     }
     for &name in &d_names {
         let bd = ledger_diamond.evaluate_agent_reputation(name)?;
-        assert!(bd.wash_trading_flagged, "diamond split-flow node {name} must be flagged");
+        assert!(
+            bd.wash_trading_flagged,
+            "diamond split-flow node {name} must be flagged"
+        );
         assert_eq!(bd.score, 40);
     }
 
@@ -5159,20 +5178,61 @@ fn rt2_30_tarjan_scc_catches_k8_long_cycle_diamond_split_flow_kickback_and_90d_s
         KyaVerificationTier::VerifiedEnterpriseKyb,
         &kb_b,
     ))?;
-    let r1 = make_sequenced_settlement_receipt("tx-kb-1", "kb-a", "kb_a_co", "kb-b", 100_000, "USD", now, &gate)?;
+    let r1 = make_sequenced_settlement_receipt(
+        "tx-kb-1", "kb-a", "kb_a_co", "kb-b", 100_000, "USD", now, &gate,
+    )?;
     ledger_kb.record_receipt_backed_attestation(
-        make_signed_attestation("att-kb-1", "kb-b", ReputationRole::Seller, 1, "kb-a", &r1, 10_000, vec![], now + 5, &kb_a)?,
+        make_signed_attestation(
+            "att-kb-1",
+            "kb-b",
+            ReputationRole::Seller,
+            1,
+            "kb-a",
+            &r1,
+            10_000,
+            vec![],
+            now + 5,
+            &kb_a,
+        )?,
         &r1,
         &kb_a.verifying_key_bytes(),
     )?;
-    let r2 = make_sequenced_settlement_receipt("tx-kb-2", "kb-b", "kb_b_co", "kb-a", 65_000, "USD", now + 60, &gate)?;
+    let r2 = make_sequenced_settlement_receipt(
+        "tx-kb-2",
+        "kb-b",
+        "kb_b_co",
+        "kb-a",
+        65_000,
+        "USD",
+        now + 60,
+        &gate,
+    )?;
     ledger_kb.record_receipt_backed_attestation(
-        make_signed_attestation("att-kb-2", "kb-a", ReputationRole::Seller, 1, "kb-b", &r2, 10_000, vec![], now + 65, &kb_b)?,
+        make_signed_attestation(
+            "att-kb-2",
+            "kb-a",
+            ReputationRole::Seller,
+            1,
+            "kb-b",
+            &r2,
+            10_000,
+            vec![],
+            now + 65,
+            &kb_b,
+        )?,
         &r2,
         &kb_b.verifying_key_bytes(),
     )?;
-    assert!(ledger_kb.evaluate_agent_reputation("kb-a")?.wash_trading_flagged);
-    assert!(ledger_kb.evaluate_agent_reputation("kb-b")?.wash_trading_flagged);
+    assert!(
+        ledger_kb
+            .evaluate_agent_reputation("kb-a")?
+            .wash_trading_flagged
+    );
+    assert!(
+        ledger_kb
+            .evaluate_agent_reputation("kb-b")?
+            .wash_trading_flagged
+    );
 
     // 4. Slow-burn 70-day ring (35d spacing, > 30d window, <= 90d macro window): caught by 90d Tarjan SCC!
     let mut ledger_slow = make_ledger_with_gate(&gate)?;
@@ -5213,11 +5273,18 @@ fn rt2_30_tarjan_scc_catches_k8_long_cycle_diamond_split_flow_kickback_and_90d_s
             ts + 10,
             &sb_keys[i],
         )?;
-        ledger_slow.record_receipt_backed_attestation(att, &rec, &sb_keys[i].verifying_key_bytes())?;
+        ledger_slow.record_receipt_backed_attestation(
+            att,
+            &rec,
+            &sb_keys[i].verifying_key_bytes(),
+        )?;
     }
     for name in sb_names {
         let bd = ledger_slow.evaluate_agent_reputation(name)?;
-        assert!(bd.wash_trading_flagged, "slow-burn 70d node {name} must be caught by 90d SCC");
+        assert!(
+            bd.wash_trading_flagged,
+            "slow-burn 70d node {name} must be caught by 90d SCC"
+        );
     }
     Ok(())
 }
@@ -5245,7 +5312,10 @@ fn rt2_30_fail_closed_dfs_budget_saturation_taints_subject_edges() -> Result<(),
         &mut circular_txs,
         &mut saturated_budget,
     );
-    assert!(exhausted, "saturated DFS budget on 2-core vertex must fail closed");
+    assert!(
+        exhausted,
+        "saturated DFS budget on 2-core vertex must fail closed"
+    );
     assert!(circular_txs.contains("tx-sat-01"));
     assert!(circular_txs.contains("tx-sat-10"));
     Ok(())
@@ -5330,15 +5400,55 @@ fn rt2_30_hop_decayed_split_node_dinic_blocks_multi_sink_cloning_did_web_2hop_an
         KyaVerificationTier::Unverified,
         &target,
     ))?;
-    let r_dr = make_sequenced_settlement_receipt("tx-dr", "did-anchor", "did_anchor_co", "did-relay", 2_000, "USD", now, &gate)?;
+    let r_dr = make_sequenced_settlement_receipt(
+        "tx-dr",
+        "did-anchor",
+        "did_anchor_co",
+        "did-relay",
+        2_000,
+        "USD",
+        now,
+        &gate,
+    )?;
     did_ledger.record_receipt_backed_attestation(
-        make_signed_attestation("att-dr", "did-relay", ReputationRole::Seller, 1, "did-anchor", &r_dr, 10_000, vec![], now + 1, &did_a)?,
+        make_signed_attestation(
+            "att-dr",
+            "did-relay",
+            ReputationRole::Seller,
+            1,
+            "did-anchor",
+            &r_dr,
+            10_000,
+            vec![],
+            now + 1,
+            &did_a,
+        )?,
         &r_dr,
         &did_a.verifying_key_bytes(),
     )?;
-    let r_rt = make_sequenced_settlement_receipt("tx-rt", "did-relay", "did_relay_co", "did-target", 2_000, "USD", now + 10, &gate)?;
+    let r_rt = make_sequenced_settlement_receipt(
+        "tx-rt",
+        "did-relay",
+        "did_relay_co",
+        "did-target",
+        2_000,
+        "USD",
+        now + 10,
+        &gate,
+    )?;
     did_ledger.record_receipt_backed_attestation(
-        make_signed_attestation("att-rt", "did-target", ReputationRole::Seller, 1, "did-relay", &r_rt, 10_000, vec![], now + 11, &relay)?,
+        make_signed_attestation(
+            "att-rt",
+            "did-target",
+            ReputationRole::Seller,
+            1,
+            "did-relay",
+            &r_rt,
+            10_000,
+            vec![],
+            now + 11,
+            &relay,
+        )?,
         &r_rt,
         &relay.verifying_key_bytes(),
     )?;
@@ -5535,7 +5645,10 @@ fn rt2_31_settlement_time_company_epoch_binding_blocks_self_dealing_dispute_fron
         &seller_k1,
         &seller_k2,
     )?;
-    assert_eq!(ledger.transfer_principal_owner_signed(&seller_xfer, now + 50)?, 2);
+    assert_eq!(
+        ledger.transfer_principal_owner_signed(&seller_xfer, now + 50)?,
+        2
+    );
 
     // 2a. Held-back receipt (`now + 30 < epoch_start now + 50`) stamped at epoch 2 MUST be REJECTED:
     let held_back_pos = make_signed_attestation(
@@ -5668,7 +5781,12 @@ fn rt2_31_settlement_time_company_epoch_binding_blocks_self_dealing_dispute_fron
             reason: e.to_string(),
         }
     })?;
-    assert_eq!(round_tripped.evaluate_agent_reputation("rt231-seller")?.score, 0);
+    assert_eq!(
+        round_tripped
+            .evaluate_agent_reputation("rt231-seller")?
+            .score,
+        0
+    );
     Ok(())
 }
 
@@ -5687,7 +5805,11 @@ fn rt2_49_signed_fx_rate_table_verifies_ed25519_enforces_expiry_and_fails_closed
     rates.insert(CurrencyCode::KWD, 3_300_u128);
 
     // Strict conversion fails closed before any FxRateTable is installed for non-USD, while USD/USDC succeed.
-    assert!(ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now).is_err());
+    assert!(
+        ledger
+            .strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now)
+            .is_err()
+    );
     assert_eq!(
         ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::USD, now)?,
         10_000_000
@@ -5698,23 +5820,52 @@ fn rt2_49_signed_fx_rate_table_verifies_ed25519_enforces_expiry_and_fails_closed
     );
 
     // Reject TTL > 24h (`MAX_FX_RATE_TABLE_TTL_SECS`) and `expires_at <= issued_at`.
-    assert!(FxRateTable::seal_and_sign("fx-bad-ttl", rates.clone(), now, now + MAX_FX_RATE_TABLE_TTL_SECS + 1, &gate).is_err());
+    assert!(
+        FxRateTable::seal_and_sign(
+            "fx-bad-ttl",
+            rates.clone(),
+            now,
+            now + MAX_FX_RATE_TABLE_TTL_SECS + 1,
+            &gate
+        )
+        .is_err()
+    );
     assert!(FxRateTable::seal_and_sign("fx-bad-exp", rates.clone(), now, now, &gate).is_err());
 
     // Seal valid 1h FxRateTable with trusted gate.
-    let table = FxRateTable::seal_and_sign("fx-2026-12-08-01", rates.clone(), now, now + 3_600, &gate)?;
+    let table =
+        FxRateTable::seal_and_sign("fx-2026-12-08-01", rates.clone(), now, now + 3_600, &gate)?;
     // Reject untrusted signer.
-    let rogue_table = FxRateTable::seal_and_sign("fx-rogue", rates.clone(), now, now + 3_600, &rogue_gate)?;
-    assert!(ledger.install_signed_fx_rate_table(rogue_table, now + 10).is_err());
+    let rogue_table =
+        FxRateTable::seal_and_sign("fx-rogue", rates.clone(), now, now + 3_600, &rogue_gate)?;
+    assert!(
+        ledger
+            .install_signed_fx_rate_table(rogue_table, now + 10)
+            .is_err()
+    );
 
     // Reject tampered multiplier after signing.
     let mut tampered = table.clone();
-    tampered.minor_unit_to_micro_usd.insert(CurrencyCode::EUR, 99_999);
-    assert!(ledger.install_signed_fx_rate_table(tampered, now + 10).is_err());
+    tampered
+        .minor_unit_to_micro_usd
+        .insert(CurrencyCode::EUR, 99_999);
+    assert!(
+        ledger
+            .install_signed_fx_rate_table(tampered, now + 10)
+            .is_err()
+    );
 
     // Reject future-dated (`now_unix < issued_at`) and expired (`now_unix >= expires_at`).
-    assert!(ledger.install_signed_fx_rate_table(table.clone(), now - 1).is_err());
-    assert!(ledger.install_signed_fx_rate_table(table.clone(), now + 3_600).is_err());
+    assert!(
+        ledger
+            .install_signed_fx_rate_table(table.clone(), now - 1)
+            .is_err()
+    );
+    assert!(
+        ledger
+            .install_signed_fx_rate_table(table.clone(), now + 3_600)
+            .is_err()
+    );
 
     // Install fresh verified table and verify exact integer conversions.
     ledger.install_signed_fx_rate_table(table, now + 100)?;
@@ -5727,7 +5878,11 @@ fn rt2_49_signed_fx_rate_table_verifies_ed25519_enforces_expiry_and_fails_closed
         13_000_000
     );
     // Strict conversion MUST fail closed once `now_unix >= expires_at_unix`!
-    assert!(ledger.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now + 3_600).is_err());
+    assert!(
+        ledger
+            .strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now + 3_600)
+            .is_err()
+    );
 
     // Snapshot round-trip preserves and cryptographically re-verifies `fx_rate_table`.
     let snap = serde_json::to_string(&ledger).map_err(|e| {
@@ -5735,11 +5890,10 @@ fn rt2_49_signed_fx_rate_table_verifies_ed25519_enforces_expiry_and_fails_closed
             reason: e.to_string(),
         }
     })?;
-    let loaded: ReputationLedger = serde_json::from_str(&snap).map_err(|e| {
-        WebMcpGateError::ReputationIntegrityViolation {
+    let loaded: ReputationLedger =
+        serde_json::from_str(&snap).map_err(|e| WebMcpGateError::ReputationIntegrityViolation {
             reason: e.to_string(),
-        }
-    })?;
+        })?;
     assert!(loaded.fx_rate_table().is_some());
     assert_eq!(
         loaded.strict_settlement_to_micro_usd(1_000, CurrencyCode::EUR, now + 200)?,
@@ -5775,7 +5929,10 @@ fn rt2_14_credit_policy_bounds_net_terms_exposure_and_flags_2x_velocity_bustout(
     }
 
     // Buyer pays $15 to s1 and $15 to s2 ($30 total upfront history -> reaches Net-Terms score 80).
-    for (idx, (sn, sk)) in [("rt214-s1", &s1), ("rt214-s2", &s2)].into_iter().enumerate() {
+    for (idx, (sn, sk)) in [("rt214-s1", &s1), ("rt214-s2", &s2)]
+        .into_iter()
+        .enumerate()
+    {
         let r = make_sequenced_settlement_receipt(
             &format!("tx-c14-{idx}"),
             "rt214-buyer",
@@ -5808,7 +5965,12 @@ fn rt2_14_credit_policy_bounds_net_terms_exposure_and_flags_2x_velocity_bustout(
     );
     // Trailing avg order is $15 (`15_000_000` micro-USD): $30 (`2x`) does not trigger velocity HITL,
     // while $30.01 (`> 2x`) MUST trigger CFO/Deal-Desk HITL!
-    assert!(!policy.requires_credit_velocity_hitl("rt214-buyer", 30_000_000, now + 100, &ledger)?);
+    assert!(!policy.requires_credit_velocity_hitl(
+        "rt214-buyer",
+        30_000_000,
+        now + 100,
+        &ledger
+    )?);
     assert!(policy.requires_credit_velocity_hitl("rt214-buyer", 30_010_000, now + 100, &ledger)?);
     Ok(())
 }

@@ -23,7 +23,6 @@ mod tests;
 pub use self::batches::*;
 pub use self::compliance_and_http::*;
 
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -263,13 +262,12 @@ pub(super) fn extract_validated_score_0_4(
                 .transpose()?
                 .unwrap_or(0);
             let p34_bps = p3_bps.saturating_add(p4_bps);
-            let tail_alert_bps = if p4_bps >= MAX_SCORE_LEVEL4_TAIL_BPS
-                || p34_bps >= MAX_SCORE_LEVEL3_4_TAIL_BPS
-            {
-                p4_bps.max(p34_bps)
-            } else {
-                0
-            };
+            let tail_alert_bps =
+                if p4_bps >= MAX_SCORE_LEVEL4_TAIL_BPS || p34_bps >= MAX_SCORE_LEVEL3_4_TAIL_BPS {
+                    p4_bps.max(p34_bps)
+                } else {
+                    0
+                };
             Ok((score_bps, conf_bps, tail_alert_bps))
         }
         _ => Err(decision_err(format!(
@@ -921,9 +919,7 @@ pub fn evaluate_pre_checkout_response(
     // `"human_desk"`, `"info_only"`, `"draft_quote"`, and `"counter_offer"` all escalate.
     if route != "checkout_ready" {
         return Ok(SalesTriageAction::EscalateToHitl {
-            reason: format!(
-                "Gemini Decision 1 routed interaction to non-checkout route '{route}'"
-            ),
+            reason: format!("Gemini Decision 1 routed interaction to non-checkout route '{route}'"),
             trigger_bps: route_conf_bps,
         });
     }
@@ -1066,4 +1062,3 @@ impl<T: GeminiDecisionTransport> GeminiDecisionClassifier<T> {
         evaluate_decision_batch_response(kind, &response, self.thresholds)
     }
 }
-

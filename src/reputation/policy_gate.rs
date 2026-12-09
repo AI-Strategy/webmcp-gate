@@ -522,8 +522,11 @@ impl ReputationTrustPolicy {
         ledger: &ReputationLedger,
     ) -> Result<u128, WebMcpGateError> {
         let buyer_pid = PrincipalId::parse(buyer_id)?;
-        let decision =
-            self.evaluate_buyer_for_seller(buyer_pid.as_str(), SalesPaymentRail::InvoiceNetTerms, ledger)?;
+        let decision = self.evaluate_buyer_for_seller(
+            buyer_pid.as_str(),
+            SalesPaymentRail::InvoiceNetTerms,
+            ledger,
+        )?;
         if !matches!(
             decision,
             BuyerCreditDecision::UnlockNetTermsAndDiscounts { .. }
@@ -532,9 +535,8 @@ impl ReputationTrustPolicy {
         }
         let trailing_90d =
             ledger.trailing_paid_upfront_micro_usd(&buyer_pid, now_unix, WASH_MACRO_WINDOW_SECS);
-        let volume_bounded = trailing_90d
-            .saturating_mul(u128::from(self.credit_multiplier_bps))
-            / DINIC_BPS_DENOM;
+        let volume_bounded =
+            trailing_90d.saturating_mul(u128::from(self.credit_multiplier_bps)) / DINIC_BPS_DENOM;
         Ok(self.max_open_credit_micro_usd.min(volume_bounded))
     }
 

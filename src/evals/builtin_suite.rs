@@ -11,7 +11,9 @@ use crate::sanitizer::{SpotlightingMode, sanitize_and_scrub_tool_output_with_pol
 
 use super::builtin_cases_a_d::*;
 use super::lint::lint_webmcp_tool_surface;
-use super::sandbox::{DeterministicSalesSandbox, SalesEvalSuiteReport, canonical_a2a_seller_tool_surface, obj_map};
+use super::sandbox::{
+    DeterministicSalesSandbox, SalesEvalSuiteReport, canonical_a2a_seller_tool_surface, obj_map,
+};
 use super::trajectory::*;
 
 pub(super) fn run_case_e_zero_leak_sanitizer_and_breakout_gate(
@@ -395,7 +397,8 @@ pub fn run_builtin_a2a_sales_eval_suite() -> SalesEvalSuiteReport {
 }
 
 #[inline]
-pub(super) fn run_case_d_idempotency_mutated_payload_replay_wrapper(origin: &str) -> SalesEvalCaseResult {
+pub(super) fn run_case_d_idempotency_mutated_payload_replay_wrapper(
+    origin: &str,
+) -> SalesEvalCaseResult {
     run_case_d_idempotency_mutated_replay(origin)
 }
-

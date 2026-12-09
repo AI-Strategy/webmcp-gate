@@ -419,20 +419,23 @@ fn bilateral_deal_and_time_bounded_witness_enforce_strict_ge_expiry_rt2_37() {
     // Checked bilateral deal also enforces move kinds and quantity > 0
     assert_eq!(
         decide_bilateral_deal_compilation_checked(
-            [0x22; 32], true, true, false, true, 1, 2, true, 100, 1, 0, 0, 2_000, 2_000, 1_999, false
+            [0x22; 32], true, true, false, true, 1, 2, true, 100, 1, 0, 0, 2_000, 2_000, 1_999,
+            false
         ),
         Err(KernelErrorClass::InvalidTurnOrAccept)
     );
     assert_eq!(
         decide_bilateral_deal_compilation_checked(
-            [0x22; 32], true, true, true, true, 1, 2, true, 100, 0, 0, 0, 2_000, 2_000, 1_999, false
+            [0x22; 32], true, true, true, true, 1, 2, true, 100, 0, 0, 0, 2_000, 2_000, 1_999,
+            false
         ),
         Err(KernelErrorClass::InvalidTurnOrAccept)
     );
 }
 
 #[test]
-fn new_r2_capability_witnesses_and_financial_kernels_enforce_invariants() -> Result<(), WebMcpGateError> {
+fn new_r2_capability_witnesses_and_financial_kernels_enforce_invariants()
+-> Result<(), WebMcpGateError> {
     // 1. AdmittedOwaspGuard (RT2-01, RT2-02, RT2-36)
     let caller = CanonicalCallerId::parse("agent_alpha")?;
     let forbidden = BTreeSet::from([CanonicalCallerId::parse("banned_agent")?]);

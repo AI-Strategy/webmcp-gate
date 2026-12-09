@@ -325,9 +325,7 @@ pub(super) fn extract_normalized_http_origin(raw_uri: &str) -> Result<String, We
     }
     if let Some((_, port_str)) = authority.rsplit_once(':')
         && !authority.ends_with(']')
-        && (port_str.is_empty()
-            || port_str.starts_with('0')
-            || port_str.parse::<u16>().is_err())
+        && (port_str.is_empty() || port_str.starts_with('0') || port_str.parse::<u16>().is_err())
     {
         return Err(WebMcpGateError::DpopVerificationFailed(format!(
             "invalid or leading-zero port in DPoP target URI authority '{authority}' (RT2-17)"
@@ -992,12 +990,13 @@ impl A2aTaskStore {
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
         let token = mint_csprng_hex128("rtok")?;
-        self.unowned_auth_resume_tokens.try_insert_no_live_eviction(
-            task_id.to_string(),
-            token.clone(),
-            now_unix,
-            "A2aTaskStore::unowned_auth_resume_tokens",
-        )?;
+        self.unowned_auth_resume_tokens
+            .try_insert_no_live_eviction(
+                task_id.to_string(),
+                token.clone(),
+                now_unix,
+                "A2aTaskStore::unowned_auth_resume_tokens",
+            )?;
         Ok(token)
     }
 
@@ -1036,14 +1035,11 @@ impl A2aTaskStore {
                 !t.status.state.is_terminal()
                     && t.owner_company_id.is_none()
                     && !self.task_owners.contains_key(*id)
-                    && self
-                        .task_created_at
-                        .get(*id)
-                        .is_some_and(|&created| {
-                            created > 0
-                                && now_unix.saturating_sub(created)
-                                    >= UNOWNED_NON_TERMINAL_TASK_TTL_SECS
-                        })
+                    && self.task_created_at.get(*id).is_some_and(|&created| {
+                        created > 0
+                            && now_unix.saturating_sub(created)
+                                >= UNOWNED_NON_TERMINAL_TASK_TTL_SECS
+                    })
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1249,8 +1245,9 @@ impl A2aTaskStore {
         if task.status.state == TaskState::AuthRequired {
             let key = task_id.to_string();
             if let Some(expected_tok) = self.unowned_auth_resume_tokens.get_at(&key, now_unix) {
-                return resume_token
-                    .is_some_and(|supplied| ct_eq_bytes(supplied.as_bytes(), expected_tok.as_bytes()));
+                return resume_token.is_some_and(|supplied| {
+                    ct_eq_bytes(supplied.as_bytes(), expected_tok.as_bytes())
+                });
             }
             // Fail closed if an unowned `AuthRequired` task has no active resume token and the
             // caller did not present a valid token unless the store explicitly permits legacy

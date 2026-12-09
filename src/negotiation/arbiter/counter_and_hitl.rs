@@ -8,8 +8,8 @@ use crate::types::{CompanyId, PrincipalId};
 use crate::verified_kernel::capabilities::ValidatedNegotiationMove;
 use crate::verified_kernel::{concession_cap_for_round_1indexed, decide_negotiation_move};
 
-use crate::negotiation::*;
 use super::engine::{quantize_buyer_discount_on_grid, quantize_seller_discount_on_grid};
+use crate::negotiation::*;
 
 impl NegotiationArbiter {
     pub(in crate::negotiation) fn mint_negotiation_move_witness(
@@ -206,8 +206,9 @@ impl NegotiationArbiter {
         if approver_vk == agent_signer.verifying_key_bytes() {
             return Err(WebMcpGateError::GovernanceEscalationRequired {
                 required_role: ticket.approved_doa_tier.as_role_str().to_string(),
-                reason: "DoA approver verifying key must be distinct from agent_signer key (RT2-27)"
-                    .to_string(),
+                reason:
+                    "DoA approver verifying key must be distinct from agent_signer key (RT2-27)"
+                        .to_string(),
             });
         }
 
@@ -381,21 +382,22 @@ impl NegotiationArbiter {
             });
         }
 
-        let record_failure_and_check_lockout = |sess: &mut NegotiationSession, err: WebMcpGateError| {
-            sess.round_retry_count = sess.round_retry_count.saturating_add(1);
-            sess.total_rejected_retries = sess.total_rejected_retries.saturating_add(1);
-            if sess.round_retry_count > MAX_ADVISOR_RETRIES_PER_ROUND
-                || sess.total_rejected_retries > MAX_SESSION_TOTAL_RETRIES
-            {
-                sess.lifecycle = SessionLifecycle::WalkedAway;
-                return WebMcpGateError::NegotiationPolicyViolation {
-                    reason: PolicyViolationCode::SessionLockedMaxRetries
-                        .as_str()
-                        .to_string(),
-                };
-            }
-            err
-        };
+        let record_failure_and_check_lockout =
+            |sess: &mut NegotiationSession, err: WebMcpGateError| {
+                sess.round_retry_count = sess.round_retry_count.saturating_add(1);
+                sess.total_rejected_retries = sess.total_rejected_retries.saturating_add(1);
+                if sess.round_retry_count > MAX_ADVISOR_RETRIES_PER_ROUND
+                    || sess.total_rejected_retries > MAX_SESSION_TOTAL_RETRIES
+                {
+                    sess.lifecycle = SessionLifecycle::WalkedAway;
+                    return WebMcpGateError::NegotiationPolicyViolation {
+                        reason: PolicyViolationCode::SessionLockedMaxRetries
+                            .as_str()
+                            .to_string(),
+                    };
+                }
+                err
+            };
 
         if spent_tickets.is_spent(company_id, &doa_ticket.ticket_id, now_unix)
             || session.spent_doa_ticket_ids.contains(&doa_ticket.ticket_id)
@@ -862,8 +864,8 @@ impl NegotiationArbiter {
                 let min_discount_q = min_discount_for_batna
                     .div_ceil(CONCESSION_TICK_QUANTIZATION_BPS)
                     .saturating_mul(CONCESSION_TICK_QUANTIZATION_BPS);
-                let upper_cap_q =
-                    (upper_cap / CONCESSION_TICK_QUANTIZATION_BPS) * CONCESSION_TICK_QUANTIZATION_BPS;
+                let upper_cap_q = (upper_cap / CONCESSION_TICK_QUANTIZATION_BPS)
+                    * CONCESSION_TICK_QUANTIZATION_BPS;
 
                 if min_discount_q > upper_cap_q {
                     return Ok(GeminiAdvisorMove {
@@ -1080,7 +1082,10 @@ impl NegotiationArbiter {
     }
 }
 
-pub(in crate::negotiation) fn max_discount_bps_preserving_min_unit(list_unit: u64, min_unit: u64) -> u16 {
+pub(in crate::negotiation) fn max_discount_bps_preserving_min_unit(
+    list_unit: u64,
+    min_unit: u64,
+) -> u16 {
     if list_unit == 0 || min_unit >= list_unit {
         return 0;
     }
@@ -1092,7 +1097,10 @@ pub(in crate::negotiation) fn max_discount_bps_preserving_min_unit(list_unit: u6
     u16::try_from(d).unwrap_or(0)
 }
 
-pub(in crate::negotiation) fn min_discount_bps_meeting_max_unit(list_unit: u64, max_unit: u64) -> u16 {
+pub(in crate::negotiation) fn min_discount_bps_meeting_max_unit(
+    list_unit: u64,
+    max_unit: u64,
+) -> u16 {
     if list_unit == 0 || max_unit >= list_unit {
         return 0;
     }

@@ -277,4 +277,3 @@ pub(super) fn parse_webmcp_lifecycle_event(ev: &Value) -> Option<WebMcpLifecycle
         _ => None,
     }
 }
-

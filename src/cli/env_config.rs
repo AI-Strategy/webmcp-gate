@@ -37,7 +37,9 @@ pub(super) fn parse_authenticated_caller_env_os(
     Ok(Some(HostAuthenticatedPrincipal::parse(raw)?))
 }
 
-pub(super) fn parse_forbidden_callers_env_os(os_val: &OsStr) -> Result<BTreeSet<String>, WebMcpGateError> {
+pub(super) fn parse_forbidden_callers_env_os(
+    os_val: &OsStr,
+) -> Result<BTreeSet<String>, WebMcpGateError> {
     let raw = os_val
         .to_str()
         .ok_or_else(|| WebMcpGateError::CanonicalIdentifierInvalid {

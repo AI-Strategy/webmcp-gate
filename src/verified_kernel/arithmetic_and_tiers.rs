@@ -755,4 +755,3 @@ pub const fn decode_unreserved_percent_byte(hi: u8, lo: u8) -> Option<u8> {
         None
     }
 }
-

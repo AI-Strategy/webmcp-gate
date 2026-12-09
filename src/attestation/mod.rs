@@ -24,12 +24,11 @@
 //!   [`verify_dpop_proof`] bind HTTP method (`htm`), target URI (`htu`), freshness (`iat`),
 //!   SHA-256 access-token hash (`ath`), and anti-replay (`jti`) to KYA Ed25519 keys.
 
-
 mod dpop;
 mod merkle_worm;
-mod worm;
 #[cfg(test)]
 mod tests;
+mod worm;
 
 pub use self::dpop::*;
 pub use self::merkle_worm::*;
@@ -860,4 +859,3 @@ impl WebAuthnPasskeyRecord {
         Ok(())
     }
 }
-

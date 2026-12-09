@@ -11,9 +11,7 @@ use crate::unicode_guard::contains_ignore_ascii_case;
 
 use super::client::LoopbackCdpClient;
 use super::error_channel::is_cdp_method_not_found;
-use super::{
-    CdpBrowserProbeReport, CdpTargetInfo, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
-};
+use super::{CdpBrowserProbeReport, CdpTargetInfo, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES};
 
 pub(super) fn parse_loopback_socket_addr(
     endpoint: &ValidatedLoopbackCdpEndpoint,
@@ -46,7 +44,10 @@ pub(super) fn parse_loopback_socket_addr(
     }
 }
 
-pub(super) fn remaining_timeout(deadline: Instant, context: &str) -> Result<Duration, WebMcpGateError> {
+pub(super) fn remaining_timeout(
+    deadline: Instant,
+    context: &str,
+) -> Result<Duration, WebMcpGateError> {
     let now = Instant::now();
     if now >= deadline {
         return Err(WebMcpGateError::CdpTransport(format!(
@@ -614,8 +615,11 @@ pub fn probe_loopback_cdp_browser(
   hasExecuteTool: Boolean(typeof document !== 'undefined' && document.modelContext && typeof document.modelContext.executeTool === 'function'),
   origin: typeof location !== 'undefined' ? String(location.origin || '') : ''
 }))()"#;
-            match client.evaluate_async_json_in_context_with_timeout(probe_js, Some(ctx_id), eval_rem)
-            {
+            match client.evaluate_async_json_in_context_with_timeout(
+                probe_js,
+                Some(ctx_id),
+                eval_rem,
+            ) {
                 Ok(probe_val) => {
                     model_context_available = probe_val
                         .get("hasModelContext")

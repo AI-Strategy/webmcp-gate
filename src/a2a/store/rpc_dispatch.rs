@@ -1,9 +1,9 @@
 use serde_json::Value;
 
-use crate::a2a::*;
-use crate::sales::reject_confused_deputy_metadata;
 use super::directives::*;
 use super::working_step::*;
+use crate::a2a::*;
+use crate::sales::reject_confused_deputy_metadata;
 
 pub fn handle_a2a_jsonrpc_str_with_context(
     raw_json: &str,
@@ -156,7 +156,8 @@ pub fn handle_a2a_jsonrpc_with_context(
                     _ => None,
                 };
                 let effective_caller = ctx.caller.as_ref().or(inline_caller_opt);
-                let resume_token = str_field(&separated.effective, &["resumeToken", "resume_token"]);
+                let resume_token =
+                    str_field(&separated.effective, &["resumeToken", "resume_token"]);
 
                 if !store.verify_task_access_with_resume_token(
                     &existing_id,
@@ -610,7 +611,8 @@ pub fn handle_a2a_jsonrpc(req: &Value, store: &mut A2aTaskStore) -> Value {
             let server_tariff = store.server_x402_tariff.clone();
 
             if let Some(existing_id) = target_task_id {
-                let resume_token = str_field(&separated.effective, &["resumeToken", "resume_token"]);
+                let resume_token =
+                    str_field(&separated.effective, &["resumeToken", "resume_token"]);
                 let access_ok = if store
                     .unowned_auth_resume_tokens
                     .contains_key_at(&existing_id, 0)

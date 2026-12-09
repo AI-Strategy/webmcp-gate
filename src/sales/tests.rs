@@ -3186,7 +3186,11 @@ fn rt2_12_webauthn_passkey_key_separation_flags_trailing_bytes_and_non_evicting_
         Err(WebMcpGateError::CapacityExceeded { .. })
     ));
     // `cred-a` is still intact and rejects replay at sign_count <= 5.
-    assert!(small_ledger.verify_webauthn_sign_count(&company, "cred-a", 5).is_err());
+    assert!(
+        small_ledger
+            .verify_webauthn_sign_count(&company, "cred-a", 5)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -3536,9 +3540,12 @@ fn rt2_14_credit_exposure_ledger_blocks_net60_bustout_and_missing_negotiated_ter
     );
 
     // 5. Repaying the $150 invoice frees open credit and raises trailing 90d paid to $250 (cap $500).
-    ledger
-        .credit_exposure_mut()
-        .record_net_terms_repayment(&company, &merchant, 150_000_000, now_unix + 10)?;
+    ledger.credit_exposure_mut().record_net_terms_repayment(
+        &company,
+        &merchant,
+        150_000_000,
+        now_unix + 10,
+    )?;
     assert_eq!(ledger.credit_exposure().global_open_credit(&company), 0);
     assert_eq!(
         ledger
@@ -3907,13 +3914,8 @@ fn rt2_32_enforces_tax_corridor_recurring_hitl_and_extended_camel_provenance_pin
         auto_renew: true,
         billing_interval_days: Some(30),
     };
-    let ext_prov = ExtendedQuoteProvenancePin::seal(
-        base_prov.clone(),
-        800,
-        500,
-        10_800,
-        recurring_cadence,
-    )?;
+    let ext_prov =
+        ExtendedQuoteProvenancePin::seal(base_prov.clone(), 800, 500, 10_800, recurring_cadence)?;
 
     // Extended provenance mismatch (pinned one-time vs observed recurring) MUST fail closed!
     let one_time_prov = ExtendedQuoteProvenancePin::seal(
@@ -4103,12 +4105,14 @@ fn rt2_48_rt2_50_hardens_sd_jwt_128bit_salt_extra_args_caip19_x402_receipt_and_c
     let m1 = Ed25519Identity::from_secret_bytes("vk:ed25519:m-acme", [0x51_u8; 32]);
     let m2 = Ed25519Identity::from_secret_bytes("vk:ed25519:m-acrne", [0x52_u8; 32]);
     let origin = CanonicalOrigin::parse("https://acme.example.com")?;
-    actors.sales_policy.register_merchant_key_record_checked(MerchantKeyRecord {
-        kid: m1.kid().to_string(),
-        verifying_key: m1.verifying_key_bytes(),
-        merchant_id: PrincipalId::parse("acme-corp")?,
-        allowed_origins: BTreeSet::from([origin.clone()]),
-    })?;
+    actors
+        .sales_policy
+        .register_merchant_key_record_checked(MerchantKeyRecord {
+            kid: m1.kid().to_string(),
+            verifying_key: m1.verifying_key_bytes(),
+            merchant_id: PrincipalId::parse("acme-corp")?,
+            allowed_origins: BTreeSet::from([origin.clone()]),
+        })?;
     assert!(
         actors
             .sales_policy

@@ -1,4 +1,4 @@
-﻿use std::fmt;
+use std::fmt;
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
@@ -280,11 +280,11 @@ impl NegotiationParameterVector {
         let list_subtotal_u128 = u128::from(quantity) * u128::from(list_unit_price_minor);
         let line_discount_u128 =
             (list_subtotal_u128 * u128::from(discount_bps)) / u128::from(BPS_DENOMINATOR);
-        let subtotal_u128 = list_subtotal_u128.checked_sub(line_discount_u128).ok_or_else(|| {
-            WebMcpGateError::NegotiationPolicyViolation {
+        let subtotal_u128 = list_subtotal_u128
+            .checked_sub(line_discount_u128)
+            .ok_or_else(|| WebMcpGateError::NegotiationPolicyViolation {
                 reason: "subtotal_minor subtraction underflow".to_string(),
-            }
-        })?;
+            })?;
         let subtotal_minor = u64::try_from(subtotal_u128).map_err(|_| {
             WebMcpGateError::NegotiationPolicyViolation {
                 reason: "subtotal_minor conversion overflow".to_string(),
@@ -648,7 +648,9 @@ fn has_adjacent_currency_hint(haystack: &str, start: usize, end: usize) -> bool 
         return true;
     }
     let after = haystack[end..].trim_start();
-    for code in ["usd", "usdc", "eur", "gbp", "jpy", "kwd", "dollar", "dollars"] {
+    for code in [
+        "usd", "usdc", "eur", "gbp", "jpy", "kwd", "dollar", "dollars",
+    ] {
         if let Some(rest) = after.strip_prefix(code)
             && rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
         {
@@ -667,7 +669,9 @@ fn is_bare_seat_or_duration_qualifier(haystack: &str, start: usize, end: usize) 
         return false;
     }
     let after = haystack[end..].trim_start_matches([' ', '-']);
-    for prefix in ["seat", "seats", "day", "days", "month", "months", "year", "years"] {
+    for prefix in [
+        "seat", "seats", "day", "days", "month", "months", "year", "years",
+    ] {
         if let Some(rest) = after.strip_prefix(prefix)
             && rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
         {
@@ -1036,7 +1040,17 @@ fn extract_english_number_word_minor_values(canonical: &str, minor_scale: u64) -
         if minor_scale >= 100
             && matches!(
                 next_word,
-                Some("dollar" | "dollars" | "buck" | "bucks" | "usd" | "usdc" | "eur" | "gbp" | "kwd")
+                Some(
+                    "dollar"
+                        | "dollars"
+                        | "buck"
+                        | "bucks"
+                        | "usd"
+                        | "usdc"
+                        | "eur"
+                        | "gbp"
+                        | "kwd"
+                )
             )
             && tokens.get(next_idx + 1) == Some(&"and")
             && let Some((sub_val, after_cents)) =
@@ -1122,14 +1136,17 @@ fn text_leaks_margin_bps(canonical: &str, min_margin_bps: u16) -> bool {
     if canonical.contains("margin") {
         let raw_tokens: Vec<&str> = canonical.split_whitespace().collect();
         for (idx, &tok) in raw_tokens.iter().enumerate() {
-            let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | ':' | '"'));
+            let cleaned =
+                tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | ':' | '"'));
             // 1. Fractional or integer percentage token (`25.5%`, `25%`, or `25.5 percent`):
             if cleaned.ends_with('%') {
                 if parse_decimal_pct_to_bps(cleaned) == Some(min_margin_bps) {
                     return true;
                 }
             } else if matches!(
-                raw_tokens.get(idx + 1).map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic())),
+                raw_tokens
+                    .get(idx + 1)
+                    .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic())),
                 Some("percent" | "pct")
             ) && parse_decimal_pct_to_bps(cleaned) == Some(min_margin_bps)
             {

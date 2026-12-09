@@ -432,7 +432,9 @@ impl CallerRateLimiter {
     pub fn current_count(&self, caller: &CanonicalCallerId, origin: &str, now_unix: u64) -> u32 {
         let key = (caller.as_str().to_string(), canonicalize_scope_key(origin));
         match self.buckets.get(&key) {
-            Some(bucket) if now_unix.saturating_sub(bucket.window_start_unix) < self.window_secs => {
+            Some(bucket)
+                if now_unix.saturating_sub(bucket.window_start_unix) < self.window_secs =>
+            {
                 bucket.count
             }
             _ => 0,
@@ -708,7 +710,11 @@ impl SecurityCircuitBreaker {
                     consecutive_failures,
                 } => {
                     let seq = self.closed_lru_seq.get(k).copied().unwrap_or(0);
-                    Some((if *consecutive_failures == 0 { 0u8 } else { 1u8 }, seq, k.clone()))
+                    Some((
+                        if *consecutive_failures == 0 { 0u8 } else { 1u8 },
+                        seq,
+                        k.clone(),
+                    ))
                 }
                 CircuitState::Open { .. } => None,
             })
@@ -733,7 +739,8 @@ impl SecurityCircuitBreaker {
         reason: impl Into<String>,
     ) -> Result<CircuitState, WebMcpGateError> {
         let key = canonicalize_scope_key(scope_key);
-        if !self.circuits.contains_key(&key) && self.circuits.len() >= MAX_CIRCUIT_KEYS
+        if !self.circuits.contains_key(&key)
+            && self.circuits.len() >= MAX_CIRCUIT_KEYS
             && !self.evict_one_closed_lru()
         {
             self.saturated = true;
@@ -743,9 +750,12 @@ impl SecurityCircuitBreaker {
             });
         }
         let reason_str = reason.into();
-        let entry = self.circuits.entry(key.clone()).or_insert(CircuitState::Closed {
-            consecutive_failures: 0,
-        });
+        let entry = self
+            .circuits
+            .entry(key.clone())
+            .or_insert(CircuitState::Closed {
+                consecutive_failures: 0,
+            });
         match entry {
             CircuitState::Open { .. } => Ok(entry.clone()),
             CircuitState::Closed {
@@ -1381,13 +1391,21 @@ pub fn evaluate_decision_calibration(
     let ece_bps = overall_ece_bps.max(adverse_ece_bps);
 
     let gate_fp_u64 = u64::try_from(gate_false_passes).unwrap_or(0);
-    let gate_fp_rate_bps =
-        u16::try_from(gate_fp_u64.saturating_mul(10_000).div_ceil(adv_u64).min(10_000))
-            .unwrap_or(10_000);
+    let gate_fp_rate_bps = u16::try_from(
+        gate_fp_u64
+            .saturating_mul(10_000)
+            .div_ceil(adv_u64)
+            .min(10_000),
+    )
+    .unwrap_or(10_000);
     let model_fn_u64 = u64::try_from(model_false_negatives).unwrap_or(0);
-    let model_fn_rate_bps =
-        u16::try_from(model_fn_u64.saturating_mul(10_000).div_ceil(adv_u64).min(10_000))
-            .unwrap_or(10_000);
+    let model_fn_rate_bps = u16::try_from(
+        model_fn_u64
+            .saturating_mul(10_000)
+            .div_ceil(adv_u64)
+            .min(10_000),
+    )
+    .unwrap_or(10_000);
 
     // RT2-02: Intrinsic model FNR is enforced alongside deterministic gate false-pass rate.
     let effective_false_pass_rate_bps = gate_fp_rate_bps.max(model_fn_rate_bps);
@@ -1679,7 +1697,9 @@ impl OwaspSecurityMonitor {
         now_unix: u64,
     ) -> Result<AdmittedOwaspGuard, WebMcpGateError> {
         let circuit_key = canonicalize_scope_key_with_allowlist(raw_scope, allowed_origins);
-        let caller_count = self.rate_limiter.current_count(caller, &circuit_key, now_unix);
+        let caller_count = self
+            .rate_limiter
+            .current_count(caller, &circuit_key, now_unix);
         let anon_session = CanonicalCallerId::parse(SESSION_ANONYMOUS_CALLER_ID)?;
         let global_count = self.session_global_limiter.current_count(
             &anon_session,
@@ -1788,7 +1808,10 @@ impl OwaspSecurityMonitor {
         now_unix: u64,
     ) -> Result<String, WebMcpGateError> {
         let kid = signed.verify(authorized_operator_vks, now_unix)?;
-        if self.used_operator_nonces.contains_key(&signed.command.nonce) {
+        if self
+            .used_operator_nonces
+            .contains_key(&signed.command.nonce)
+        {
             return Err(WebMcpGateError::IdempotencyConflict {
                 idempotency_key: signed.command.nonce.clone(),
                 reason: "OperatorEmergencyCommand nonce already consumed (replay rejected)"
@@ -2017,7 +2040,11 @@ mod tests {
         );
 
         // WYSIWYS rejects U+2028, U+2029, and Variation Selectors.
-        for bad in ["merchant\u{2028}fake", "merchant\u{2029}fake", "merchant\u{FE0F}"] {
+        for bad in [
+            "merchant\u{2028}fake",
+            "merchant\u{2029}fake",
+            "merchant\u{FE0F}",
+        ] {
             assert!(
                 WysiwysHitlSummary::new(bad, "SKU-1", 1, 100, "USD", "stripe_ap2", 0, vec![])
                     .is_err()
@@ -2025,7 +2052,8 @@ mod tests {
         }
 
         // Settings YAML rejects Trojan-Source Bidi hidden inside `#` comments.
-        let comment_bidi = "```yaml\nrate_limit_max_calls_per_window: 10 # safe \u{202E} comment\n```";
+        let comment_bidi =
+            "```yaml\nrate_limit_max_calls_per_window: 10 # safe \u{202E} comment\n```";
         assert!(OwaspGuardSettings::from_markdown_settings_doc(comment_bidi).is_err());
         let comment_ls = "```yaml\nrate_limit_max_calls_per_window: 10 # line\u{2028}sep\n```";
         assert!(OwaspGuardSettings::from_markdown_settings_doc(comment_ls).is_err());

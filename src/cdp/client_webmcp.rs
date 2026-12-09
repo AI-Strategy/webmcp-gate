@@ -953,7 +953,13 @@ impl LoopbackCdpClient {
         abort_timeout_ms: u64,
     ) -> Result<CdpToolExecutionResult, WebMcpGateError> {
         let current_epoch = self.nav_epoch;
-        self.execute_webmcp_tool_at_epoch(tool, input_object, policy, abort_timeout_ms, current_epoch)
+        self.execute_webmcp_tool_at_epoch(
+            tool,
+            input_object,
+            policy,
+            abort_timeout_ms,
+            current_epoch,
+        )
     }
 
     /// Epoch-bound variant of [`Self::execute_webmcp_tool`] that verifies `expected_nav_epoch`

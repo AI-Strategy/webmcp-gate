@@ -665,8 +665,7 @@ fn jsonrpc_supports_auth_required_x402_challenge_and_cancel_of_paused_task()
         amount_minor: 250,
         asset_symbol: "USDC".to_string(),
         caip2_network: "eip155:8453".to_string(),
-        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-            .to_string(),
+        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string(),
         checkout_hash_sha256: None,
         challenge_ttl_secs: 900,
     };
@@ -2072,8 +2071,7 @@ fn rt36_a2a_x402_enforces_field_version_parity_and_single_use_replay_ledger()
         amount_minor: 300,
         asset_symbol: "USDC".to_string(),
         caip2_network: "eip155:8453".to_string(),
-        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-            .to_string(),
+        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string(),
         checkout_hash_sha256: None,
         challenge_ttl_secs: 900,
     };
@@ -2651,8 +2649,7 @@ fn rt2_11_a2a_enforces_server_sealed_x402_tariff_blocks_bec_and_amount_1_and_cro
         amount_minor: 50_000,
         asset_symbol: "USDC".to_string(),
         caip2_network: "eip155:8453".to_string(),
-        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-            .to_string(),
+        caip19_asset_id: "eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string(),
         checkout_hash_sha256: Some(checkout_hash.clone()),
         challenge_ttl_secs: 900,
     };
@@ -2773,7 +2770,10 @@ fn rt2_11_a2a_enforces_server_sealed_x402_tariff_blocks_bec_and_amount_1_and_cro
         assert_eq!(resp["result"]["status"]["state"], "auth-required");
         (
             resp["result"]["id"].as_str().unwrap_or("").to_string(),
-            resp["result"]["contextId"].as_str().unwrap_or("").to_string(),
+            resp["result"]["contextId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
             resp["result"]["artifacts"][0]["parts"][0]["data"]["challenge"]["resumeToken"]
                 .as_str()
                 .unwrap_or("")
@@ -3152,7 +3152,10 @@ fn rt2_34_a2a_requires_admitted_a2a_completion_witness_by_value() -> Result<(), 
     task.transition_to(TaskState::Working, None, None)?;
 
     // Witness-free transition_to(TaskState::Completed) MUST fail closed (`RT2-34`).
-    assert!(task.transition_to(TaskState::Completed, None, None).is_err());
+    assert!(
+        task.transition_to(TaskState::Completed, None, None)
+            .is_err()
+    );
     assert_eq!(task.status.state, TaskState::Working);
 
     // Witness minted for a different task_id MUST fail closed (`RT2-34`).

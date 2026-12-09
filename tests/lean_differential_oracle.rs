@@ -23,11 +23,11 @@ use webmcp_gate::jcs::{
 };
 use webmcp_gate::lean_cosigner::{
     Ap2AndA2aKernelInput, BilateralDealKernelInput, DEFAULT_COSIGN_THRESHOLD_MINOR,
-    KernelErrorClass, KernelOracleRequest, KernelOracleResponse, LeanCosignerMode,
-    LeanSpecSidecar, NegotiationMoveKernelInput, OwaspGuardKernelInput,
-    ReputationMutationKernelInput, RoutePathKernelInput, SanitizerKernelInput,
-    ToolInvocationKernelInput, TypesProbeKernelInput, X402SettlementKernelInput,
-    ZERO_DECISION_DIGEST_HEX, evaluate_rust_kernel_oracle_request, verify_pinned_oracle_binary,
+    KernelErrorClass, KernelOracleRequest, KernelOracleResponse, LeanCosignerMode, LeanSpecSidecar,
+    NegotiationMoveKernelInput, OwaspGuardKernelInput, ReputationMutationKernelInput,
+    RoutePathKernelInput, SanitizerKernelInput, ToolInvocationKernelInput, TypesProbeKernelInput,
+    X402SettlementKernelInput, ZERO_DECISION_DIGEST_HEX, evaluate_rust_kernel_oracle_request,
+    verify_pinned_oracle_binary,
 };
 use webmcp_gate::types::CanonicalHex64;
 use webmcp_gate::verified_kernel::{
@@ -1376,13 +1376,7 @@ fn arb_owasp_guard_request() -> impl Strategy<Value = KernelOracleRequest> {
                 caller_quarantined,
                 table_saturated,
             ),
-            (
-                circuit_open,
-                rate_count,
-                rate_limit,
-                consecutive_failures,
-                max_consecutive_failures,
-            ),
+            (circuit_open, rate_count, rate_limit, consecutive_failures, max_consecutive_failures),
         )| {
             KernelOracleRequest::OwaspGuard(OwaspGuardKernelInput {
                 caller_id,
@@ -1549,7 +1543,13 @@ fn arb_hnp_three_tier_request() -> impl Strategy<Value = KernelOracleRequest> {
 fn arb_net_terms_credit_request() -> impl Strategy<Value = KernelOracleRequest> {
     let g1 = (
         any::<bool>(),
-        prop_oneof![Just(0_u16), Just(15_u16), Just(30_u16), Just(60_u16), Just(90_u16)],
+        prop_oneof![
+            Just(0_u16),
+            Just(15_u16),
+            Just(30_u16),
+            Just(60_u16),
+            Just(90_u16)
+        ],
         prop_oneof![Just(0_u16), Just(30_u16), Just(60_u16)],
         arb_u64_boundary(),
         arb_u64_boundary(),
@@ -1558,7 +1558,13 @@ fn arb_net_terms_credit_request() -> impl Strategy<Value = KernelOracleRequest> 
         arb_u64_boundary(),
         arb_u64_boundary(),
         arb_u64_boundary(),
-        prop_oneof![Just(0_u32), Just(5_000_u32), Just(10_000_u32), Just(20_000_u32), Just(u32::MAX)],
+        prop_oneof![
+            Just(0_u32),
+            Just(5_000_u32),
+            Just(10_000_u32),
+            Just(20_000_u32),
+            Just(u32::MAX)
+        ],
     );
     (g1, g2).prop_map(
         |(
@@ -1654,8 +1660,7 @@ fn proptest_15000_vectors_rust_vs_lean_differential_oracle_parity() -> TestResul
     )?;
     total_vectors +=
         run_domain_drt_sweep(&sidecar, "owasp_guard", 1_000, arb_owasp_guard_request())?;
-    total_vectors +=
-        run_domain_drt_sweep(&sidecar, "route_path", 1_000, arb_route_path_request())?;
+    total_vectors += run_domain_drt_sweep(&sidecar, "route_path", 1_000, arb_route_path_request())?;
     total_vectors += run_domain_drt_sweep(
         &sidecar,
         "x402_settlement",

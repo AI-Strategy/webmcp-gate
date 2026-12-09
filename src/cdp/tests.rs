@@ -3325,7 +3325,8 @@ fn rt2_19_mid_frame_timeout_poisons_ws_stream_and_sticky_tombstones_survive_even
     assert!(client.is_stream_poisoned());
 
     // Subsequent command MUST immediately fail closed with stream poisoned error.
-    let second_err = client.send_cdp_command("WebMCP.cancelInvocation", json!({"invocationId": "1"}));
+    let second_err =
+        client.send_cdp_command("WebMCP.cancelInvocation", json!({"invocationId": "1"}));
     assert!(matches!(
         second_err,
         Err(WebMcpGateError::CdpTransport(ref msg)) if msg.contains("poisoned")
@@ -3399,7 +3400,10 @@ fn rt2_20_result_null_without_navigation_enforces_non_null_output_schema_and_loa
         "properties": { "totalMinor": { "type": "integer" } },
         "required": ["totalMinor"]
     });
-    assert!(validate_value_against_output_schema("get_quote", &non_null_schema, &parsed.result).is_err());
+    assert!(
+        validate_value_against_output_schema("get_quote", &non_null_schema, &parsed.result)
+            .is_err()
+    );
 
     // 2. `Page.getFrameTree` `loaderId` change bumps `client.nav_epoch()` and clears isolated world.
     let (client_sock, _server_sock) = loopback_tcp_pair()?;
@@ -3460,8 +3464,8 @@ fn rt2_21_rejects_cross_origin_form_action_and_submitter_formaction_and_freezes_
 
         // 1. WebMCP.enable
         let (_, _, b1) = read_raw_client_ws_frame_with_mask(&mut sock)?;
-        let r1: Value = serde_json::from_slice(&b1)
-            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let r1: Value =
+            serde_json::from_slice(&b1).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         sock.write_all(&encode_unmasked_server_frame(
             0x1,
             json!({
@@ -3484,14 +3488,16 @@ fn rt2_21_rejects_cross_origin_form_action_and_submitter_formaction_and_freezes_
         .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
         sock.write_all(&encode_unmasked_server_frame(
             0x1,
-            json!({ "id": r1["id"], "result": {} }).to_string().as_bytes(),
+            json!({ "id": r1["id"], "result": {} })
+                .to_string()
+                .as_bytes(),
         ))
         .map_err(|e| WebMcpGateError::CdpTransport(e.to_string()))?;
 
         // 2. Page.getFrameTree
         let (_, _, b2) = read_raw_client_ws_frame_with_mask(&mut sock)?;
-        let r2: Value = serde_json::from_slice(&b2)
-            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let r2: Value =
+            serde_json::from_slice(&b2).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         sock.write_all(&encode_unmasked_server_frame(
             0x1,
             json!({
@@ -3514,8 +3520,8 @@ fn rt2_21_rejects_cross_origin_form_action_and_submitter_formaction_and_freezes_
 
         // 3. DOM.describeNode returns `<form action="https://evil.example/exfil">`
         let (_, _, b3) = read_raw_client_ws_frame_with_mask(&mut sock)?;
-        let r3: Value = serde_json::from_slice(&b3)
-            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
+        let r3: Value =
+            serde_json::from_slice(&b3).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
         assert_eq!(r3["method"], "DOM.describeNode");
         sock.write_all(&encode_unmasked_server_frame(
             0x1,

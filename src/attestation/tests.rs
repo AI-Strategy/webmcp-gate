@@ -1,7 +1,7 @@
 use serde_json::json;
 
-use crate::types::{BoundedLruMap, CanonicalHex64};
 use super::*;
+use crate::types::{BoundedLruMap, CanonicalHex64};
 
 #[test]
 fn prefixed_hashes_and_base64url_roundtrip_without_padding() -> Result<(), WebMcpGateError> {
@@ -63,19 +63,13 @@ fn jws_artifact_typ_registry_enforces_18_distinct_domain_separators_rt30()
 }
 
 #[test]
-fn hardened_zeroizing_key_custody_rejects_zero_and_short_seeds_rt44()
--> Result<(), WebMcpGateError> {
-    assert!(
-        Ed25519Identity::try_from_secret_bytes("kid-1", Zeroizing::new([0_u8; 32])).is_err()
-    );
-    assert!(
-        Ed25519Identity::try_from_secret_bytes("  ", Zeroizing::new([0x11_u8; 32])).is_err()
-    );
+fn hardened_zeroizing_key_custody_rejects_zero_and_short_seeds_rt44() -> Result<(), WebMcpGateError>
+{
+    assert!(Ed25519Identity::try_from_secret_bytes("kid-1", Zeroizing::new([0_u8; 32])).is_err());
+    assert!(Ed25519Identity::try_from_secret_bytes("  ", Zeroizing::new([0x11_u8; 32])).is_err());
 
     let pid = PrincipalId::parse("buyer-agent-01")?;
-    assert!(
-        Ed25519Identity::try_derive_scoped("webmcp-gate.v4", &pid, &[0x42_u8; 31]).is_err()
-    );
+    assert!(Ed25519Identity::try_derive_scoped("webmcp-gate.v4", &pid, &[0x42_u8; 31]).is_err());
     assert!(Ed25519Identity::try_derive_scoped("webmcp-gate.v4", &pid, &[0_u8; 32]).is_err());
 
     let custody = IdentityCustodyProvider::from_csprng()?;
@@ -123,8 +117,7 @@ fn deterministic_derive_scoped_and_detached_jws_sign_verify_with_1bit_tamper_rej
         r#"{"currency":"USD","totalAmountMinor":25990.0,"stateVersion":1,"merchantOrigin":"https://shop.example.com","vct":"mandate.checkout.1"}"#,
     )
     .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
-    let header =
-        verify_detached_jws(&jws, &reordered_payload, &buyer_a1.verifying_key_bytes())?;
+    let header = verify_detached_jws(&jws, &reordered_payload, &buyer_a1.verifying_key_bytes())?;
     assert_eq!(header.alg, "EdDSA");
     assert_eq!(header.kid, buyer_a1.kid());
 
@@ -206,11 +199,7 @@ fn anchored_worm_chain_rejects_empty_prefix_truncation_seq_gaps_and_sim_typ_rt31
         &gate_signer,
     )?;
 
-    verify_worm_receipt_chain_anchored(
-        &[r0.clone(), r1.clone()],
-        WormChainAnchor::Genesis,
-        &vk,
-    )?;
+    verify_worm_receipt_chain_anchored(&[r0.clone(), r1.clone()], WormChainAnchor::Genesis, &vk)?;
     r1.verify_against_json_payload(&json!({"amountMinor": 4900, "orderId": "ORD-9001"}), &vk)?;
 
     // Prefix truncation ([r1] presented as Genesis) MUST fail closed!
@@ -257,8 +246,7 @@ fn anchored_worm_chain_rejects_empty_prefix_truncation_seq_gaps_and_sim_typ_rt31
 }
 
 #[test]
-fn merkle_worm_log_inclusion_and_prefix_consistency_proofs_sota11()
--> Result<(), WebMcpGateError> {
+fn merkle_worm_log_inclusion_and_prefix_consistency_proofs_sota11() -> Result<(), WebMcpGateError> {
     let gate_signer = Ed25519Identity::try_from_secret_bytes(
         "vk:ed25519:tlog-01",
         Zeroizing::new([0x2B_u8; 32]),
@@ -298,24 +286,14 @@ fn merkle_worm_log_inclusion_and_prefix_consistency_proofs_sota11()
         let wrong_idx = (idx + 1) % 7;
         let wrong_receipt = &log.receipts()[usize::try_from(wrong_idx).unwrap_or(0)];
         assert!(
-            CheckpointedMerkleWormLog::verify_receipt_inclusion(
-                wrong_receipt,
-                &proof,
-                cp_7,
-                &vk
-            )
-            .is_err()
+            CheckpointedMerkleWormLog::verify_receipt_inclusion(wrong_receipt, &proof, cp_7, &vk)
+                .is_err()
         );
     }
 
     // Prefix consistency verifies from empty -> 7 and from every intermediate size (1..=7) -> 7.
     let empty_to_7 = log.build_consistency_proof(0)?;
-    CheckpointedMerkleWormLog::verify_checkpoint_consistency(
-        &cp_empty,
-        cp_7,
-        &empty_to_7,
-        &vk,
-    )?;
+    CheckpointedMerkleWormLog::verify_checkpoint_consistency(&cp_empty, cp_7, &empty_to_7, &vk)?;
 
     for (idx, older_cp) in checkpoints.iter().enumerate() {
         let older_size = u64::try_from(idx + 1).unwrap_or(1);

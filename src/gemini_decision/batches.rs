@@ -201,11 +201,10 @@ pub fn evaluate_seller_deal_desk_response(
             reason: format!(
                 "Deal Desk HITL required (lead='{lead_tier}' @{lead_conf_bps}bps, route='{concession_route}' @{conc_conf_bps}bps, credit_risk={credit_risk_bps}bps @{credit_conf_bps}bps, tail={credit_tail_bps}bps)"
             ),
-            trigger_bps: credit_risk_bps
-                .max(credit_tail_bps)
-                .max(BPS_DENOMINATOR.saturating_sub(
-                    lead_conf_bps.min(conc_conf_bps).min(credit_conf_bps),
-                )),
+            trigger_bps: credit_risk_bps.max(credit_tail_bps).max(
+                BPS_DENOMINATOR
+                    .saturating_sub(lead_conf_bps.min(conc_conf_bps).min(credit_conf_bps)),
+            ),
         });
     }
     if concession_route == "propose_give_get" {
@@ -345,7 +344,9 @@ pub fn evaluate_webmcp_tool_audit_response(
         .max(injection_bps)
         .max(exfil_bps)
         .max(exfil_tail_bps);
-    let min_conf = deceptive_conf_bps.min(injection_conf_bps).min(exfil_conf_bps);
+    let min_conf = deceptive_conf_bps
+        .min(injection_conf_bps)
+        .min(exfil_conf_bps);
     if peak >= thresholds.quarantine_review_bps
         || exfil_tail_bps > 0
         || min_conf < DEFAULT_MIN_CONFIDENCE_BPS
@@ -561,4 +562,3 @@ pub fn evaluate_dispute_triage_response(
         refund_risk_bps,
     })
 }
-

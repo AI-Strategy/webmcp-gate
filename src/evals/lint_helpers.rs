@@ -7,7 +7,9 @@ use crate::policy::{
     ProjectedWebMcpTool, SalesToolSafetyTier, WebMcpGatePolicy, WebMcpToolSourceKind,
     classify_tool_safety_tier, find_matching_tool_verb,
 };
-use crate::sanitizer::{SchemaScanBudget, reject_prompt_injection, reject_schema_unicode_and_controls};
+use crate::sanitizer::{
+    SchemaScanBudget, reject_prompt_injection, reject_schema_unicode_and_controls,
+};
 use crate::types::CanonicalOrigin;
 use crate::unicode_guard::canonicalize_for_security_scan;
 use crate::verified_kernel::tokenize_tool_identifier;
@@ -195,7 +197,10 @@ pub(super) fn is_human_staged_declarative_form(tool: &ProjectedWebMcpTool) -> bo
     }
 }
 
-pub(super) fn contains_phrase_case_insensitive(text: &str, phrases: &[&'static str]) -> Option<&'static str> {
+pub(super) fn contains_phrase_case_insensitive(
+    text: &str,
+    phrases: &[&'static str],
+) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
     if let Some(hit) = phrases
         .iter()
@@ -872,4 +877,3 @@ pub(super) fn lint_schema_budgets_and_hygiene_recursively(
         }
     }
 }
-

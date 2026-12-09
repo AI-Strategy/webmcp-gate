@@ -59,7 +59,11 @@ pub(super) fn compute_mth_from_leaf_hashes(leaves: &[[u8; 32]]) -> [u8; 32] {
     }
 }
 
-pub(super) fn build_inclusion_audit_path(m: usize, leaves: &[[u8; 32]], out: &mut Vec<CanonicalHex64>) {
+pub(super) fn build_inclusion_audit_path(
+    m: usize,
+    leaves: &[[u8; 32]],
+    out: &mut Vec<CanonicalHex64>,
+) {
     let n = leaves.len();
     if n <= 1 {
         return;
@@ -704,4 +708,3 @@ impl CheckpointedMerkleWormLog {
         Self::verify_checkpoint_consistency(older, newer, proof, expected_vk_bytes)
     }
 }
-

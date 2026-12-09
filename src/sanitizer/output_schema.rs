@@ -4,7 +4,10 @@ use crate::error::WebMcpGateError;
 
 use super::*;
 
-pub(super) fn value_matches_json_schema_type(expected_type: &str, value: &Value) -> Result<bool, String> {
+pub(super) fn value_matches_json_schema_type(
+    expected_type: &str,
+    value: &Value,
+) -> Result<bool, String> {
     match expected_type {
         "object" => Ok(value.is_object()),
         "array" => Ok(value.is_array()),
@@ -846,4 +849,3 @@ pub fn validate_value_against_output_schema(
 ) -> Result<(), WebMcpGateError> {
     validate_output_schema(tool_name, schema, value)
 }
-

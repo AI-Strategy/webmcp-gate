@@ -67,8 +67,8 @@ impl ReputationLedger {
                 continue;
             }
             if let Ok(pid) = PrincipalId::parse(aid) {
-                let res =
-                    self.detect_wash_trading_for_agent_detailed(&pid, binding.principal_owner_epoch);
+                let res = self
+                    .detect_wash_trading_for_agent_detailed(&pid, binding.principal_owner_epoch);
                 if res.flagged {
                     wash_flagged_principals.insert(aid.as_str());
                     all_circular_tx_ids.extend(res.circular_tx_ids);
@@ -308,10 +308,7 @@ impl ReputationLedger {
         let mut did_web_direct_flow: u128 = 0;
         for (&did_co, &did_cap) in &did_web_anchor_cap {
             if let Some(&raw_direct_cap) = pair_caps.get(&(did_co, sink_company)) {
-                let out_deg = out_targets
-                    .get(did_co)
-                    .map_or(1, BTreeSet::len)
-                    .max(1) as u128;
+                let out_deg = out_targets.get(did_co).map_or(1, BTreeSet::len).max(1) as u128;
                 let split_cap = raw_direct_cap.min(did_cap / out_deg);
                 did_web_direct_flow = did_web_direct_flow.saturating_add(split_cap);
             }
@@ -396,10 +393,7 @@ impl ReputationLedger {
                 let Some(&v_ord) = company_to_ord.get(v_co) else {
                     continue;
                 };
-                let out_deg = out_targets
-                    .get(u_co)
-                    .map_or(1, BTreeSet::len)
-                    .max(1) as u128;
+                let out_deg = out_targets.get(u_co).map_or(1, BTreeSet::len).max(1) as u128;
                 let node_budget = strong_anchor_cap
                     .get(u_co)
                     .copied()

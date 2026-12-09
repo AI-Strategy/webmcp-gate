@@ -31,7 +31,6 @@ mod tests;
 pub use self::parser::*;
 pub use self::schemas::*;
 
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -91,4 +90,3 @@ impl SafeYamlValue {
         )
     }
 }
-

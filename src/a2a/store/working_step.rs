@@ -14,8 +14,8 @@ use crate::sales::{
 use crate::types::{CompanyId, PrincipalId, ProvenanceRecord};
 use crate::verified_kernel::{KernelSafetyTier, decide_a2a_completion_with_witnesses};
 
-use crate::a2a::*;
 use super::directives::*;
+use crate::a2a::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_working_step_with_context(

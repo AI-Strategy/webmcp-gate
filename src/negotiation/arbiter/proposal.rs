@@ -312,12 +312,15 @@ impl SpentDoaTicketLedger {
             ticket_id,
             MAX_NEGOTIATION_ID_BYTES,
         )?;
-        let map = self.by_company.entry(company_id.clone()).or_insert_with(|| {
-            BoundedLruMap::new(
-                MAX_SPENT_DOA_TICKETS_PER_TENANT,
-                SPENT_DOA_TICKET_MIN_TTL_SECS,
-            )
-        });
+        let map = self
+            .by_company
+            .entry(company_id.clone())
+            .or_insert_with(|| {
+                BoundedLruMap::new(
+                    MAX_SPENT_DOA_TICKETS_PER_TENANT,
+                    SPENT_DOA_TICKET_MIN_TTL_SECS,
+                )
+            });
         let key = ticket_id.to_string();
         if let Some(&retain_until) = map.get_at(&key, now_unix)
             && now_unix < retain_until
@@ -398,7 +401,9 @@ pub struct DoaHitlApprovalTicket {
 }
 
 impl DoaHitlApprovalTicket {
-    pub(in crate::negotiation) fn unsigned_claims(&self) -> UnsignedDoaHitlApprovalTicketClaims<'_> {
+    pub(in crate::negotiation) fn unsigned_claims(
+        &self,
+    ) -> UnsignedDoaHitlApprovalTicketClaims<'_> {
         UnsignedDoaHitlApprovalTicketClaims {
             ticket_id: &self.ticket_id,
             negotiation_id: &self.negotiation_id,
@@ -559,7 +564,8 @@ impl DoaHitlApprovalTicket {
     ) -> Result<(), WebMcpGateError> {
         if now_unix == 0 {
             return Err(WebMcpGateError::AttestationError(
-                "DoaHitlApprovalTicket verification requires non-zero now_unix (RT2-09)".to_string(),
+                "DoaHitlApprovalTicket verification requires non-zero now_unix (RT2-09)"
+                    .to_string(),
             ));
         }
         self.validate_envelope_fields()?;

@@ -188,9 +188,7 @@ impl<'de> Deserialize<'de> for ReputationLedger {
                 CompanyId::parse(&rec.company_id).map_err(serde::de::Error::custom)?;
             }
             if !records.is_empty() {
-                ledger
-                    .owner_epoch_history
-                    .insert(pid.into_inner(), records);
+                ledger.owner_epoch_history.insert(pid.into_inner(), records);
             }
         }
 

@@ -160,17 +160,9 @@ pub fn evaluate_compliance_fit_response(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum FinancialFraudTriageAction {
-    PassToDeterministicGate {
-        peak_fraud_risk_bps: u16,
-    },
-    EscalateFraudHitl {
-        reason: String,
-        trigger_bps: u16,
-    },
-    BlockFinancialFraud {
-        reason: String,
-        trigger_bps: u16,
-    },
+    PassToDeterministicGate { peak_fraud_risk_bps: u16 },
+    EscalateFraudHitl { reason: String, trigger_bps: u16 },
+    BlockFinancialFraud { reason: String, trigger_bps: u16 },
 }
 
 /// Integer-bps threshold policy for Batch 7 (`FinancialFraudTriage`, `RT2-50`).
@@ -770,4 +762,3 @@ impl GeminiDecisionTransport for GeminiDecisionsHttpTransport {
         })
     }
 }
-

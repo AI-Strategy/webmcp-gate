@@ -389,7 +389,11 @@ pub(super) fn strip_commonmark_block_prefixes(mut line: &str) -> &str {
             continue;
         }
         // Ordered list marker: 1..=9 ASCII digits followed by `.` or `)` and space/tab.
-        let digit_count = bytes.iter().take(9).take_while(|b| b.is_ascii_digit()).count();
+        let digit_count = bytes
+            .iter()
+            .take(9)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
         if digit_count > 0
             && bytes
                 .get(digit_count)
@@ -405,7 +409,10 @@ pub(super) fn strip_commonmark_block_prefixes(mut line: &str) -> &str {
     }
 }
 
-pub(super) fn collect_markdown_ref_defs(no_comments: &str, visits: &mut usize) -> BTreeMap<String, String> {
+pub(super) fn collect_markdown_ref_defs(
+    no_comments: &str,
+    visits: &mut usize,
+) -> BTreeMap<String, String> {
     let mut ref_defs: BTreeMap<String, String> = BTreeMap::new();
     let lines: Vec<&str> = no_comments.lines().collect();
     let mut i = 0usize;
@@ -754,9 +761,9 @@ pub(super) fn neutralize_markdown_and_zero_html_inner(raw: &str) -> (String, Vec
                         continue;
                     }
                     if idx + 1 < lines.len()
-                        && is_standalone_markdown_ref_title_line(
-                            strip_commonmark_block_prefixes(lines[idx + 1]),
-                        )
+                        && is_standalone_markdown_ref_title_line(strip_commonmark_block_prefixes(
+                            lines[idx + 1],
+                        ))
                     {
                         idx += 2;
                         continue;

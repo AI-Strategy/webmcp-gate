@@ -10,22 +10,22 @@ use std::thread;
 use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use webmcp_gate::a2a::{
-    handle_a2a_jsonrpc, handle_a2a_jsonrpc_str, A2aTask, A2aTaskStore, MidChainFailureTaint,
+    A2aTask, A2aTaskStore, MidChainFailureTaint, handle_a2a_jsonrpc, handle_a2a_jsonrpc_str,
 };
-use webmcp_gate::attestation::{base64url_encode, Ed25519Identity};
+use webmcp_gate::attestation::{Ed25519Identity, base64url_encode};
 use webmcp_gate::error::WebMcpGateError;
 use webmcp_gate::http_server::{
-    validate_http_bind_addr, HttpGateRuntime, HttpServerConfig, LoopbackHttpServer,
+    HttpGateRuntime, HttpServerConfig, LoopbackHttpServer, validate_http_bind_addr,
 };
 use webmcp_gate::policy::WebMcpGatePolicy;
 use webmcp_gate::sales::{
     CartMandate, HitlApprovalTicket, HitlTicketScopeBinding, IntentMandate, PaymentMandate,
-    SalesLineItem, SalesPaymentRail, WebAuthnHitlAssertion, VCT_CART_MANDATE_V1,
-    VCT_INTENT_MANDATE_V1, VCT_PAYMENT_MANDATE_V1,
+    SalesLineItem, SalesPaymentRail, VCT_CART_MANDATE_V1, VCT_INTENT_MANDATE_V1,
+    VCT_PAYMENT_MANDATE_V1, WebAuthnHitlAssertion,
 };
 use webmcp_gate::types::CanonicalOrigin;
 
@@ -109,30 +109,34 @@ fn make_checkout_fixtures(
 }
 
 #[test]
-fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig()
+-> Result<(), Box<dyn std::error::Error>> {
     let passkey_seed = [0x33_u8; 32];
     let passkey_id = Ed25519Identity::from_secret_bytes("passkey-kid", passkey_seed);
     let ticket_hash = "a".repeat(64);
     let allowed_origins = BTreeSet::from([CanonicalOrigin::parse(MERCHANT_ORIGIN)?]);
 
     // Credential ID length boundaries in sign helper
-    assert!(WebAuthnHitlAssertion::sign_verified_passkey(
-        &[],
-        MERCHANT_ORIGIN,
-        1,
-        &ticket_hash,
-        &passkey_id
-    )
-    .is_err());
-    assert!(WebAuthnHitlAssertion::sign_verified_passkey(
-        &[0xaa; 257],
-        MERCHANT_ORIGIN,
-        1,
-        &ticket_hash,
-        &passkey_id
-    )
-    .is_err());
+    assert!(
+        WebAuthnHitlAssertion::sign_verified_passkey(
+            &[],
+            MERCHANT_ORIGIN,
+            1,
+            &ticket_hash,
+            &passkey_id
+        )
+        .is_err()
+    );
+    assert!(
+        WebAuthnHitlAssertion::sign_verified_passkey(
+            &[0xaa; 257],
+            MERCHANT_ORIGIN,
+            1,
+            &ticket_hash,
+            &passkey_id
+        )
+        .is_err()
+    );
 
     // Valid JWS-signed passkey assertion
     let valid = WebAuthnHitlAssertion::sign_verified_passkey(
@@ -151,36 +155,46 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
     assert_eq!(verified.sign_count, 7);
 
     // Empty allowed_rp_origins fails closed
-    assert!(valid
-        .verify(
-            &ticket_hash,
-            &BTreeSet::new(),
-            Some(&passkey_id.verifying_key_bytes()),
-            true,
-        )
-        .is_err());
+    assert!(
+        valid
+            .verify(
+                &ticket_hash,
+                &BTreeSet::new(),
+                Some(&passkey_id.verifying_key_bytes()),
+                true,
+            )
+            .is_err()
+    );
 
     // Invalid / empty credential_id
     let mut bad_cred = valid.clone();
     bad_cred.credential_id = "!!!not-b64!!!".to_string();
-    assert!(bad_cred
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cred
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
     bad_cred.credential_id = String::new();
-    assert!(bad_cred
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cred
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     // Invalid / short authenticator_data
     let mut bad_auth = valid.clone();
     bad_auth.authenticator_data = "!!!".to_string();
-    assert!(bad_auth
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_auth
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
     bad_auth.authenticator_data = base64url_encode(&[0_u8; 36]);
-    assert!(bad_auth
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_auth
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     // UP=0 and UV=0 flags rejected
     let no_up = WebAuthnHitlAssertion::sign_ed25519_passkey_with_flags(
@@ -191,14 +205,16 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         &ticket_hash,
         &passkey_id,
     )?;
-    assert!(no_up
-        .verify(
-            &ticket_hash,
-            &allowed_origins,
-            Some(&passkey_id.verifying_key_bytes()),
-            true
-        )
-        .is_err());
+    assert!(
+        no_up
+            .verify(
+                &ticket_hash,
+                &allowed_origins,
+                Some(&passkey_id.verifying_key_bytes()),
+                true
+            )
+            .is_err()
+    );
 
     let no_uv = WebAuthnHitlAssertion::sign_ed25519_passkey_with_flags(
         b"cred-01",
@@ -208,22 +224,26 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         &ticket_hash,
         &passkey_id,
     )?;
-    assert!(no_uv
-        .verify(
-            &ticket_hash,
-            &allowed_origins,
-            Some(&passkey_id.verifying_key_bytes()),
-            true
-        )
-        .is_err());
+    assert!(
+        no_uv
+            .verify(
+                &ticket_hash,
+                &allowed_origins,
+                Some(&passkey_id.verifying_key_bytes()),
+                true
+            )
+            .is_err()
+    );
 
     // clientDataJSON variants: invalid base64url, wrong type, crossOrigin=true, missing/disallowed origin, missing/wrong challenge
     let mut bad_cd = valid.clone();
     bad_cd.signature = None;
     bad_cd.client_data_json = "not-valid-b64!!!".to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     let challenge_b64 = base64url_encode(&hex::decode(&ticket_hash)?);
     bad_cd.client_data_json = json!({
@@ -233,9 +253,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         "crossOrigin": false
     })
     .to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     bad_cd.client_data_json = json!({
         "type": "webauthn.get",
@@ -244,9 +266,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         "crossOrigin": true
     })
     .to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     bad_cd.client_data_json = json!({
         "type": "webauthn.get",
@@ -254,9 +278,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         "crossOrigin": false
     })
     .to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     bad_cd.client_data_json = json!({
         "type": "webauthn.get",
@@ -265,9 +291,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         "crossOrigin": false
     })
     .to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     bad_cd.client_data_json = json!({
         "type": "webauthn.get",
@@ -275,9 +303,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         "crossOrigin": false
     })
     .to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     bad_cd.client_data_json = json!({
         "type": "webauthn.get",
@@ -286,9 +316,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
         "crossOrigin": false
     })
     .to_string();
-    assert!(bad_cd
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_cd
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     // Wrong rpIdHash in authenticator_data
     let mut bad_rp = valid.clone();
@@ -297,9 +329,11 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
     wrong_auth.push(0x05);
     wrong_auth.extend_from_slice(&1_u32.to_be_bytes());
     bad_rp.authenticator_data = base64url_encode(&wrong_auth);
-    assert!(bad_rp
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_err());
+    assert!(
+        bad_rp
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_err()
+    );
 
     // Base64url-encoded clientDataJSON + raw 64-byte Ed25519 signature (non-JWS branch)
     let rp_hash = Sha256::digest(b"merchant.example");
@@ -341,35 +375,43 @@ fn webauthn_hitl_assertion_exhaustive_validation_and_raw_ed25519_sig(
     // Invalid raw signature cases: wrong length, wrong key, missing when required, present without vk
     let mut short_sig = raw_signed.clone();
     short_sig.signature = Some(base64url_encode(&[0_u8; 16]));
-    assert!(short_sig
-        .verify(
-            &ticket_hash,
-            &allowed_origins,
-            Some(&signing_key.verifying_key().to_bytes()),
-            true,
-        )
-        .is_err());
+    assert!(
+        short_sig
+            .verify(
+                &ticket_hash,
+                &allowed_origins,
+                Some(&signing_key.verifying_key().to_bytes()),
+                true,
+            )
+            .is_err()
+    );
 
     let wrong_vk = Ed25519Identity::from_secret_bytes("other", [0x55_u8; 32]).verifying_key_bytes();
-    assert!(raw_signed
-        .verify(&ticket_hash, &allowed_origins, Some(&wrong_vk), true)
-        .is_err());
+    assert!(
+        raw_signed
+            .verify(&ticket_hash, &allowed_origins, Some(&wrong_vk), true)
+            .is_err()
+    );
 
     let mut no_sig = raw_signed.clone();
     no_sig.signature = None;
-    assert!(no_sig
-        .verify(&ticket_hash, &allowed_origins, None, true)
-        .is_err());
-    assert!(no_sig
-        .verify(&ticket_hash, &allowed_origins, None, false)
-        .is_ok());
+    assert!(
+        no_sig
+            .verify(&ticket_hash, &allowed_origins, None, true)
+            .is_err()
+    );
+    assert!(
+        no_sig
+            .verify(&ticket_hash, &allowed_origins, None, false)
+            .is_ok()
+    );
 
     Ok(())
 }
 
 #[test]
-fn hitl_approval_ticket_serde_binding_and_checkout_scope_rejections(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn hitl_approval_ticket_serde_binding_and_checkout_scope_rejections()
+-> Result<(), Box<dyn std::error::Error>> {
     let buyer_key = Ed25519Identity::from_secret_bytes("buyer-kid", [0x11_u8; 32]);
     let merchant_key = Ed25519Identity::from_secret_bytes("merchant-kid", [0x22_u8; 32]);
     let hitl_key = Ed25519Identity::from_secret_bytes("hitl-kid", [0x44_u8; 32]);
@@ -478,177 +520,197 @@ fn hitl_approval_ticket_serde_binding_and_checkout_scope_rejections(
         ),
         Err(WebMcpGateError::StaleWorkflowStateRejected { .. })
     ));
-    assert!(ticket
-        .verify_binding(
-            &hitl_key.verifying_key_bytes(),
-            &cart_hash,
-            cart.state_version,
-            "https://other.example",
-            "checkout_submit",
-            NOW_UNIX
-        )
-        .is_err());
-    assert!(ticket
-        .verify_binding(
-            &hitl_key.verifying_key_bytes(),
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "other_tool",
-            NOW_UNIX
-        )
-        .is_err());
-    assert!(ticket
-        .verify_binding(
-            &hitl_key.verifying_key_bytes(),
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            NOW_UNIX + 400
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_binding(
+                &hitl_key.verifying_key_bytes(),
+                &cart_hash,
+                cart.state_version,
+                "https://other.example",
+                "checkout_submit",
+                NOW_UNIX
+            )
+            .is_err()
+    );
+    assert!(
+        ticket
+            .verify_binding(
+                &hitl_key.verifying_key_bytes(),
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "other_tool",
+                NOW_UNIX
+            )
+            .is_err()
+    );
+    assert!(
+        ticket
+            .verify_binding(
+                &hitl_key.verifying_key_bytes(),
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                NOW_UNIX + 400
+            )
+            .is_err()
+    );
 
     // Checkout scope mismatches: company, agent, rail swap, instrument swap, amount, currency, missing failure hash
     let mut bad_intent = intent.clone();
     bad_intent.buyer_company_id = "other-corp".to_string();
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &bad_intent,
-            &cart,
-            &payment,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &bad_intent,
+                &cart,
+                &payment,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     let mut bad_agent_intent = intent.clone();
     bad_agent_intent.buyer_agent_id = "other-agent".to_string();
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &bad_agent_intent,
-            &cart,
-            &payment,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &bad_agent_intent,
+                &cart,
+                &payment,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     let mut bad_rail_pay = payment.clone();
     bad_rail_pay.payment_rail = SalesPaymentRail::UsdcX402;
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &bad_rail_pay,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &bad_rail_pay,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     let mut bad_inst_pay = payment.clone();
     bad_inst_pay.payment_instrument_ref = "tok_other_9999".to_string();
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &bad_inst_pay,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &bad_inst_pay,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     let mut bad_amt_pay = payment.clone();
     bad_amt_pay.payment_amount_minor = 10_001;
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &bad_amt_pay,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &bad_amt_pay,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     let mut bad_ccy_pay = payment.clone();
     bad_ccy_pay.currency = "EUR".to_string();
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &bad_ccy_pay,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &bad_ccy_pay,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     // Unacknowledged failure hash rejected
     let missing_hash = "c".repeat(64);
-    assert!(ticket
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &payment,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[missing_hash],
-            true,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        ticket
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &payment,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[missing_hash],
+                true,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     // Legacy unbound ticket rejected when payment binding, failure hashes, or WebAuthn UV required
     let mut unbound = HitlApprovalTicket {
@@ -664,57 +726,63 @@ fn hitl_approval_ticket_serde_binding_and_checkout_scope_rejections(
         detached_jws: String::new(),
     };
     let _ = unbound.sign_with(&hitl_key)?;
-    assert!(unbound
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &payment,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            std::slice::from_ref(&failure_hash),
-            false,
-            false,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
-    assert!(unbound
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &payment,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            true,
-            false,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
-    assert!(unbound
-        .verify_checkout_scope(
-            &hitl_key.verifying_key_bytes(),
-            &intent,
-            &cart,
-            &payment,
-            &cart_hash,
-            cart.state_version,
-            MERCHANT_ORIGIN,
-            "checkout_submit",
-            &[],
-            false,
-            true,
-            &allowed_origins,
-            NOW_UNIX
-        )
-        .is_err());
+    assert!(
+        unbound
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &payment,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                std::slice::from_ref(&failure_hash),
+                false,
+                false,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
+    assert!(
+        unbound
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &payment,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                true,
+                false,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
+    assert!(
+        unbound
+            .verify_checkout_scope(
+                &hitl_key.verifying_key_bytes(),
+                &intent,
+                &cart,
+                &payment,
+                &cart_hash,
+                cart.state_version,
+                MERCHANT_ORIGIN,
+                "checkout_submit",
+                &[],
+                false,
+                true,
+                &allowed_origins,
+                NOW_UNIX
+            )
+            .is_err()
+    );
 
     Ok(())
 }
@@ -837,8 +905,8 @@ fn send_raw_http_status(addr: SocketAddr, req: &[u8]) -> Result<(u16, String), S
 }
 
 #[test]
-fn http_server_error_status_codes_and_ipv6_loopback_validation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn http_server_error_status_codes_and_ipv6_loopback_validation()
+-> Result<(), Box<dyn std::error::Error>> {
     let policy = WebMcpGatePolicy {
         allowed_https_domains: BTreeSet::from(["seller.webmcp-gate.example".to_string()]),
         ..WebMcpGatePolicy::default()

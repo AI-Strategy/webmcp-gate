@@ -119,8 +119,7 @@ impl SpentDealLedger {
         }
         let hash_key = accept_proposal_hash_sha256.to_string();
         let neg_key = negotiation_id.to_string();
-        if self.is_spent_at(&hash_key, now_unix)
-            || self.is_negotiation_spent_at(&neg_key, now_unix)
+        if self.is_spent_at(&hash_key, now_unix) || self.is_negotiation_spent_at(&neg_key, now_unix)
         {
             return Err(WebMcpGateError::IdempotencyConflict {
                 idempotency_key: hash_key,

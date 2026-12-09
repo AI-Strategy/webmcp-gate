@@ -322,7 +322,9 @@ impl ReputationLedger {
                     ),
                 });
             }
-            if !is_negative_or_dispute && receipt_subject_epoch != subject_binding.principal_owner_epoch {
+            if !is_negative_or_dispute
+                && receipt_subject_epoch != subject_binding.principal_owner_epoch
+            {
                 return Err(WebMcpGateError::ReputationIntegrityViolation {
                     reason: format!(
                         "positive boost rejected: settlement-time epoch ({receipt_subject_epoch}) != active epoch ({})",

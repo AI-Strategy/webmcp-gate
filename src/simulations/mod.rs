@@ -15,7 +15,6 @@
 //!   [`JwsArtifactTyp::WebMcpSimulationReceipt`] so sandbox simulation transcripts can never be
 //!   replayed into production `ReputationLedger` or AP2 settlement verifiers.
 
-
 mod adversarial;
 mod b2b_rfp;
 mod hnp_restock;
@@ -83,7 +82,8 @@ use crate::types::{
 use crate::yaml_safe::parse_governance_yaml_rules;
 
 pub(super) const SIM_NOW_UNIX: u64 = 1_790_000_000;
-pub(super) const SIM_MASTER_SEED: &[u8] = b"webmcp-gate-v0.2.0-deterministic-commerce-simulation-seed";
+pub(super) const SIM_MASTER_SEED: &[u8] =
+    b"webmcp-gate-v0.2.0-deterministic-commerce-simulation-seed";
 
 /// Built-in reusable A2A Commerce simulation scenarios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,4 +380,3 @@ pub fn run_all_simulations() -> Result<AllSimulationsReport, WebMcpGateError> {
         audit_receipt,
     })
 }
-

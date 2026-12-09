@@ -226,7 +226,9 @@ pub(super) struct RawServerWsFrame {
     pub(super) payload: Vec<u8>,
 }
 
-pub(super) fn parse_and_validate_ws_frame_header(header: [u8; 2]) -> Result<(bool, u8, u8), WebMcpGateError> {
+pub(super) fn parse_and_validate_ws_frame_header(
+    header: [u8; 2],
+) -> Result<(bool, u8, u8), WebMcpGateError> {
     let fin = (header[0] & 0x80) != 0;
     let rsv = header[0] & 0x70;
     if rsv != 0 {
@@ -379,4 +381,3 @@ pub fn read_server_ws_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), We
         }
     }
 }
-

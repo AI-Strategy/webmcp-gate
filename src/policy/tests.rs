@@ -181,8 +181,8 @@ fn loopback_http_testing_allows_only_allowlisted_loopback_on_safe_ports() {
 }
 
 #[test]
-fn pinned_tool_registry_progressive_disclosure_and_rug_pull_blocking()
--> Result<(), WebMcpGateError> {
+fn pinned_tool_registry_progressive_disclosure_and_rug_pull_blocking() -> Result<(), WebMcpGateError>
+{
     let policy = seller_policy();
     let search_tool = catalog_search_tool();
 
@@ -279,8 +279,7 @@ fn pinned_tool_registry_progressive_disclosure_and_rug_pull_blocking()
 }
 
 #[test]
-fn enforces_sales_tier_ap2_mandate_gate_and_ipv6_https_origins() -> Result<(), WebMcpGateError>
-{
+fn enforces_sales_tier_ap2_mandate_gate_and_ipv6_https_origins() -> Result<(), WebMcpGateError> {
     let mut policy = seller_policy();
     policy
         .allowed_https_domains
@@ -503,8 +502,7 @@ fn sota06_capability_token_mac_verification_and_nav_epoch_invalidation()
         .insert("other.seller.example".to_string());
 
     let origin = CanonicalOrigin::parse_with_policy("https://seller.example.com", &policy)?;
-    let other_origin =
-        CanonicalOrigin::parse_with_policy("https://other.seller.example", &policy)?;
+    let other_origin = CanonicalOrigin::parse_with_policy("https://other.seller.example", &policy)?;
 
     let mut registry = PinnedToolRegistry::with_session_mac_key([0x5A; 32])?;
     assert!(format!("{registry:?}").contains("[REDACTED]"));
@@ -591,8 +589,7 @@ fn sota06_capability_token_mac_verification_and_nav_epoch_invalidation()
     let token_e1 = registry.issue_capability_token(&origin, "search_products")?;
     assert_eq!(token_e1.nav_epoch, 1);
     assert_ne!(token_e0.mac_blake3_hex, token_e1.mac_blake3_hex);
-    let verified_e1 =
-        registry.verify_capability_token(&token_e1, &origin, "search_products")?;
+    let verified_e1 = registry.verify_capability_token(&token_e1, &origin, "search_products")?;
     assert_eq!(verified_e1.name, "search_products");
     Ok(())
 }
@@ -958,8 +955,7 @@ fn diff_and_repin_origin_enforces_fail_closed_nav_epoch_bump_and_capacity_p1_3()
 }
 
 #[test]
-fn policy_spotlighting_budget_and_registry_taint_tracking_p1_5() -> Result<(), WebMcpGateError>
-{
+fn policy_spotlighting_budget_and_registry_taint_tracking_p1_5() -> Result<(), WebMcpGateError> {
     let default_policy = WebMcpGatePolicy::default();
     assert_eq!(
         default_policy.untrusted_spotlighting_mode,
@@ -992,8 +988,7 @@ fn policy_spotlighting_budget_and_registry_taint_tracking_p1_5() -> Result<(), W
     custom.untrusted_spotlighting_mode = SpotlightingMode::AdaptiveBase64Nonce;
     custom.max_tools_per_origin = 24;
     let roundtrip: WebMcpGatePolicy = serde_json::from_str(
-        &serde_json::to_string(&custom)
-            .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?,
+        &serde_json::to_string(&custom).map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?,
     )
     .map_err(|e| WebMcpGateError::InvalidJson(e.to_string()))?;
     assert_eq!(
@@ -1065,7 +1060,11 @@ fn rt2_19_sticky_rug_pull_tombstones_survive_clear_origin_until_explicit_repin()
         Err(WebMcpGateError::ToolRugPullDetected { .. })
     ));
     assert!(registry.is_tool_tombstoned(origin_str, "search_products"));
-    assert!(registry.inspect_tool(origin_str, "search_products").is_none());
+    assert!(
+        registry
+            .inspect_tool(origin_str, "search_products")
+            .is_none()
+    );
 
     // Even after `clear_origin` and `bump_navigation_epoch`, silent re-registration MUST fail!
     registry.clear_origin(origin_str);
@@ -1077,14 +1076,14 @@ fn rt2_19_sticky_rug_pull_tombstones_survive_clear_origin_until_explicit_repin()
     ));
 
     // Only explicit operator `diff_and_repin_origin(..., allow_approved_repin: true)` clears it.
-    let diff = registry.diff_and_repin_origin(
-        origin_str,
-        std::slice::from_ref(&tool),
-        &policy,
-        true,
-    )?;
+    let diff =
+        registry.diff_and_repin_origin(origin_str, std::slice::from_ref(&tool), &policy, true)?;
     assert!(!registry.is_tool_tombstoned(origin_str, "search_products"));
-    assert!(registry.inspect_tool(origin_str, "search_products").is_some());
+    assert!(
+        registry
+            .inspect_tool(origin_str, "search_products")
+            .is_some()
+    );
     assert!(diff.new_epoch > diff.previous_epoch);
     Ok(())
 }

@@ -501,4 +501,3 @@ pub fn verify_worm_receipt_chain(
     }
     Ok(())
 }
-

@@ -608,4 +608,3 @@ pub fn ascii_confusable_skeleton(raw: &str) -> String {
 pub(super) fn default_unscoped_tenant_id() -> CompanyId {
     CompanyId::unscoped_default()
 }
-

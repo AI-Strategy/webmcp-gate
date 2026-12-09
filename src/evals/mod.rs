@@ -27,7 +27,6 @@
 //!   [`JwsArtifactTyp::WebMcpSimulationReceipt`] (`"webmcp-simulation-receipt+jws"`) JWS tokens
 //!   that can never be replayed into production `ReputationLedger` or AP2 settlement verifiers.
 
-
 mod builtin_cases_a_d;
 mod builtin_suite;
 mod lint;
@@ -54,15 +53,9 @@ pub use self::trajectory::{
 #[cfg(test)]
 #[allow(unused_imports)]
 use self::{
-    builtin_cases_a_d::*, builtin_suite::*, lint::*, lint_helpers::*, pattern_match::*,
-    sandbox::*, trajectory::*,
+    builtin_cases_a_d::*, builtin_suite::*, lint::*, lint_helpers::*, pattern_match::*, sandbox::*,
+    trajectory::*,
 };
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::collections::{BTreeMap, BTreeSet};
-#[cfg(test)]
-#[allow(unused_imports)]
-use serde_json::{Map, Value, json};
 #[cfg(test)]
 #[allow(unused_imports)]
 use crate::attestation::{Ed25519Identity, JwsArtifactTyp, verify_detached_jws_with_typ};
@@ -71,7 +64,15 @@ use crate::attestation::{Ed25519Identity, JwsArtifactTyp, verify_detached_jws_wi
 use crate::error::WebMcpGateError;
 #[cfg(test)]
 #[allow(unused_imports)]
-use crate::policy::{ProjectedWebMcpTool, WebMcpGatePolicy, WebMcpToolAnnotations, WebMcpToolSourceKind};
+use crate::policy::{
+    ProjectedWebMcpTool, WebMcpGatePolicy, WebMcpToolAnnotations, WebMcpToolSourceKind,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use serde_json::{Map, Value, json};
+#[cfg(test)]
+#[allow(unused_imports)]
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod tests;

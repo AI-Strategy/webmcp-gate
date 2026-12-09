@@ -19,7 +19,7 @@ use super::ws_frame::{
     encode_client_ws_text_frame, parse_and_validate_ws_frame_header, validate_ws_upgrade_handshake,
 };
 use super::{
-    MAX_BUFFERED_CDP_EVENTS, MAX_BUFFERED_CDP_EVENT_BYTES, MAX_INVALIDATED_TOMBSTONES,
+    MAX_BUFFERED_CDP_EVENT_BYTES, MAX_BUFFERED_CDP_EVENTS, MAX_INVALIDATED_TOMBSTONES,
     MAX_WS_FRAGMENTS, MAX_WS_FRAME_BYTES, MAX_WS_HANDSHAKE_HEADER_BYTES,
     PRIMORDIAL_FREEZE_BOOTSTRAP_JS, WEBMCP_ISOLATED_WORLD_NAME, WebMcpLifecycleEvent,
 };
@@ -336,8 +336,7 @@ impl LoopbackCdpClient {
                 if !self.invalidated_tool_tombstones.contains(&key) {
                     if self.invalidated_tool_tombstones.len() >= MAX_INVALIDATED_TOMBSTONES {
                         return Err(WebMcpGateError::CapacityExceeded {
-                            container: "LoopbackCdpClient::invalidated_tool_tombstones"
-                                .to_string(),
+                            container: "LoopbackCdpClient::invalidated_tool_tombstones".to_string(),
                             limit: MAX_INVALIDATED_TOMBSTONES,
                         });
                     }
@@ -781,7 +780,10 @@ impl LoopbackCdpClient {
         self.evaluate_async_json_in_context(expression, self.isolated_world_context_id)
     }
 
-    pub(super) fn drain_incoming_events_briefly(&mut self, window: Duration) -> Result<(), WebMcpGateError> {
+    pub(super) fn drain_incoming_events_briefly(
+        &mut self,
+        window: Duration,
+    ) -> Result<(), WebMcpGateError> {
         let deadline = Instant::now() + window;
         let mut outcome = Ok(());
 

@@ -31,7 +31,6 @@
 //! - `agent-card` — Emit normative Google A2A v1.0 Seller `AgentCard` JSON
 //! - `simulate <b2b-rfp|hnp-restock|adversarial-defense|negotiated-reputation-trade|all>` — Run reusable A2A commerce simulations
 
-
 mod cli;
 
 fn main() {

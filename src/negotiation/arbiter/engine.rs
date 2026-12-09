@@ -10,11 +10,11 @@ use crate::jcs::jcs_sha256_hex;
 use crate::types::{CanonicalHex64, PrincipalId};
 use crate::verified_kernel::KernelDoaTier;
 
-use crate::negotiation::*;
 use super::counter_and_hitl::{
     max_discount_bps_preserving_min_unit, min_discount_bps_meeting_max_unit,
 };
 use super::proposal::EscalatedNegotiationMoveHashPayload;
+use crate::negotiation::*;
 
 /// Quantization grid (`250 bps == 2.5%`) for [`GuidanceBand`] threshold transitions (`RT2-47`).
 const GUIDANCE_BAND_QUANTIZATION_BPS: u16 = 250;
@@ -561,7 +561,9 @@ impl NegotiationArbiter {
             rationale,
             &DeterministicHeuristicClassifier,
         )?;
-        let digest = blake3::hash(clean_rationale.as_bytes()).to_hex().to_string();
+        let digest = blake3::hash(clean_rationale.as_bytes())
+            .to_hex()
+            .to_string();
         CanonicalHex64::parse(&digest)
     }
 

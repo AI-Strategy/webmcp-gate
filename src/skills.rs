@@ -841,10 +841,9 @@ pub fn verify_signed_skill_payload(
     expected_vk_bytes: &[u8; 32],
     now_unix: u64,
 ) -> Result<(ValidatedSkillBundle, SignedSkillManifestProvenance), WebMcpGateError> {
-    let uri = payload
-        .get("uri")
-        .and_then(Value::as_str)
-        .ok_or_else(|| WebMcpGateError::AttestationError("signed skill payload missing 'uri'".to_string()))?;
+    let uri = payload.get("uri").and_then(Value::as_str).ok_or_else(|| {
+        WebMcpGateError::AttestationError("signed skill payload missing 'uri'".to_string())
+    })?;
     let raw_md = payload
         .pointer("/resources/0/text")
         .and_then(Value::as_str)
@@ -1850,7 +1849,9 @@ mod tests {
             "---\n",
             "# Bad Skill\n"
         );
-        assert!(ValidatedSkillBundle::from_raw("skill://bad-wildcard/SKILL.md", wildcard_md).is_err());
+        assert!(
+            ValidatedSkillBundle::from_raw("skill://bad-wildcard/SKILL.md", wildcard_md).is_err()
+        );
 
         // 2. Empty `allowed-tools` MUST fail closed.
         let empty_tools_md = concat!(

@@ -154,7 +154,10 @@ fn shortest_cycle_in_scc<'a>(
 
     if let Some(nbrs) = outgoing.get(subject_node) {
         for &(next, flow) in nbrs {
-            if flow > 0 && next != subject_node && scc_nodes.contains(next) && !parent.contains_key(next)
+            if flow > 0
+                && next != subject_node
+                && scc_nodes.contains(next)
+                && !parent.contains_key(next)
             {
                 parent.insert(next, subject_node);
                 queue.push_back(next);
@@ -374,7 +377,13 @@ impl ReputationLedger {
 
         // RT2-30: If total DFS budget is already exhausted on a live 2-core vertex, fail closed!
         if *total_dfs_steps >= MAX_WASH_TOTAL_DFS_STEPS {
-            Self::taint_subject_core_edges(subject_node, &core_out, &core_rev, pair_txs, circular_tx_ids);
+            Self::taint_subject_core_edges(
+                subject_node,
+                &core_out,
+                &core_rev,
+                pair_txs,
+                circular_tx_ids,
+            );
             return true;
         }
 
@@ -766,9 +775,7 @@ impl ReputationLedger {
                 scc_flagged = true;
             }
 
-            if has_multi_agent_companies
-                && let Some(subj_co) = subject_company
-            {
+            if has_multi_agent_companies && let Some(subj_co) = subject_company {
                 let (co_out, co_pair_txs) = build_company_graph(win_start, win_end);
                 let co_exhausted = Self::search_window_flow_conserving_cycles(
                     subj_co,
@@ -814,9 +821,7 @@ impl ReputationLedger {
                 ) {
                     scc_flagged = true;
                 }
-                if has_multi_agent_companies
-                    && let Some(subj_co) = subject_company
-                {
+                if has_multi_agent_companies && let Some(subj_co) = subject_company {
                     let (co_out, co_pair_txs) = build_company_graph(win_start, win_end);
                     if Self::screen_tarjan_scc_flow_conservation(
                         subj_co,

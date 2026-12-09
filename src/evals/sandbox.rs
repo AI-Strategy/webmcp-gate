@@ -209,7 +209,9 @@ impl DeterministicSalesSandbox {
         self.unacknowledged_mid_chain_failure = false;
     }
 
-    pub(super) fn issue_hitl_grant(&self) -> Result<(SignedCheckoutGrantClaims, String), WebMcpGateError> {
+    pub(super) fn issue_hitl_grant(
+        &self,
+    ) -> Result<(SignedCheckoutGrantClaims, String), WebMcpGateError> {
         let claims = SignedCheckoutGrantClaims {
             origin: self.origin.clone(),
             quote_id: self.active_quote_id.clone(),
@@ -539,4 +541,3 @@ pub(super) fn obj_map(val: Value) -> Map<String, Value> {
         _ => Map::new(),
     }
 }
-

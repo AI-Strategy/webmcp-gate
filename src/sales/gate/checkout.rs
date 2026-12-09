@@ -8,8 +8,8 @@ use crate::verified_kernel::{
     check_hnp_three_tier_budget, decide_ap2_settlement_three_tier,
 };
 
-use crate::sales::*;
 use super::context::*;
+use crate::sales::*;
 
 /// Verifies a consequential UCP/AP2 sales checkout request end-to-end before permitting WebMCP
 /// browser mutation or A2A settlement.
@@ -515,9 +515,10 @@ pub(super) fn verify_ap2_checkout_gate_internal(
             Some(ref terms) => (true, terms.payment_net_days),
             None => (false, 0),
         };
-        let max_allowed_net_days = if let (Some(rep_ledger), Some(rep_pol)) =
-            (security_ctx.reputation_ledger, security_ctx.reputation_policy)
-        {
+        let max_allowed_net_days = if let (Some(rep_ledger), Some(rep_pol)) = (
+            security_ctx.reputation_ledger,
+            security_ctx.reputation_policy,
+        ) {
             match rep_pol.evaluate_buyer_for_seller(
                 intent_buyer_agent.as_str(),
                 SalesPaymentRail::InvoiceNetTerms,
@@ -683,7 +684,18 @@ pub(super) fn verify_ap2_checkout_gate_internal(
                     .unwrap_or(default_rolling_micro),
             )
         }
-        None => (0, 0, 0, DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS, 0, 0, 0, 0, 0, 0),
+        None => (
+            0,
+            0,
+            0,
+            DEFAULT_LEGACY_HNP_ROLLING_WINDOW_SECS,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ),
     };
 
     let three_tier_hnp_input = ThreeTierHnpBudgetInput {
@@ -937,14 +949,16 @@ pub(super) fn verify_ap2_checkout_gate_internal(
         input.now_unix,
     )?;
 
-    ledger.settled_checkouts_mut().record_settled_checkout_and_quote(
-        &intent_buyer_company,
-        &cart_merchant_id,
-        &input.cart.quote_id,
-        checkout_hash_hex,
-        input.payment.payment_rail,
-        input.now_unix,
-    )?;
+    ledger
+        .settled_checkouts_mut()
+        .record_settled_checkout_and_quote(
+            &intent_buyer_company,
+            &cart_merchant_id,
+            &input.cart.quote_id,
+            checkout_hash_hex,
+            input.payment.payment_rail,
+            input.now_unix,
+        )?;
 
     if input.payment.payment_rail == SalesPaymentRail::InvoiceNetTerms {
         ledger.credit_exposure_mut().record_open_net_terms_invoice(
@@ -954,11 +968,13 @@ pub(super) fn verify_ap2_checkout_gate_internal(
             input.now_unix,
         )?;
     } else {
-        ledger.credit_exposure_mut().record_paid_upfront_settlement(
-            &intent_buyer_company,
-            cart_amount_micro_usd,
-            input.now_unix,
-        )?;
+        ledger
+            .credit_exposure_mut()
+            .record_paid_upfront_settlement(
+                &intent_buyer_company,
+                cart_amount_micro_usd,
+                input.now_unix,
+            )?;
     }
 
     if let Some(ref wa) = verified_webauthn {

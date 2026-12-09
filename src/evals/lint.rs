@@ -797,4 +797,3 @@ pub fn parse_lenient_webmcp_tools_json(
 
     Ok((tools, notices))
 }
-

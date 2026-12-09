@@ -98,9 +98,7 @@ pub fn mint_sanitized_output_envelope(
         return Err(KernelErrorClass::InvalidJson);
     }
     if has_invisible_bidi_or_control(&text)
-        || text
-            .chars()
-            .any(|ch| matches!(ch as u32, 0xFFF9..=0xFFFB))
+        || text.chars().any(|ch| matches!(ch as u32, 0xFFF9..=0xFFFB))
     {
         return Err(KernelErrorClass::SecretOrInjectionBlocked);
     }
@@ -430,7 +428,9 @@ pub const fn decide_bilateral_deal_compilation_checked(
     if !offer_is_offer || !accept_is_accept || quantity == 0 {
         return Err(KernelErrorClass::InvalidTurnOrAccept);
     }
-    if let Err(e) = compute_calibrated_cart_totals(unit_price_minor, quantity, discount_minor, tax_minor) {
+    if let Err(e) =
+        compute_calibrated_cart_totals(unit_price_minor, quantity, discount_minor, tax_minor)
+    {
         return Err(e);
     }
     decide_bilateral_deal_compilation(
@@ -466,7 +466,10 @@ pub const fn decide_ap2_settlement_three_tier(
         return Err(KernelErrorClass::HitlRequiredOrInvalid);
     }
     let after = if has_verified_hitl_ticket {
-        let t1 = match checked_add_u64(hnp_budget.tier1_rolling_spent_minor, hnp_budget.tx_amount_minor) {
+        let t1 = match checked_add_u64(
+            hnp_budget.tier1_rolling_spent_minor,
+            hnp_budget.tx_amount_minor,
+        ) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
@@ -572,7 +575,10 @@ pub fn canonicalize_and_classify_route_path(
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b < 0x20 || b == 0x7F || b.is_ascii_whitespace() || matches!(b, b'\\' | b';' | b'?' | b'#')
+        if b < 0x20
+            || b == 0x7F
+            || b.is_ascii_whitespace()
+            || matches!(b, b'\\' | b';' | b'?' | b'#')
         {
             return Err(KernelErrorClass::OriginInvalid);
         }
@@ -580,7 +586,8 @@ pub fn canonicalize_and_classify_route_path(
             if i + 2 >= bytes.len() {
                 return Err(KernelErrorClass::OriginInvalid);
             }
-            let Some(unreserved) = decode_unreserved_percent_byte(bytes[i + 1], bytes[i + 2]) else {
+            let Some(unreserved) = decode_unreserved_percent_byte(bytes[i + 1], bytes[i + 2])
+            else {
                 return Err(KernelErrorClass::OriginInvalid);
             };
             decoded.push(unreserved);
@@ -1170,8 +1177,7 @@ mod kani_proofs {
             );
             assert_eq!(
                 after.tier2_agent_after_micro_usd as u128,
-                (input.tier2_agent_rolling_micro_usd as u128)
-                    + (input.tx_amount_micro_usd as u128)
+                (input.tier2_agent_rolling_micro_usd as u128) + (input.tx_amount_micro_usd as u128)
             );
             assert_eq!(
                 after.tier3_company_after_micro_usd as u128,
@@ -1262,9 +1268,10 @@ mod kani_proofs {
         let hi: u8 = kani::any();
         let lo: u8 = kani::any();
         if let Some(decoded) = decode_unreserved_percent_byte(hi, lo) {
-            assert!(decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~'));
+            assert!(
+                decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~')
+            );
             assert!(!matches!(decoded, b'/' | b'\\' | b';' | b'?' | b'#' | b'%'));
         }
     }
 }
-

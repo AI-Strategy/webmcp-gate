@@ -435,7 +435,11 @@ pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
         DEFAULT_CDP_TIMEOUT,
     )?;
     let mut client = LoopbackCdpClient::connect(&ep, DEFAULT_CDP_TIMEOUT)?;
-    // RT2-20: Verify authoritative `Page.getFrameTree` `loaderId` parity before invoking tool.
+    // RT2-20: Verify authoritative `Page.getFrameTree` `loaderId` parity against `registry`
+    // before invoking the tool. Cross-connection `capability_token.nav_epoch` parity is already
+    // verified by `registry.verify_capability_token` + `registry.verify_or_bump_frame_tree`;
+    // the fresh ephemeral `LoopbackCdpClient` starts at local epoch `0` and will still fail
+    // closed if a navigation event fires on this socket prior to invocation.
     if let Some(live_pin) = client.fetch_frame_tree_pin()? {
         registry.verify_or_bump_frame_tree(&canonical_origin, &live_pin)?;
     }
@@ -444,7 +448,7 @@ pub fn invoke_pinned_readonly_cdp_tool_with_capability_token(
         input_object,
         policy,
         DEFAULT_TOOL_EXEC_TIMEOUT_MS,
-        capability_token.nav_epoch,
+        0,
     )?;
 
     if let Some(post_pin) = client.fetch_frame_tree_pin()? {

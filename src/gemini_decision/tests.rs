@@ -98,10 +98,9 @@ fn semantic_risk_fails_closed_on_transport_error_and_nan_probability() {
             confidence: 0.99,
         },
     );
-    let nan_classifier =
-        GeminiDecisionClassifier::new(MockTransport::ok(CreateDecisionResponse {
-            answers: bad_answers,
-        }));
+    let nan_classifier = GeminiDecisionClassifier::new(MockTransport::ok(CreateDecisionResponse {
+        answers: bad_answers,
+    }));
     assert!(nan_classifier.try_assess_text("hello").is_err());
 }
 
@@ -443,7 +442,11 @@ fn rt2_08_enforces_64kib_caps_spotlighting_choice_whitelist_simplex_and_confiden
     }
 
     // 2. Escaped & zero-width-split secrets are scrubbed before outbound call.
-    let obfuscated = concat!("token=sk\\u005flive\\u005f1234567890", "\u{200B}", "abcdef1234567890");
+    let obfuscated = concat!(
+        "token=sk\\u005flive\\u005f1234567890",
+        "\u{200B}",
+        "abcdef1234567890"
+    );
     let req = try_build_semantic_risk_request(obfuscated);
     assert!(req.is_ok());
     if let Ok(r) = req {
@@ -635,8 +638,14 @@ fn rt2_50_batch7_financial_fraud_triage_and_merchant_confusable_detection() {
         detect_merchant_confusable_collision("vvidget-inc", &known),
         Some("widget-inc".to_string())
     );
-    assert_eq!(detect_merchant_confusable_collision("acme-corp", &known), None);
-    assert_eq!(detect_merchant_confusable_collision("globex-corp", &known), None);
+    assert_eq!(
+        detect_merchant_confusable_collision("acme-corp", &known),
+        None
+    );
+    assert_eq!(
+        detect_merchant_confusable_collision("globex-corp", &known),
+        None
+    );
 
     // Clean Batch 7 response -> PassToDeterministicGate.
     let mut clean_ans = BTreeMap::new();

@@ -368,7 +368,10 @@ pub fn parse_declarative_sales_yaml_policy(
     })
 }
 
-pub(super) fn parse_strict_u8_scalar(field: &str, val: Option<SafeYamlValue>) -> Result<u8, WebMcpGateError> {
+pub(super) fn parse_strict_u8_scalar(
+    field: &str,
+    val: Option<SafeYamlValue>,
+) -> Result<u8, WebMcpGateError> {
     let parsed = parse_strict_u64_scalar(field, val)?;
     u8::try_from(parsed).map_err(|_| {
         WebMcpGateError::SafeYamlError(format!(
@@ -481,4 +484,3 @@ pub fn parse_governance_yaml_rules(raw: &str) -> Result<GovernanceYamlRules, Web
     };
     rules.with_computed_digest()
 }
-

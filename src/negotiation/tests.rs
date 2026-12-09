@@ -4495,7 +4495,10 @@ fn rt2_09_rt2_27_doa_ticket_preverification_stateful_lockout_and_scoped_bindings
     let mut legacy_trusted = BTreeMap::new();
     legacy_trusted.insert(
         dir_approver.kid().to_string(),
-        (DoaApprovalTier::Director, dir_approver.verifying_key_bytes()),
+        (
+            DoaApprovalTier::Director,
+            dir_approver.verifying_key_bytes(),
+        ),
     );
     // Key-confusion entry where approver VK == agent VK must be rejected.
     legacy_trusted.insert(
@@ -4595,7 +4598,8 @@ fn rt2_09_rt2_27_doa_ticket_preverification_stateful_lockout_and_scoped_bindings
     )?;
 
     let mut swapped_rationale_move = admissible_esc.clone();
-    swapped_rationale_move.rationale = "Swapped post-approval rationale with hidden terms.".to_string();
+    swapped_rationale_move.rationale =
+        "Swapped post-approval rationale with hidden terms.".to_string();
     let mut scoped_approvers = BTreeMap::new();
     scoped_approvers.insert(
         dir_approver.kid().to_string(),
@@ -4940,19 +4944,17 @@ fn rt2_26_behavioral_dp_prequantization_buyer_r1_fix_and_csprng_jitter_key()
     offgrid_seller_batna.max_concession_per_round_bps = 500;
     offgrid_seller_batna.concession_decay_bps = 0;
     offgrid_seller_batna.min_concession_step_bps = 100;
-    let seller_arb = NegotiationArbiter::new(
-        offgrid_seller_batna,
-        policy.clone(),
-        model,
-        7_000,
-        10_000,
-    )?
-    .with_concession_jitter_key([0x77; 32]);
+    let seller_arb =
+        NegotiationArbiter::new(offgrid_seller_batna, policy.clone(), model, 7_000, 10_000)?
+            .with_concession_jitter_key([0x77; 32]);
 
     let mut sess = NegotiationSession::new("neg-rt226-seller", "did:web:seller", 600);
     let base = sample_params(4, 1_100, 15)?;
     let r1 = seller_arb.propose_deterministic_counter(&sess, None, &base)?;
-    assert_eq!(r1.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS, 0);
+    assert_eq!(
+        r1.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS,
+        0
+    );
     assert!(r1.proposed_parameters.discount_bps <= 1_250);
 
     // Simulate Seller already at `1_250 bps` (the highest 25-bps grid point below off-grid `1_263`):
@@ -4984,7 +4986,10 @@ fn rt2_26_behavioral_dp_prequantization_buyer_r1_fix_and_csprng_jitter_key()
     let b_base = sample_params(4, 0, 30)?;
     let b_r1 = buyer_arb.propose_deterministic_counter(&b_sess, None, &b_base)?;
     assert_eq!(b_r1.action, NegotiationAction::Offer);
-    assert_eq!(b_r1.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS, 0);
+    assert_eq!(
+        b_r1.proposed_parameters.discount_bps % CONCESSION_TICK_QUANTIZATION_BPS,
+        0
+    );
     assert!(b_r1.proposed_parameters.discount_bps >= 1_275);
     assert!(
         b_r1.proposed_parameters.discount_bps <= 1_500,

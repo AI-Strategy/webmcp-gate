@@ -35,11 +35,10 @@
 //!   `https://shop.example.com`) bounded by [`MAX_PINNED_TOOLS_PER_ORIGIN`] (`64`) and
 //!   [`MAX_PINNED_TOOLS_TOTAL`] (`256`).
 
-
 mod registry;
-mod tool_model;
 #[cfg(test)]
 mod tests;
+mod tool_model;
 
 pub use self::registry::{
     DeclarativeFormAttestation, FrameTreePin, MAX_RUGGED_TOMBSTONES, PinnedToolRegistry,
@@ -127,7 +126,6 @@ pub(super) const fn default_untrusted_spotlighting_mode() -> SpotlightingMode {
 pub(super) const fn default_max_tools_per_origin() -> usize {
     16
 }
-
 
 /// Zero-trust policy governing loopback CDP connection, HTTPS allowlist, schema budgets,
 /// progressive tool pinning, and tiered A2A/AP2 sales gating.

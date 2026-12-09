@@ -139,7 +139,8 @@ pub(super) fn build_verified_historical_receipt(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn run_negotiated_reputation_trade_simulation() -> Result<SimulationReport, WebMcpGateError> {
+pub(super) fn run_negotiated_reputation_trade_simulation()
+-> Result<SimulationReport, WebMcpGateError> {
     let seller_domain = "negotiate.industrial-seller.example";
     let seller_origin = format!("https://{seller_domain}");
     let ids = derive_sim_identities("webmcp-gate.sim.negotiated-reputation-trade");
@@ -1044,4 +1045,3 @@ give_get_max_net_days_for_high_discount: 15\n";
         &ids.gate_signer,
     )
 }
-

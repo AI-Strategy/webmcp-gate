@@ -35,9 +35,9 @@ pub fn render_seller_declarative_sales_form_html_with_nonce(
             let trimmed = raw_nonce.trim();
             if trimmed.is_empty()
                 || trimmed.len() > 128
-                || !trimmed
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+                || !trimmed.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                })
             {
                 return Err(WebMcpGateError::InvalidJson(
                     "CSP nonce must be 1..=128 Base64/URL-safe characters".to_string(),
@@ -610,4 +610,3 @@ pub fn render_seller_imperative_sales_bundle_js_with_options(
 }})();"#
     ))
 }
-

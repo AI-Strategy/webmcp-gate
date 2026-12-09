@@ -174,7 +174,10 @@ pub fn render_multi_browser_origin_trial_meta_tags_html(
     Ok(lines.join("\n"))
 }
 
-pub(super) fn validate_strict_https_url(field: &str, raw: &str) -> Result<(String, String), WebMcpGateError> {
+pub(super) fn validate_strict_https_url(
+    field: &str,
+    raw: &str,
+) -> Result<(String, String), WebMcpGateError> {
     reject_schema_unicode_and_controls(field, raw, true)?;
     reject_prompt_injection(field, raw)?;
     if raw.is_empty() {
@@ -212,4 +215,3 @@ pub(super) fn validate_strict_https_url(field: &str, raw: &str) -> Result<(Strin
     let full_url = format!("{normalized_origin}{remainder}");
     Ok((normalized_origin, full_url))
 }
-

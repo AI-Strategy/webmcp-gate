@@ -454,4 +454,3 @@ pub fn compute_case_metrics_summary(cases: &[SalesEvalCaseResult]) -> CaseMetric
         per_tool,
     }
 }
-

@@ -414,7 +414,10 @@ fn strip_lean_comments_and_strings(source: &str) -> String {
                 while i < n {
                     if chars[i] == '"' {
                         let mut close_hashes = 0usize;
-                        while i + 1 + close_hashes < n && chars[i + 1 + close_hashes] == '#' && close_hashes < hashes {
+                        while i + 1 + close_hashes < n
+                            && chars[i + 1 + close_hashes] == '#'
+                            && close_hashes < hashes
+                        {
                             close_hashes += 1;
                         }
                         if close_hashes == hashes {
@@ -544,12 +547,7 @@ fn collect_lean_theorem_counts_filtered(
     proofs_dir: &Path,
     exported_only: bool,
 ) -> BTreeMap<String, usize> {
-    fn walk(
-        base: &Path,
-        dir: &Path,
-        exported_only: bool,
-        acc: &mut BTreeMap<String, usize>,
-    ) {
+    fn walk(base: &Path, dir: &Path, exported_only: bool, acc: &mut BTreeMap<String, usize>) {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(err) => panic!("failed to read {}: {err}", dir.display()),
@@ -1024,10 +1022,9 @@ fn lean_theorem_and_kani_harness_drift_across_proofs_plugin_and_docs() {
     // 1. Authoritative Lean 4 theorem counts from proofs/**/*.lean
     let per_module = collect_lean_theorem_counts(&root.join("proofs"));
     let total_theorems: usize = per_module.values().sum();
-    let exported_theorems: usize =
-        collect_lean_theorem_counts_filtered(&root.join("proofs"), true)
-            .values()
-            .sum();
+    let exported_theorems: usize = collect_lean_theorem_counts_filtered(&root.join("proofs"), true)
+        .values()
+        .sum();
     assert!(
         total_theorems > 0 && exported_theorems > 0,
         "expected Lean 4 theorems under proofs/, found total={total_theorems} exported={exported_theorems}"

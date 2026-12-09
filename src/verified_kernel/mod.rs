@@ -28,7 +28,6 @@ mod tests;
 pub use self::arithmetic_and_tiers::*;
 pub use self::decisions::*;
 
-
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};

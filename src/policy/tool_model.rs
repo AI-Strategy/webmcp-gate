@@ -278,4 +278,3 @@ pub fn classify_tool_safety_tier(tool: &ProjectedWebMcpTool) -> SalesToolSafetyT
         }
     }
 }
-

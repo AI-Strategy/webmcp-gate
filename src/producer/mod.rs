@@ -37,7 +37,6 @@
 //!   call explicitly emits `exposedTo: EXPOSED_TO` even when empty `[]`, checks `signal?.aborted`
 //!   before invoking handlers, and flushes UI paint via `__WEBMCP_UI_SYNC__` / `requestAnimationFrame`.
 
-
 mod delegation;
 mod origin_trials;
 mod render_forms;
@@ -355,8 +354,7 @@ pub(super) fn validate_origin_trial_token_for_mode(
         && bytes.len() >= 69
         && matches!(bytes[0], 2 | 3)
     {
-        let payload_len =
-            u32::from_be_bytes([bytes[65], bytes[66], bytes[67], bytes[68]]) as usize;
+        let payload_len = u32::from_be_bytes([bytes[65], bytes[66], bytes[67], bytes[68]]) as usize;
         if let Some(payload_end) = 69_usize.checked_add(payload_len)
             && payload_end == bytes.len()
             && let Ok(payload_val) =
@@ -471,4 +469,3 @@ pub(super) fn sanitize_dom_id_fragment(raw: &str) -> String {
     let digest = blake3::hash(raw.as_bytes()).to_hex();
     format!("{slug}-{}", &digest.as_str()[..12])
 }
-

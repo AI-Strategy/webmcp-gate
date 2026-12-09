@@ -639,4 +639,3 @@ pub(super) fn escape_remaining_angle_brackets(raw: &str) -> (String, usize) {
     }
     (out, count)
 }
-

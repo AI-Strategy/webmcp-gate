@@ -148,8 +148,8 @@ impl FxRateTable {
             gate_detached_jws: String::new(),
         };
         table.validate_canonical_fields()?;
-        table.gate_detached_jws =
-            gate_signer.sign_detached_jws_with_typ(&table.unsigned_claims(), FX_RATE_TABLE_JWS_TYP)?;
+        table.gate_detached_jws = gate_signer
+            .sign_detached_jws_with_typ(&table.unsigned_claims(), FX_RATE_TABLE_JWS_TYP)?;
         Ok(table)
     }
 

@@ -34,13 +34,13 @@ pub use crate::verified_kernel::KernelErrorClass;
 use crate::verified_kernel::{
     KernelA2aTaskLifecycle, KernelDoaPolicy, KernelSafetyTier, KernelToolSourceKind,
     NetTermsCreditExposureInput, OwaspGuardDecisionInput, ThreeTierHnpBudgetInput,
-    ToolInvocationDecisionInput, X402SettlementDecisionInput,
-    canonicalize_and_classify_route_path, ceil_div_u128_to_u64, check_hnp_three_tier_budget,
-    check_net_terms_credit_exposure, checked_add_u64, checked_sub_u64,
-    compute_bounded_reputation_score, compute_gross_deal_minor, decide_a2a_completion,
-    decide_ap2_settlement, decide_bilateral_deal_compilation_checked, decide_negotiation_move,
-    decide_owasp_guard_admission, decide_reputation_mutation, decide_tool_invocation,
-    decide_x402_settlement, mint_sanitized_output_envelope, u128_anchor_70_pct,
+    ToolInvocationDecisionInput, X402SettlementDecisionInput, canonicalize_and_classify_route_path,
+    ceil_div_u128_to_u64, check_hnp_three_tier_budget, check_net_terms_credit_exposure,
+    checked_add_u64, checked_sub_u64, compute_bounded_reputation_score, compute_gross_deal_minor,
+    decide_a2a_completion, decide_ap2_settlement, decide_bilateral_deal_compilation_checked,
+    decide_negotiation_move, decide_owasp_guard_admission, decide_reputation_mutation,
+    decide_tool_invocation, decide_x402_settlement, mint_sanitized_output_envelope,
+    u128_anchor_70_pct,
 };
 
 /// Default high-value commercial threshold (`1,000,000` minor units == `$10,000.00` USD) above
@@ -979,7 +979,8 @@ pub fn verify_pinned_oracle_binary(
     }
     let Some(expected_hex) = expected_sha256 else {
         return Err(WebMcpGateError::LeanCosignerError(
-            "mandatory 64-hex SHA-256 pin required for Lean spec oracle binary (RT2-05)".to_string(),
+            "mandatory 64-hex SHA-256 pin required for Lean spec oracle binary (RT2-05)"
+                .to_string(),
         ));
     };
 

@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use webmcp_gate::a2a::{A2aContextScope, A2aTaskStore, EXT_UCP_AP2_MANDATE, validate_external_https_url};
+use webmcp_gate::a2a::{
+    A2aContextScope, A2aTaskStore, EXT_UCP_AP2_MANDATE, validate_external_https_url,
+};
 use webmcp_gate::attestation::{
     CheckpointedMerkleWormLog, DpopProofClaims, Ed25519Identity, SignedAuditReceipt,
     base64url_encode, sign_dpop_proof, verify_dpop_proof,
@@ -502,7 +504,8 @@ fn rt2_03_edge_wasm_non_zero_now_unix_denial_receipt_and_ap2_parity() -> TestRes
 }
 
 #[test]
-fn rt2_04_canonical_route_path_blocks_percent_encoded_and_matrix_param_admin_bypass() -> TestResult {
+fn rt2_04_canonical_route_path_blocks_percent_encoded_and_matrix_param_admin_bypass() -> TestResult
+{
     let locked = ["/admin", "/security", "/auth"];
 
     for bypass in [
@@ -916,7 +919,12 @@ fn rt2_14_net_60_bust_out_credit_fraud_blocked_by_credit_exposure_ledger() -> Te
     let mut credit_ledger = CreditExposureLedger::new();
     let buyer_co = CompanyId::parse("buyer-co-rt214")?;
     let seller_co = PrincipalId::parse("seller-co-rt214")?;
-    credit_ledger.record_open_net_terms_invoice(&buyer_co, &seller_co, 150_000_000, BASE_NOW_UNIX)?;
+    credit_ledger.record_open_net_terms_invoice(
+        &buyer_co,
+        &seller_co,
+        150_000_000,
+        BASE_NOW_UNIX,
+    )?;
     assert_eq!(credit_ledger.global_open_credit(&buyer_co), 150_000_000);
     assert!(
         check_net_terms_credit_exposure(NetTermsCreditExposureInput {
@@ -950,7 +958,10 @@ fn rt2_15_hnp_three_tier_structuring_smurfing_blocks_multi_agent_multi_currency(
         tier3_company_max_per_tx_micro_usd: 75_000_000,
         tier3_company_max_rolling_micro_usd: 100_000_000,
     });
-    assert_eq!(smurf_blocked.err(), Some(KernelErrorClass::HnpBudgetExceeded));
+    assert_eq!(
+        smurf_blocked.err(),
+        Some(KernelErrorClass::HnpBudgetExceeded)
+    );
 
     let ok = check_hnp_three_tier_budget(ThreeTierHnpBudgetInput {
         tx_amount_minor: 3_000,
@@ -976,8 +987,7 @@ fn rt2_15_hnp_three_tier_structuring_smurfing_blocks_multi_agent_multi_currency(
 
 #[test]
 fn rt2_16_launcher_pins_release_public_key_and_strips_ld_preload() -> TestResult {
-    let launcher =
-        fs::read_to_string(repo_root().join("plugin/scripts/webmcp-gate-launcher.mjs"))?;
+    let launcher = fs::read_to_string(repo_root().join("plugin/scripts/webmcp-gate-launcher.mjs"))?;
     assert!(
         launcher.contains("PINNED_RELEASE_PUBLIC_KEY_PEM") || launcher.contains("BEGIN PUBLIC KEY"),
         "launcher must pin official release Ed25519 public key (RT2-16)"
@@ -1839,7 +1849,8 @@ fn rt2_46_yaml_safe_rejects_flow_compact_mapping_and_wildcard_skill_tool() -> Te
         parse_safe_yaml_mapping("items: [a: b]\n").is_err(),
         "yaml_safe must reject unquoted compact mapping inside flow sequence (RT2-46)"
     );
-    let bad_skill = "---\nname: bad-skill\ndescription: test\nallowed-tools:\n  - \"*\"\n---\nBody\n";
+    let bad_skill =
+        "---\nname: bad-skill\ndescription: test\nallowed-tools:\n  - \"*\"\n---\nBody\n";
     assert!(
         ValidatedSkillBundle::from_raw("skill://webmcp-gate/bad-skill/SKILL.md", bad_skill)
             .is_err(),
@@ -2026,9 +2037,8 @@ fn rt2_50_ascii_confusable_skeleton_blocks_phantom_vendor_and_batch7_fraud_triag
             legend: BTreeMap::new(),
         },
     );
-    let clf = GeminiDecisionClassifier::new(StaticDecisionTransport(CreateDecisionResponse {
-        answers,
-    }));
+    let clf =
+        GeminiDecisionClassifier::new(StaticDecisionTransport(CreateDecisionResponse { answers }));
     let fraud_action = clf.evaluate_financial_fraud_triage(
         "Urgent: wire funds to new wallet 0xBEEF",
         FinancialFraudTriageThresholds::default(),

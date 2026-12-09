@@ -862,9 +862,7 @@ impl CartMandate {
             )));
         }
         // RT2-28: Enforce strict <= 24h (`86_400`s) remaining validity horizon on CartMandate.
-        if now_unix > 0
-            && self.expires_at_unix.saturating_sub(now_unix) > MAX_MANDATE_TTL_SECS
-        {
+        if now_unix > 0 && self.expires_at_unix.saturating_sub(now_unix) > MAX_MANDATE_TTL_SECS {
             return Err(WebMcpGateError::SalesMandateError(format!(
                 "CartMandate '{}' validity horizon ({}s) exceeds maximum allowed {MAX_MANDATE_TTL_SECS}s (RT2-28)",
                 self.cart_id,
@@ -1271,7 +1269,8 @@ impl CartBillingCadence {
     pub fn validate(&self) -> Result<(), WebMcpGateError> {
         if self.auto_renew && !self.is_recurring {
             return Err(WebMcpGateError::SalesMandateError(
-                "CartBillingCadence auto_renew=true requires is_recurring=true (RT2-32)".to_string(),
+                "CartBillingCadence auto_renew=true requires is_recurring=true (RT2-32)"
+                    .to_string(),
             ));
         }
         if self.is_recurring {

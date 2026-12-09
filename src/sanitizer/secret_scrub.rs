@@ -115,7 +115,10 @@ pub(super) fn is_clean_url_path_like(token: &str) -> bool {
     token.contains('/') && !token.contains('+') && token.split('/').all(is_clean_url_path_segment)
 }
 
-pub(super) fn is_aws_secret_access_key_base64(token: &str, preceded_by_url_scheme_colon: bool) -> bool {
+pub(super) fn is_aws_secret_access_key_base64(
+    token: &str,
+    preceded_by_url_scheme_colon: bool,
+) -> bool {
     if token.len() != 40 || (preceded_by_url_scheme_colon && token.starts_with("//")) {
         return false;
     }

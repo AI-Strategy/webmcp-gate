@@ -31,7 +31,8 @@ pub const MAX_CREDIT_HISTORY_EVENTS_PER_TENANT: usize = 4_096;
 pub struct SettledCheckoutRegistry {
     max_entries: usize,
     settled_checkout_hashes: BTreeMap<CompanyId, BoundedLruMap<CanonicalHex64, SalesPaymentRail>>,
-    settled_merchant_quotes: BTreeMap<CompanyId, BoundedLruMap<(PrincipalId, String), CanonicalHex64>>,
+    settled_merchant_quotes:
+        BTreeMap<CompanyId, BoundedLruMap<(PrincipalId, String), CanonicalHex64>>,
 }
 
 impl Default for SettledCheckoutRegistry {
@@ -191,11 +192,7 @@ impl CreditExposureLedger {
 
     /// Current open unpaid `InvoiceNetTerms` exposure in micro-USD for `(buyer_company_id, merchant_id)`.
     #[must_use]
-    pub fn pair_open_credit(
-        &self,
-        buyer_company_id: &CompanyId,
-        merchant_id: &PrincipalId,
-    ) -> u64 {
+    pub fn pair_open_credit(&self, buyer_company_id: &CompanyId, merchant_id: &PrincipalId) -> u64 {
         self.pair_open_credit_micro_usd
             .get(&(buyer_company_id.clone(), merchant_id.clone()))
             .copied()
@@ -217,7 +214,10 @@ impl CreditExposureLedger {
         buyer_company_id: &CompanyId,
         now_unix: u64,
     ) -> Result<u64, WebMcpGateError> {
-        let Some(events) = self.trailing_90d_paid_upfront_micro_usd.get(buyer_company_id) else {
+        let Some(events) = self
+            .trailing_90d_paid_upfront_micro_usd
+            .get(buyer_company_id)
+        else {
             return Ok(0);
         };
         let mut sum = 0_u64;
@@ -268,7 +268,8 @@ impl CreditExposureLedger {
             .trailing_90d_paid_upfront_micro_usd
             .entry(buyer_company_id.clone())
             .or_default();
-        paid_vec.retain(|&(ts, _)| ts.saturating_add(CREDIT_EXPOSURE_TRAILING_WINDOW_SECS) > now_unix);
+        paid_vec
+            .retain(|&(ts, _)| ts.saturating_add(CREDIT_EXPOSURE_TRAILING_WINDOW_SECS) > now_unix);
         if paid_vec.len() >= MAX_CREDIT_HISTORY_EVENTS_PER_TENANT {
             return Err(WebMcpGateError::CapacityExceeded {
                 container: "CreditExposureLedger::trailing_90d_paid_upfront".to_string(),
@@ -998,9 +999,10 @@ impl IdempotencyLedger {
         now_unix: u64,
         amount_minor: u64,
     ) -> Result<(), WebMcpGateError> {
-        let amount_micro_usd = u64::try_from(
-            crate::reputation::settlement_to_micro_usd(amount_minor, currency),
-        )
+        let amount_micro_usd = u64::try_from(crate::reputation::settlement_to_micro_usd(
+            amount_minor,
+            currency,
+        ))
         .map_err(|_| {
             WebMcpGateError::SalesMandateError(
                 "HNP settlement micro-USD conversion overflow (RT2-15)".to_string(),
@@ -1030,13 +1032,7 @@ impl IdempotencyLedger {
         amount_minor: u64,
         amount_micro_usd: u64,
     ) -> Result<(), WebMcpGateError> {
-        self.verify_hnp_bucket_capacity(
-            &company,
-            &agent,
-            currency,
-            rolling_window_secs,
-            now_unix,
-        )?;
+        self.verify_hnp_bucket_capacity(&company, &agent, currency, rolling_window_secs, now_unix)?;
         let cap = self.max_entries;
 
         // Tier 1: per-(company, agent, currency) minor units
@@ -1185,4 +1181,3 @@ impl SalesSettlementReceipt {
         })
     }
 }
-

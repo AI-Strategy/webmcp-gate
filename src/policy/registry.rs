@@ -664,8 +664,9 @@ impl PinnedToolRegistry {
                 resource_id: format!("{}#{}", expected_origin.as_str(), expected_tool_name),
                 expected_version: current_epoch,
                 actual_version: token.nav_epoch,
-                reason: "WebMcpCapabilityToken loader_id mismatched active Page.getFrameTree loaderId"
-                    .to_string(),
+                reason:
+                    "WebMcpCapabilityToken loader_id mismatched active Page.getFrameTree loaderId"
+                        .to_string(),
             });
         }
 
