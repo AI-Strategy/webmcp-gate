@@ -91,10 +91,14 @@ jobs:
           if ($ActualSha256 -ne $ExpectedSha256) {
             throw "elan-init.ps1 SHA-256 mismatch: expected $ExpectedSha256, got $ActualSha256"
           }
-          & .\elan-init.ps1 -NoPrompt $true -DefaultToolchain "leanprover/lean4:v4.20.0"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rc = (& .\elan-init.ps1 -NoPrompt $true -DefaultToolchain "leanprover/lean4:v4.20.0" | Select-Object -Last 1)
+          if ($rc -ne 0) { throw "elan-init.ps1 failed with return code $rc" }
           Remove-Item -Force elan-init.ps1
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.elan\bin"
+          $ElanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          if (-not (Test-Path (Join-Path $ElanBin "lake.exe"))) {
+            throw "lake.exe not found in $ElanBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $ElanBin
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
