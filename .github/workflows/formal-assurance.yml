@@ -67,7 +67,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Lean 4 (SHA-256 verified elan v4.1.2 + leanprover/lean4:v4.20.0)
+      - name: Install Lean 4 on Unix (SHA-256 verified elan v4.1.2 + leanprover/lean4:v4.20.0)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           ELAN_INIT_URL="https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh"
@@ -76,11 +77,24 @@ jobs:
           echo "${ELAN_INIT_SHA256}  elan-init.sh" | sha256sum -c -
           sh elan-init.sh -y --default-toolchain leanprover/lean4:v4.20.0
           rm -f elan-init.sh
-          if command -v cygpath >/dev/null 2>&1; then
-            cygpath -w "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          else
-            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lean 4 on Windows (SHA-256 verified elan-init.ps1 + leanprover/lean4:v4.20.0)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ElanInitUrl = "https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.ps1"
+          $ExpectedSha256 = "a828aaa72beaa87dd52bd9261b20f672c4e10cbfd26f3d32bbc47630de114578"
+          Invoke-WebRequest -Uri $ElanInitUrl -OutFile elan-init.ps1
+          $ActualSha256 = (Get-FileHash -Path elan-init.ps1 -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($ActualSha256 -ne $ExpectedSha256) {
+            throw "elan-init.ps1 SHA-256 mismatch: expected $ExpectedSha256, got $ActualSha256"
+          }
+          & .\elan-init.ps1 -NoPrompt $true -DefaultToolchain "leanprover/lean4:v4.20.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force elan-init.ps1
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.elan\bin"
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check

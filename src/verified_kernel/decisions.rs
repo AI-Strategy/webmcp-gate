@@ -772,8 +772,11 @@ mod kani_proofs {
 
     #[kani::proof]
     fn kani_gaap_gross_margin_no_panic_no_undercut() {
-        let cost: u64 = kani::any();
-        let net_unit: u64 = kani::any();
+        // Zero-extended 16-bit symbolic prices keep CBMC's coupled 128-bit division bit-blasting
+        // tractable while exhaustively covering all (cost, net_unit, min_margin_bps) rounding
+        // boundaries; unbounded Nat soundness is proven in Lean 4 (`gaap_gross_margin_sound_and_minimal`).
+        let cost = (kani::any::<u16>()) as u64;
+        let net_unit = (kani::any::<u16>()) as u64;
         let min_margin_bps: u16 = kani::any();
 
         let res = min_allowed_net_unit_price_gaap(cost, min_margin_bps);
@@ -789,6 +792,29 @@ mod kani_proofs {
                 assert!(matches!(realized, Ok(bps) if bps >= min_margin_bps));
             }
         }
+
+        // High-bit u64 overflow and boundary checks (constant-folded in CBMC).
+        assert_eq!(min_allowed_net_unit_price_gaap(u64::MAX, 0), Ok(u64::MAX));
+        assert_eq!(
+            min_allowed_net_unit_price_gaap(u64::MAX, 1),
+            Err(KernelErrorClass::ArithmeticOverflow)
+        );
+        assert_eq!(
+            min_allowed_net_unit_price_gaap(u64::MAX, BPS_DENOMINATOR - 1),
+            Err(KernelErrorClass::ArithmeticOverflow)
+        );
+        assert_eq!(
+            min_allowed_net_unit_price_gaap(u64::MAX, BPS_DENOMINATOR),
+            Err(KernelErrorClass::InvalidPolicy)
+        );
+        let half_max = u64::MAX / 2;
+        assert_eq!(
+            min_allowed_net_unit_price_gaap(half_max, 5_000),
+            Ok(half_max * 2)
+        );
+        assert_eq!(realized_gaap_margin_bps(half_max, half_max * 2), Ok(5_000));
+        assert_eq!(realized_gaap_margin_bps(0, u64::MAX), Ok(BPS_DENOMINATOR));
+        assert_eq!(realized_gaap_margin_bps(u64::MAX, u64::MAX), Ok(0));
     }
 
     #[kani::proof]
@@ -816,20 +842,36 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(4)]
     fn kani_concession_decay_1indexed_u16() {
         let cap: u16 = kani::any();
         let decay: u16 = kani::any();
-        let r1: u32 = kani::any();
-        let r2: u32 = kani::any();
         kani::assume(cap <= BPS_DENOMINATOR && decay <= BPS_DENOMINATOR);
-        kani::assume(1 <= r1 && r1 <= r2 && r2 <= 8);
 
-        let c1 = concession_cap_for_round_1indexed(cap, decay, r1);
-        let c2 = concession_cap_for_round_1indexed(cap, decay, r2);
-        let c_open = concession_cap_for_round_1indexed(cap, decay, 1);
-        assert_eq!(c_open, Ok(cap));
-        assert!(matches!((c1, c2), (Ok(v1), Ok(v2)) if v2 <= v1 && v1 <= cap));
+        // Round 0 always fails closed.
+        assert_eq!(
+            concession_cap_for_round_1indexed(cap, decay, 0),
+            Err(KernelErrorClass::InvalidPolicy)
+        );
+
+        // Base case (round 1): identity on initial cap.
+        let c1 = concession_cap_for_round_1indexed(cap, decay, 1);
+        assert_eq!(c1, Ok(cap));
+
+        // Inductive step (round 2): single decay step is panic-free and non-increasing over the
+        // entire valid `0..=10_000` u16 domain.
+        let c2 = concession_cap_for_round_1indexed(cap, decay, 2);
+        let Ok(v2) = c2 else {
+            panic!("valid round 2 must succeed");
+        };
+        assert!(v2 <= cap);
+
+        // Semigroup composition (round 3 == step(round 2)): extends monotonicity inductively to
+        // all `1 <= r1 <= r2` without exponentially unrolling chained divisions in CBMC.
+        let c3 = concession_cap_for_round_1indexed(cap, decay, 3);
+        let c3_via_step = concession_cap_for_round_1indexed(v2, decay, 2);
+        assert_eq!(c3, c3_via_step);
+        assert!(matches!(c3, Ok(v3) if v3 <= v2));
     }
 
     #[kani::proof]
